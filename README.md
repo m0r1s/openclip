@@ -49,7 +49,7 @@ All your clips on one page, with search, favorites, sorting and a filter per gam
 
 ### Editor
 
-Drag the two ends to the part you want and save it as a new clip, or overwrite the old one. The video is copied and never re-encoded, so a cut looks exactly like the original.
+Drag the two ends to the part you want and save it as a new clip, or overwrite the old one. The video is copied, not re-encoded, so a cut looks like the original. Only the first moment is encoded again, so nothing you cut away stays in a clip from OpenClip.
 
 <img src="docs/readme/editor.webp" alt="The editor, with a Rocket League goal cut to four seconds">
 
