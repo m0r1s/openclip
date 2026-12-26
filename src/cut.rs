@@ -731,17 +731,20 @@ pub fn parts(src: &Path) -> [bool; 3] {
     [0, 1, 2].map(|i| list.iter().any(|t| t.part == Some(i)))
 }
 
-/// Write one separate sound of a clip to its own file. Returns the length of the clip in seconds.
-pub fn take_part(src: &Path, out: &Path, part: usize) -> io::Result<f64> {
+/// Write one separate sound of a clip from `a` to `b` seconds to its own file. Returns the place of `a` in that file.
+pub fn take_part(src: &Path, out: &Path, part: usize, a: f64, b: f64) -> io::Result<f64> {
     let mut f = File::open(src)?;
     let (ftyp, mut tracks) = index(&mut f)?;
-    let end = tracks.iter().filter(|t| t.video).flat_map(|t| t.samples.last().map(|s| t.time(s) + s.len as f64 / t.scale as f64)).fold(0.0, f64::max);
     tracks.retain(|t| t.part == Some(part));
-    if tracks.is_empty() || end <= 0.0 {
-        return Err(bad("no such sound"));
-    }
-    write(&mut f, out, &ftyp, &tracks, 0.0, end)?;
-    Ok(end)
+    let t = tracks.first_mut().ok_or(bad("no such sound"))?;
+    // A little more on both sides: the decoder needs it to start clean.
+    let keep: Vec<Sample> = t.samples.iter().filter(|s| t.time(s) > a - 0.2 && t.time(s) < b + 0.1).copied().collect();
+    let first = keep.first().ok_or(bad("no sound here"))?.dts as i64;
+    // Without an edit list, see `source` in `cut`.
+    let start = a - (first - t.zero) as f64 / t.scale as f64;
+    (t.samples, t.zero) = (keep, first);
+    write(&mut f, out, &ftyp, &tracks[..1], 0.0, b - a + start)?;
+    Ok(start)
 }
 
 /// Sound for a new track: a file, the second in it where the clip starts, and how loud it is.

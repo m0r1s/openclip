@@ -5,7 +5,7 @@ use crate::cut::Sound;
 use crate::gfx::Img;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::SystemTime;
 use windows::core::{implement, w, Error, Interface, Result, HRESULT, BSTR, PCWSTR, PROPVARIANT};
@@ -591,33 +591,27 @@ pub fn no_video() -> windows::core::Error {
     windows::core::Error::from(E_FAIL)
 }
 
-/// The separate sounds of a clip for the player: 48 kHz stereo from second 0. They come from another thread.
+/// The separate sounds of a clip for the player.
 #[derive(Default)]
 struct Parts {
-    sound: Mutex<[Vec<i16>; 3]>,
+    sound: Arc<Tracks>,
     /// 1000 = no change.
     level: [AtomicU32; 3],
-    /// All sounds are there.
-    ready: AtomicBool,
-    /// The player is gone.
-    quit: AtomicBool,
 }
 
 impl Parts {
     /// Make the sound of the player from the parts. `time` is the place in the clip in seconds.
     fn mix(&self, out: &mut [f32], channels: usize, rate: f64, time: f64) {
-        let level = [0, 1, 2].map(|i| self.level[i].load(Ordering::Relaxed) as f32 / 1000.0);
-        if level == [1.0; 3] || !self.ready.load(Ordering::Acquire) {
+        // Until the first piece is there, the sound of the file plays on.
+        if !self.sound.on() {
             return;
         }
-        let sound = self.sound.lock().unwrap();
-        for (k, o) in out.chunks_exact_mut(channels).enumerate() {
-            let at = ((time + k as f64 / rate) * crate::audio::RATE as f64).round() as i64;
-            for (c, o) in o.iter_mut().enumerate() {
-                let i = at * 2 + (c & 1) as i64;
-                *o = if c > 1 || i < 0 { 0.0 } else { (0..3).map(|p| sound[p].get(i as usize).map_or(0.0, |x| *x as f32 * level[p] / 32768.0)).sum() };
-            }
+        let level = [0, 1, 2].map(|i| self.level[i].load(Ordering::Relaxed) as f32 / 1000.0);
+        if level == [1.0; 3] {
+            // The user can change a level at any moment.
+            return self.sound.go(time);
         }
+        self.sound.play(out, channels, rate, time, &level);
     }
 }
 
@@ -655,7 +649,8 @@ unsafe fn tracks_to_play(path: &Path, go_on: &dyn Fn() -> bool) -> Result<Vec<u3
     Ok(same.needed().into_iter().map(|k| list[k]).collect())
 }
 
-/// The complete sound of a clip that has several tracks. A thread decodes the piece that plays and the next one,
+/// Sound that takes the place of the one that Windows plays: the complete sound of a clip that has several tracks,
+/// or its separate sounds. A thread decodes the piece that plays and the next one,
 /// so a long clip needs no more RAM than a short one.
 #[derive(Default)]
 struct Tracks {
@@ -670,8 +665,8 @@ struct Pieces {
     want: usize,
     /// The place after the last block that was played, in samples.
     next: f64,
-    /// Number of the piece and its sound, 48 kHz stereo.
-    got: Vec<(usize, Vec<i16>)>,
+    /// Number of the piece and its sounds, 48 kHz stereo.
+    got: Vec<(usize, Vec<Vec<i16>>)>,
     quit: bool,
 }
 
@@ -688,38 +683,79 @@ impl Tracks {
             let list = tracks_to_play(&path, &|| !me.now.lock().unwrap().quit).unwrap_or_default();
             me.now.lock().unwrap().on = Some(!list.is_empty());
             me.news.notify_all();
-            while !list.is_empty() {
-                let missing = |p: &Pieces| (p.want..p.want + 2).find(|n| !p.got.iter().any(|g| g.0 == *n));
-                let mut p = me.news.wait_while(me.now.lock().unwrap(), |p| !p.quit && missing(p).is_none()).unwrap();
-                if p.quit {
-                    break;
-                }
-                let n = missing(&p).unwrap();
-                let want = p.want;
-                p.got.retain(|g| g.0 == want || g.0 == want + 1);
-                drop(p);
-                let from = (n * 10) as f64;
-                let mut sum = vec![0f32; Self::PIECE * 2];
-                for i in &list {
-                    let v = pcm_of(&path, *i, from, from + 10.0).unwrap_or_default();
-                    sum.iter_mut().zip(v).for_each(|(o, x)| *o += x);
-                }
-                let v = sum.iter().map(|x| (x * 32767.0) as i16).collect();
-                me.now.lock().unwrap().got.push((n, v));
-                me.news.notify_all();
+            if !list.is_empty() {
+                me.serve(&|from| {
+                    let mut sum = vec![0f32; Self::PIECE * 2];
+                    for i in &list {
+                        let v = pcm_of(&path, *i, from, from + 10.0).unwrap_or_default();
+                        sum.iter_mut().zip(v).for_each(|(o, x)| *o += x);
+                    }
+                    vec![Self::short(&sum)]
+                });
             }
             CoUninitialize();
         });
     }
 
-    /// The player goes to this second.
-    fn go(&self, time: f64) {
-        self.now.lock().unwrap().want = (time.max(0.0) / 10.0) as usize;
-        self.news.notify_all();
+    /// The same for the separate sounds: game, voice and microphone.
+    fn start_parts(self: &Arc<Self>, path: &Path) {
+        let (me, path) = (self.clone(), path.to_path_buf());
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            me.serve(&|from| {
+                let one = |i| {
+                    let step = std::env::temp_dir().join(own_name("part"));
+                    let v = crate::cut::take_part(&path, &step, i, from, from + 10.0).ok().and_then(|at| pcm(&step, at, at + 10.0).ok());
+                    let _ = std::fs::remove_file(&step);
+                    // A clip does not need to have all three.
+                    Self::short(&v.unwrap_or_default())
+                };
+                (0..3).map(one).collect()
+            });
+            CoUninitialize();
+        });
     }
 
-    /// Put the complete sound in place of the track that Windows plays. False: that track is right.
-    fn play(&self, out: &mut [f32], channels: usize, rate: f64, time: f64) -> bool {
+    fn short(v: &[f32]) -> Vec<i16> {
+        v.iter().map(|x| (x * 32767.0) as i16).collect()
+    }
+
+    /// Get the pieces ready until the player is gone. `load` gives the sounds of 10 s from a second.
+    fn serve(&self, load: &dyn Fn(f64) -> Vec<Vec<i16>>) {
+        loop {
+            let missing = |p: &Pieces| (p.want..p.want + 2).find(|n| !p.got.iter().any(|g| g.0 == *n));
+            let mut p = self.news.wait_while(self.now.lock().unwrap(), |p| !p.quit && missing(p).is_none()).unwrap();
+            if p.quit {
+                break;
+            }
+            let n = missing(&p).unwrap();
+            let want = p.want;
+            p.got.retain(|g| g.0 == want || g.0 == want + 1);
+            drop(p);
+            let v = load((n * 10) as f64);
+            let mut p = self.now.lock().unwrap();
+            p.got.push((n, v));
+            p.on = Some(true);
+            drop(p);
+            self.news.notify_all();
+        }
+    }
+
+    /// The first piece is there.
+    fn on(&self) -> bool {
+        self.now.lock().unwrap().on == Some(true)
+    }
+
+    /// The player goes to this second.
+    fn go(&self, time: f64) {
+        let want = (time.max(0.0) / 10.0) as usize;
+        if std::mem::replace(&mut self.now.lock().unwrap().want, want) != want {
+            self.news.notify_all();
+        }
+    }
+
+    /// Put the sum of the sounds, each with its level, in place of the track that Windows plays. False: that track is right.
+    fn play(&self, out: &mut [f32], channels: usize, rate: f64, time: f64, level: &[f32]) -> bool {
         let p = self.now.lock().unwrap();
         let mut p = self.news.wait_timeout_while(p, Self::WAIT, |p| !p.quit && p.on.is_none()).unwrap().0;
         if p.on != Some(true) || p.quit {
@@ -743,7 +779,8 @@ impl Tracks {
             let at = first + (k as f64 * step).round() as usize;
             let piece = p.got.iter().find(|g| g.0 == at / Self::PIECE);
             for (c, o) in o.iter_mut().enumerate() {
-                *o = piece.filter(|_| c < 2).map_or(0.0, |g| g.1[at % Self::PIECE * 2 + c] as f32 / 32768.0);
+                let i = at % Self::PIECE * 2 + c;
+                *o = piece.filter(|_| c < 2).map_or(0.0, |g| g.1.iter().zip(level).map(|(v, l)| v.get(i).map_or(0.0, |x| *x as f32 * l / 32768.0)).sum());
             }
         }
         true
@@ -881,7 +918,7 @@ impl IMFTransform_Impl for Louder_Impl {
                 #[cfg(test)]
                 let before = all.to_vec();
                 let (ch, rate, time) = (ch.max(1) as usize, rate as f64, s.GetSampleTime().unwrap_or(0) as f64 / 1e7);
-                if !self.tracks.play(all, ch, rate, time) {
+                if !self.tracks.play(all, ch, rate, time, &[1.0]) {
                     self.parts.mix(all, ch, rate, time);
                 }
                 #[cfg(test)]
@@ -1141,6 +1178,7 @@ impl Player {
             self.to.set(Some(t));
             self.over.set(None);
             self.tracks.go(t);
+            self.parts.sound.go(t);
             let _ = e.e.SetCurrentTime(t);
         }
     }
@@ -1166,28 +1204,12 @@ impl Player {
     pub fn gain(&self, g: f32) {
         self.gain.store((g * 1000.0) as u32, Ordering::Relaxed);
     }
-    /// Get the separate sounds of the clip ready, so that `levels` works. About 0.1 s for 30 s of clip.
-    pub fn load_parts(&self) {
-        if self.loading.replace(true) {
-            return;
+    /// Get the separate sounds of the clip ready, so that `levels` works.
+    pub unsafe fn load_parts(&self) {
+        if !self.loading.replace(true) {
+            self.parts.sound.go(self.pos());
+            self.parts.sound.start_parts(&self.path);
         }
-        let (parts, path) = (self.parts.clone(), self.path.clone());
-        std::thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            for i in 0..3 {
-                let step = std::env::temp_dir().join(own_name("part"));
-                let v = crate::cut::take_part(&path, &step, i).ok().and_then(|len| pcm(&step, 0.0, len).ok());
-                let _ = std::fs::remove_file(&step);
-                if parts.quit.load(Ordering::Relaxed) {
-                    break;
-                }
-                if let Some(v) = v {
-                    parts.sound.lock().unwrap()[i] = v.iter().map(|x| (x * 32767.0) as i16).collect();
-                }
-            }
-            parts.ready.store(true, Ordering::Release);
-            CoUninitialize();
-        });
     }
     /// Game, voice and microphone. 1.0 = no change.
     pub fn levels(&self, v: [f32; 3]) {
@@ -1229,7 +1251,7 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         unsafe {
-            self.parts.quit.store(true, Ordering::Relaxed);
+            self.parts.sound.quit();
             self.tracks.quit();
             // Without an engine the thread sees `quit` and ends the player itself.
             let mut w = self.start.wish.lock().unwrap();
@@ -1417,7 +1439,6 @@ mod tests {
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
             for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
                 let mut p = Player::open(Path::new(f), HWND::default(), 0);
-                p.parts.ready.store(true, Ordering::Relaxed);
                 let t = std::time::Instant::now();
                 while t.elapsed().as_millis() < 1500 && HEARD.lock().unwrap().len() < 6 {
                     if p.ready() {
@@ -1498,12 +1519,14 @@ mod tests {
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
             let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_OUT").unwrap());
             let clip = dir.join("three tones.mp4");
+            // Else the new one gets another name.
+            let _ = std::fs::remove_file(&clip);
             crate::cut::tests::clip_with_parts(&clip);
             assert_eq!(crate::cut::parts(&clip), [true; 3]);
             let mut p = Player::open(&clip, HWND::default(), 0);
             let t = std::time::Instant::now();
             p.load_parts();
-            while !p.parts.ready.load(Ordering::Relaxed) || !p.ready() {
+            while !p.parts.sound.on() || !p.ready() {
                 p.update();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -1558,8 +1581,8 @@ mod tests {
                 let mix = some(&pcm(&out, 0.0, 4.4).unwrap());
                 let each: Vec<_> = (0..3).filter(|i| left[*i]).map(|i| {
                     let one = dir.join("one.part");
-                    let len = crate::cut::take_part(&out, &one, i).unwrap();
-                    some(&pcm(&one, 0.0, len).unwrap())
+                    let at = crate::cut::take_part(&out, &one, i, 0.0, 4.4).unwrap();
+                    some(&pcm(&one, at, at + 4.4).unwrap())
                 }).collect();
                 println!("{how:?}: {ms} ms, mix {mix:?}, parts {each:?}");
                 assert!(mix.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.025));

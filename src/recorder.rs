@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-/// Posted to the tray window after a save. wParam is 1 for success.
+/// Posted to the tray window after a save. The result is in `RESULTS`.
 pub const WM_APP_SAVED: u32 = WM_APP + 2;
 
 pub const STATE_STARTING: u32 = 0;
