@@ -1038,7 +1038,7 @@ impl Ui {
             imgs: HashMap::new(),
             asked: HashSet::new(),
             query: String::new(),
-            favs: std::fs::read_to_string(Settings::favorites_path()).unwrap_or_default().lines().map(PathBuf::from).collect(),
+            favs: settings::read_text(&Settings::favorites_path()).unwrap_or_default().lines().map(PathBuf::from).collect(),
             fav_only: false,
             scroll: 0.0,
             scroll_to: 0.0,

@@ -639,7 +639,7 @@ impl App {
     /// Read `openclip.ini` again. Start the recorder again only when a recorder setting changed.
     unsafe fn reload(&mut self) {
         let new = Settings::load();
-        if new == self.settings {
+        if new.unread || new == self.settings {
             return;
         }
         let old = std::mem::replace(&mut self.settings, new);

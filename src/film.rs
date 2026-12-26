@@ -879,7 +879,7 @@ fn place() -> PathBuf {
 }
 
 fn folders() -> Vec<PathBuf> {
-    std::fs::read_to_string(place()).unwrap_or_default().lines().map(PathBuf::from).filter(|p| p.is_absolute()).collect()
+    crate::settings::read_text(&place()).unwrap_or_default().lines().map(PathBuf::from).filter(|p| p.is_absolute()).collect()
 }
 
 /// `on`: a recording starts there. Else: one is complete.

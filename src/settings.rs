@@ -193,6 +193,8 @@ pub struct Settings {
     pub told: String,
     /// Games that the user added: the program and the name.
     pub games: Vec<(String, String)>,
+    /// The file is there, but nobody could read it. These are the defaults, and they must not replace it.
+    pub unread: bool,
 }
 
 impl Default for Settings {
@@ -231,18 +233,60 @@ impl Default for Settings {
             log: true,
             told: String::new(),
             games: vec![],
+            unread: false,
         }
     }
 }
 
 /// Another process can read the file at any time. It must see the old text or the new one, never a part.
 pub fn write_whole(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
     let new = path.with_extension(format!("{}.new", std::process::id()));
-    if std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, path)).is_ok() {
-        return Ok(());
+    // After a power cut the name must not be there without the text.
+    let mut r = std::fs::File::create(&new).and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()));
+    if r.is_ok() {
+        // Another program can hold the old file for a moment. After an error the old text stays.
+        for i in 0..10 {
+            r = std::fs::rename(&new, path);
+            if r.is_ok() {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5 * i));
+        }
     }
     let _ = std::fs::remove_file(&new);
-    std::fs::write(path, text)
+    r
+}
+
+/// The text of a file that the user can change with any editor: UTF-8, UTF-16 or the old code page of Windows.
+pub fn read_text(path: &std::path::Path) -> std::io::Result<String> {
+    let mut r = std::fs::read(path);
+    for _ in 0..10 {
+        if r.as_ref().map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true) || path.is_dir() {
+            break;
+        }
+        // Another program can hold the file for a moment.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        r = std::fs::read(path);
+    }
+    let d = r?;
+    let words = |of: fn([u8; 2]) -> u16| String::from_utf16_lossy(&d[2..].chunks_exact(2).map(|c| of([c[0], c[1]])).collect::<Vec<_>>());
+    Ok(match &d[..] {
+        [0xff, 0xfe, ..] => words(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => words(u16::from_be_bytes),
+        _ => {
+            let d = d.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&d);
+            std::str::from_utf8(d).map_or_else(|_| code_page(d), |t| t.to_string())
+        }
+    })
+}
+
+fn code_page(d: &[u8]) -> String {
+    use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+    // One byte is never more than one unit.
+    let mut v = vec![0u16; d.len()];
+    let n = unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), d, Some(&mut v)) };
+    String::from_utf16_lossy(&v[..n.max(0) as usize])
 }
 
 impl Settings {
@@ -258,11 +302,12 @@ impl Settings {
 
     fn load_from(path: &std::path::Path) -> Self {
         let mut s = Settings::default();
-        let text = match std::fs::read_to_string(path) {
+        let text = match read_text(path) {
             Ok(text) => text,
             Err(e) => {
                 // A first run has no file. An unreadable one may say to keep the log off.
-                s.log = e.kind() == std::io::ErrorKind::NotFound;
+                s.unread = e.kind() != std::io::ErrorKind::NotFound;
+                s.log = !s.unread;
                 return s;
             }
         };
@@ -334,6 +379,9 @@ impl Settings {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        if self.unread {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let text = format!(
             "clip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
             self.clip_seconds,
@@ -505,6 +553,33 @@ mod tests {
         for (i, c) in no.iter().enumerate() {
             assert!(!test(c), "no {i}");
         }
+    }
+
+    /// Editors write the file in different forms. And a file that nobody can read is not lost with the next save.
+    #[test]
+    fn all_forms_of_text() {
+        let dir = std::env::temp_dir().join(format!("openclip-text-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let p = dir.join("openclip.ini");
+        let t = "fps=30\r\nname=Caf\u{e9}\r\n";
+        let wide = |b: fn(u16) -> [u8; 2]| "\u{feff}".encode_utf16().chain(t.encode_utf16()).flat_map(b).collect::<Vec<u8>>();
+        for d in [t.as_bytes().to_vec(), [b"\xef\xbb\xbf", t.as_bytes()].concat(), wide(u16::to_le_bytes), wide(u16::to_be_bytes)] {
+            std::fs::write(&p, d).unwrap();
+            let s = Settings::load_from(&p);
+            assert_eq!((s.fps, &s.name[..]), (30, "Caf\u{e9}"));
+        }
+        // The old code page is different on each PC. The other lines are right in all of them.
+        std::fs::write(&p, b"fps=30\r\nname=Caf\xe9\r\nquality=33").unwrap();
+        let s = Settings::load_from(&p);
+        assert!((s.fps, s.quality) == (30, 33) && s.name.starts_with("Caf") && !s.unread);
+        write_whole(&p, "a").unwrap();
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(&mut std::fs::File::options(), 0).read(true).open(&p).unwrap();
+        assert!(Settings::load_from(&p).unread && Settings::load_from(&p).save().is_err());
+        assert!(write_whole(&p, "bb").is_err());
+        drop(held);
+        assert_eq!(read_text(&p).unwrap(), "a");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
