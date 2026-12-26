@@ -417,7 +417,7 @@ impl App {
                 popup("filming", None);
             }
         } else {
-            let path = film::LAST.lock().unwrap().clone().filter(|_| !matches!(what, film::FAILED | film::KEPT));
+            let path = film::done(what);
             let kind = match what {
                 film::SAVED => "filmed",
                 film::FULL => "filmfull",

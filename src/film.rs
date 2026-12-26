@@ -33,8 +33,15 @@ pub const STARTED: usize = 3;
 /// The last step was not possible now. The data is safe, and `rescue_later` tries again.
 pub const KEPT: usize = 4;
 
-/// The last recording that was saved, for the popup.
-pub static LAST: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The recordings that were saved, with SAVED or FULL, until the tray program shows its popup.
+/// Two can end at almost the same moment.
+static DONE: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(vec![]);
+
+/// The recording that belongs to a message.
+pub fn done(what: usize) -> Option<PathBuf> {
+    let mut l = DONE.lock().unwrap();
+    l.iter().position(|x| x.0 == what).map(|i| l.remove(i).1)
+}
 
 /// The names of the two files while the recording runs.
 const DATA: &str = "openclip-film";
@@ -175,9 +182,10 @@ fn run(s: Setup, rx: Receiver<Msg>, waiting: Arc<AtomicU64>, shared: Arc<Shared>
             println!("recorded {} (index {} ms)", p.display(), t.elapsed().as_millis());
             let size = std::fs::metadata(&p).map_or(0, |m| m.len());
             crate::log::note(format!("Recording saved: {:.1} MB, index {} ms", size as f64 / 1e6, t.elapsed().as_millis()));
-            *LAST.lock().unwrap() = Some(p);
             remember(&folder, false);
-            tell(&shared, if full { FULL } else { SAVED });
+            let what = if full { FULL } else { SAVED };
+            DONE.lock().unwrap().push((what, p));
+            tell(&shared, what);
         }
         Err(e) => {
             println!("recording not saved: {e}");
@@ -303,6 +311,26 @@ fn head() -> Vec<u8> {
     v
 }
 
+/// The two new files of a recording. They have the same name: after a crash, only the name says that they belong together.
+fn pair(folder: &Path, name: &str) -> io::Result<((File, PathBuf), (File, PathBuf))> {
+    // Others can read, but only this program writes.
+    let make = |p: &Path| File::options().read(true).write(true).create_new(true).share_mode(1).open(p);
+    let mut i = 1;
+    loop {
+        let name = if i > 1 { format!("{name} {i}") } else { name.to_string() };
+        let (a, b) = (folder.join(format!("{name}.{DATA}")), folder.join(format!("{name}.{LIST}")));
+        let r = make(&a).and_then(|f| {
+            make(&b).map(|l| (f, l)).inspect_err(|_| {
+                let _ = std::fs::remove_file(&a);
+            })
+        });
+        match r {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && i < 100 => i += 1,
+            r => return r.map(|(f, l)| ((f, a), (l, b))),
+        }
+    }
+}
+
 impl Writer {
     fn new(s: Setup) -> io::Result<Writer> {
         if s.sps.len() < 4 || s.pps.is_empty() {
@@ -314,21 +342,7 @@ impl Writer {
         }
         let t = unsafe { GetLocalTime() };
         let name = format!("Recording {:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-        let make = |end: &str| -> io::Result<(File, PathBuf)> {
-            let mut i = 1;
-            loop {
-                let p = s.folder.join(if i > 1 { format!("{name} {i}.{end}") } else { format!("{name}.{end}") });
-                // Others can read, but only this program writes.
-                match File::options().read(true).write(true).create_new(true).share_mode(1).open(&p) {
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists && i < 100 => i += 1,
-                    f => return Ok((f?, p)),
-                }
-            }
-        };
-        let (mut data, a) = make(DATA)?;
-        let (mut list, b) = make(LIST).inspect_err(|_| {
-            let _ = std::fs::remove_file(&a);
-        })?;
+        let ((mut data, a), (mut list, b)) = pair(&s.folder, &name)?;
         data.write_all(&head())?;
         let mut v = MAGIC.to_vec();
         for x in [s.fps, s.size.0, s.size.1] {
@@ -922,7 +936,7 @@ pub fn rescue_later(folder: PathBuf, name: Naming, shared: Arc<Shared>) {
                     crate::log::note(format!("Recordings completed that a crash or a full disk left: {}", saved.len()));
                 }
                 if let Some(p) = saved.last() {
-                    *LAST.lock().unwrap() = Some(p.clone());
+                    DONE.lock().unwrap().push((SAVED, p.clone()));
                     tell(&shared, SAVED);
                 }
                 if !more {
@@ -976,6 +990,23 @@ fn rescue(folder: &Path, name: &Naming) -> (Vec<PathBuf>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An index from before has the name: both new files get the next one. And each message gets its own recording.
+    #[test]
+    fn two_files_one_name() {
+        let d = std::env::temp_dir().join(format!("openclip pair {}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(format!("Recording.{LIST}")), "old").unwrap();
+        let ((f, a), (l, b)) = pair(&d, "Recording").unwrap();
+        assert_eq!((&a, &b), (&d.join(format!("Recording 2.{DATA}")), &d.join(format!("Recording 2.{LIST}"))));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3);
+        drop((f, l));
+        std::fs::remove_dir_all(&d).unwrap();
+
+        // Numbers that no other test uses.
+        DONE.lock().unwrap().extend([(91, "a".into()), (92, "b".into()), (91, "c".into())]);
+        assert_eq!([91, 92, 91, 91].map(done), [Some("a".into()), Some("b".into()), Some("c".into()), None]);
+    }
     use crate::audio::AudioShared;
 
     /// The parameter sets in an `avcC` box.
@@ -1271,7 +1302,7 @@ mod tests {
         }
         assert!(!film.ended());
         film.stop().join().unwrap();
-        let done = LAST.lock().unwrap().clone().unwrap();
+        let done = done(SAVED).unwrap();
         assert_eq!(crate::games::label(&done).as_deref(), Some("Test Game"));
         // The files as they were in the middle, with half an entry at the end.
         let name = shared.name.lock().unwrap().clone();
