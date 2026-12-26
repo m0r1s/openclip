@@ -46,6 +46,9 @@ fn plan(w: u32, h: u32, fps: f64, len: f64, bytes: f64, most: f64) -> Plan {
     let video = all - if audio > 0 { audio } else { crate::audio::AAC_BITRATE } as f64;
     let video = video.clamp(100_000.0, 60_000_000.0);
     let fps = fps.round().max(1.0) as u32;
+    // The H.264 encoders of graphics cards take no side with more than 4096 pixels.
+    let long = w.max(h).max(4096);
+    let (w, h) = (w * 4096 / long, h * 4096 / long);
     // Bits for each pixel. Below that, games show blocks.
     let fits = |h2: u32, f: u32| video / (w as f64 * h2 as f64 / h as f64 * h2 as f64 * f as f64) >= 0.055;
     let steps = [(h, 60), (1080, 60), (720, 60), (720, 30), (540, 30), (480, 30), (360, 30), (270, 30)];
@@ -77,8 +80,24 @@ unsafe fn manager() -> Result<IMFDXGIDeviceManager> {
     Ok(m)
 }
 
+/// Encode the pictures from second `a` to `b` again, for the start of a cut: each one, in the same size and with
+/// so many bits that nobody sees a difference.
+pub unsafe fn again(src: &Path, out: &Path, a: f64, b: f64) -> Result<()> {
+    let (w, h, fps) = look(src)?;
+    let bytes = std::fs::metadata(src)?.len() as f64;
+    let bits = (bytes * 16.0 / seconds(src)?.max(1.0)).max(w as f64 * h as f64 * fps * 0.2).clamp(4e6, 120e6);
+    let p = Plan { w, h, fps: fps.round().max(1.0) as u32, video: bits as u32, audio: 0 };
+    if let Ok(g) = manager() {
+        if video(src, out, a, b, &p, Some(&g), true, &|_| {}).is_ok() {
+            return Ok(());
+        }
+    }
+    video(src, out, a, b, &p, None, true, &|_| {})
+}
+
 /// Encode the picture from `a` to `b` seconds. `step` gets the part that is done.
-unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&IMFDXGIDeviceManager>, step: &dyn Fn(f32)) -> Result<()> {
+/// `each`: each picture one time, whatever its length is.
+unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&IMFDXGIDeviceManager>, each: bool, step: &dyn Fn(f32)) -> Result<()> {
     let at = attributes()?;
     at.SetUINT32(if gpu.is_some() { &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING } else { &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING }, 1)?;
     let to = attributes()?;
@@ -109,6 +128,18 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         Ok(t)
     };
     rd.SetCurrentMediaType(v, None, &kind(&MFVideoFormat_NV12)?)?;
+    // The scaler of Windows makes a constant frame rate: it leaves pictures out when the file tells a wrong one.
+    if let Ok(x) = rd.cast::<IMFSourceReaderEx>() {
+        for i in 0.. {
+            let mut t = None;
+            if x.GetTransformForStream(v, i, None, &mut t).is_err() {
+                break;
+            }
+            if let Some(a) = t.and_then(|t| t.GetAttributes().ok()) {
+                let _ = a.SetUINT32(&MF_XVP_DISABLE_FRC, 1);
+            }
+        }
+    }
 
     let wr = MFCreateSinkWriterFromURL(PCWSTR(name.as_ptr()), None, &to)?;
     let t = kind(&MFVideoFormat_H264)?;
@@ -121,7 +152,7 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
     how.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, p.video)?;
     how.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, p.video.saturating_mul(2))?;
     how.SetUINT32(&CODECAPI_AVEncMPVGOPSize, p.fps * 4)?;
-    how.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 2)?;
+    how.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, if each { 0 } else { 2 })?;
     how.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 100)?;
     let inp = kind(&MFVideoFormat_NV12)?;
     inp.SetUINT64(&MF_MT_FRAME_RATE, pack(p.fps, 1))?;
@@ -154,7 +185,7 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         }
         let Some(s) = sample else { continue };
         // The place in the new frame rate. More pictures than places: the others are left out.
-        let n = ((t - a) * p.fps as f64 + 0.01).floor() as i64;
+        let n = if each { last + 1 } else { ((t - a) * p.fps as f64 + 0.01).floor() as i64 };
         if t < a - 0.002 || n <= last {
             continue;
         }
@@ -170,6 +201,9 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
     }
     if last < 0 {
         return Err(no_video());
+    }
+    if each {
+        return wr.Finalize();
     }
     fill(&before, last + 1, ((b - a) * p.fps as f64).round() as i64)?;
     wr.Finalize()
@@ -204,7 +238,7 @@ pub unsafe fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn
     let bytes = std::fs::metadata(src)?.len() as f64 * (b - a) / len.max(0.01);
     if bytes < limit as f64 * 1.1 {
         if let Ok(t) = make_cut(src, &out, a, b, &how) {
-            if std::fs::metadata(&out)?.len() <= limit && cut::is_h264(&out) && same_picture(src, &out, a, t) {
+            if std::fs::metadata(&out)?.len() <= limit && cut::is_h264(&out) && !cut::hides(&out, false) && same_picture(src, &out, a, t) {
                 step(1.0);
                 return Ok(out);
             }
@@ -220,12 +254,12 @@ pub unsafe fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn
         let voice = make_cut(src, &sound, a, b, &Sound { no_video: true, bitrate: p.audio, ..how }).is_ok();
         let mut gpu = manager().ok();
         for _ in 0..4 {
-            if let Err(e) = video(src, &pic, a, b, &p, gpu.as_ref(), step) {
+            if let Err(e) = video(src, &pic, a, b, &p, gpu.as_ref(), false, step) {
                 // Without the graphics card it is slow, but it works.
                 if gpu.take().is_none() {
                     return Err(e);
                 }
-                video(src, &pic, a, b, &p, None, step)?;
+                video(src, &pic, a, b, &p, None, false, step)?;
             }
             cut::join(&pic, voice.then_some(sound.as_path()), &out)?;
             let size = std::fs::metadata(&out)?.len();
@@ -259,6 +293,8 @@ mod tests {
         assert_eq!((p(15.0, 20.0).h, p(15.0, 20.0).fps), (1080, 60));
         assert_eq!((p(30.0, 20.0).h, p(30.0, 20.0).fps), (720, 60));
         assert_eq!((p(60.0, 20.0).h, p(60.0, 20.0).fps), (720, 30));
+        let q = plan(7680, 2160, 60.0, 5.0, 5e8, 1e9);
+        assert_eq!((q.w, q.h), (4096, 1152));
         // Never larger than the clip itself, and always even.
         let q = plan(853, 480, 30.0, 5.0, 2e7, 1e9);
         assert_eq!((q.w, q.h, q.fps), (854, 480, 30));

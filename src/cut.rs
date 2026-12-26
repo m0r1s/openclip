@@ -1,11 +1,16 @@
 //! Cut an MP4 file without a new encode of the picture.
 //!
 //! The data of each frame goes to the new file byte for byte, together with the original codec header.
+//! Only the pictures before the first keyframe of the cut are new, see below.
 //! The MP4 writer of Windows does not do that: it removes the parameter sets inside the H.264 data.
 //! Clips of some other recorders have parameter sets there that are different from the header.
 //! Without them the picture is black.
 //!
-//! The data starts at the keyframe before the cut, because the decoder needs it. These early frames
+//! A cut can start between two keyframes. The decoder needs the keyframe before it, but the user cut these
+//! pictures away and may not want to give them to others. So the pictures from the cut to the next keyframe are
+//! encoded again, and the old data starts at that keyframe (`Track::clean_start`). This works with H.264.
+//!
+//! For other formats, the data starts at the keyframe before the cut. These early frames
 //! last one tick each, together less than 3 ms, so the clip starts exactly at the cut in all players.
 //! An edit list would be the usual way, but the Windows player reads it wrongly for the picture:
 //! it shows the pictures later, not earlier. So the picture never gets one. Files with B frames have
@@ -23,7 +28,7 @@ fn bad(t: &str) -> io::Error {
 
 #[derive(Clone, Copy)]
 struct Sample {
-    /// Place in the old file, or in `Track::own`.
+    /// Place in the old file. With the bit `OWN`: place in `Track::own`.
     at: u64,
     size: u32,
     /// Decode time and length, in the time scale of the track.
@@ -32,7 +37,11 @@ struct Sample {
     /// Display time minus decode time.
     shift: i32,
     key: bool,
+    /// `Track::sets` comes before the data. `size` counts it too.
+    sets: bool,
 }
+
+const OWN: u64 = 1 << 63;
 
 #[derive(Clone)]
 struct Track {
@@ -49,8 +58,10 @@ struct Track {
     samples: Vec<Sample>,
     /// The place in the track that is second 0 of the clip. In the time scale of the track.
     zero: i64,
-    /// New sound data. When it is there, `Sample::at` counts in it.
-    own: Option<Vec<u8>>,
+    /// New data, see `OWN`.
+    own: Vec<u8>,
+    /// The parameter sets for keyframes after a part with other ones.
+    sets: Vec<u8>,
 }
 
 fn be32(d: &[u8], i: usize) -> io::Result<u32> {
@@ -179,7 +190,7 @@ fn mkv(f: &File) -> io::Result<Vec<Track>> {
                     }
                     let head = k as u64 + 3;
                     // A block in a group is a keyframe when it has no reference. That comes after it.
-                    t.samples.push(Sample { at: from + head, size: (n - head) as u32, dts: time.max(0) as u64, len: 0, shift: 0, key: id == 0xA1 || h[k + 2] & 0x80 != 0 });
+                    t.samples.push(Sample { at: from + head, size: (n - head) as u32, dts: time.max(0) as u64, len: 0, shift: 0, key: id == 0xA1 || h[k + 2] & 0x80 != 0, sets: false });
                 }
             }
             0xFB => {
@@ -319,7 +330,7 @@ fn mkv_track(d: &[u8]) -> Option<(u64, Track)> {
             });
         }) }
     }
-    Some((nr, Track { video, part: None, scale: scale.max(1), size, hdlr, head, stsd, tkhd_matrix: MATRIX, samples: vec![], zero: 0, own: None }))
+    Some((nr, Track { video, part: None, scale: scale.max(1), size, hdlr, head, stsd, tkhd_matrix: MATRIX, samples: vec![], zero: 0, own: vec![], sets: vec![] }))
 }
 
 /// Read the index of a file: the `ftyp` box and all sound and picture tracks.
@@ -411,7 +422,7 @@ fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
     let mut samples = Vec::with_capacity(count.min(z.len() / 4 + 1));
     for i in 0..count {
         let size = if same > 0 { same } else { be32(z, 12 + 4 * i)? };
-        samples.push(Sample { at: 0, size, dts: 0, len: 0, shift: 0, key: true });
+        samples.push(Sample { at: 0, size, dts: 0, len: 0, shift: 0, key: true, sets: false });
     }
     let (co, wide) = match find(stbl, b"stco") {
         Some(b) => (b.1, false),
@@ -488,7 +499,7 @@ fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
     // Only OpenClip has tracks with these names that are off.
     let name = h.get(24..).unwrap_or(&[]).split(|b| *b == 0).next().unwrap_or(&[]);
     let part = PARTS.iter().position(|p| p.as_bytes() == name).filter(|_| !video && be32(tkhd, 0).map_or(false, |f| f & 1 == 0));
-    Ok(Some(Track { video, part, scale, size: frame, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: None }))
+    Ok(Some(Track { video, part, scale, size: frame, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: vec![], sets: vec![] }))
 }
 
 impl Track {
@@ -502,7 +513,109 @@ impl Track {
     }
 }
 
+/// The parameter sets of an H.264 track, as they are in the data: each one after its length in 4 bytes.
+fn sets(stsd: &[u8]) -> io::Result<Vec<u8>> {
+    let short = || bad("short avcC");
+    let i = stsd.windows(4).position(|w| w == b"avcC").ok_or(bad("no avcC"))? + 4;
+    let c = &stsd[i..];
+    // The new pictures have lengths of 4 bytes, so the old ones must have them too.
+    if c.get(4).ok_or_else(short)? & 3 != 3 {
+        return Err(bad("short lengths"));
+    }
+    let (mut out, mut i) = (vec![], 5);
+    for mask in [0x1f, 0xff] {
+        let count = c.get(i).ok_or_else(short)? & mask;
+        i += 1;
+        for _ in 0..count {
+            let n = c.get(i..i + 2).map(|n| u16::from_be_bytes([n[0], n[1]]) as usize).ok_or_else(short)?;
+            u32b(&mut out, n as u32);
+            out.extend_from_slice(c.get(i + 2..i + 2 + n).ok_or_else(short)?);
+            i += 2 + n;
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes the pictures between two seconds of the clip to a new file: each one, in the same size, and no others.
+pub type Encode<'a> = &'a dyn Fn(f64, f64, &Path) -> io::Result<()>;
+
 impl Track {
+    /// The part from sample `first` to `last` and from second `a` to `b`, without the pictures before `a`.
+    /// None: there are none, or it is not possible for this file.
+    fn clean_start(&self, f: &mut File, (first, last): (usize, usize), a: f64, b: f64, step: &Path, encode: Encode) -> io::Result<Option<Track>> {
+        let v = &self.samples[first..=last];
+        let shown = |s: &Sample| s.dts as i64 + s.shift as i64;
+        let place = |t: f64| (t * self.scale as f64).round() as i64 + self.zero;
+        // The same first picture as in `hide_outside`.
+        let from = place(a) - v[0].len as i64 / 2;
+        if self.stsd.get(20..24) != Some(b"avc1") || self.tkhd_matrix != MATRIX || !v.iter().any(|s| shown(s) <= from) {
+            return Ok(None);
+        }
+        let old_sets = sets(&self.stsd)?;
+        let start = v.iter().map(shown).filter(|t| *t > from).min().ok_or(bad("no picture"))?;
+        // The next keyframe at which a decoder can start with other parameter sets.
+        let mut next = None;
+        for (i, s) in v.iter().enumerate().filter(|(_, s)| s.key && shown(s) > start) {
+            let mut d = vec![0; s.size as usize];
+            f.seek(SeekFrom::Start(s.at))?;
+            f.read_exact(&mut d)?;
+            let mut k = 0;
+            while let Some(n) = d.get(k..k + 5).filter(|n| n[4] & 0x1f != 5) {
+                k = k.saturating_add(4 + u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize);
+            }
+            if k + 5 <= d.len() {
+                next = Some(i);
+                break;
+            }
+        }
+        let end = next.map_or(place(b), |i| shown(&v[i]));
+        let mut times: Vec<i64> = v.iter().map(shown).filter(|t| (start..end).contains(t)).collect();
+        times.sort();
+        let sec = |t: i64| (t - self.zero) as f64 / self.scale as f64;
+        encode(sec(start), sec(end), step)?;
+
+        let mut g = File::open(step)?;
+        let new = index(&mut g)?.1.into_iter().find(|t| t.video).ok_or(bad("no new picture"))?;
+        if new.samples.len() != times.len() || new.size != self.size {
+            return Err(bad(&format!("{} new pictures, not {}", new.samples.len(), times.len())));
+        }
+        let new_sets = sets(&new.stsd)?;
+        let mut order: Vec<i64> = new.samples.iter().map(shown).collect();
+        order.sort();
+        let (mut own, mut out, mut dts) = (vec![], vec![], 0u64);
+        for (i, s) in new.samples.iter().enumerate() {
+            let at = own.len();
+            if s.key {
+                own.extend_from_slice(&new_sets);
+            }
+            let data = own.len();
+            own.resize(data + s.size as usize, 0);
+            g.seek(SeekFrom::Start(s.at))?;
+            g.read_exact(&mut own[data..])?;
+            // Each new picture gets the time of the old one that it shows.
+            let time = times[order.binary_search(&shown(s)).unwrap_or(i)] - start;
+            let len = (times.get(i + 1).copied().unwrap_or(end) - times[i]).max(1) as u32;
+            out.push(Sample { at: at as u64 | OWN, size: (own.len() - at) as u32, dts, len, shift: (time - dts as i64) as i32, key: s.key, sets: false });
+            dts += len as u64;
+        }
+        // Pictures after the keyframe that are shown before it need the ones that are gone. The new ones show them.
+        let mut gone = 0;
+        for s in v.iter().skip(next.unwrap_or(v.len())) {
+            if shown(s) < end {
+                gone += s.len;
+                continue;
+            }
+            let mut n = Sample { dts, len: s.len + std::mem::take(&mut gone), shift: (shown(s) - start - dts as i64) as i32, sets: s.key, ..*s };
+            if s.key {
+                // A player can go from the new pictures to each of these keyframes.
+                n.size += old_sets.len() as u32;
+            }
+            dts += n.len as u64;
+            out.push(n);
+        }
+        Ok(Some(Track { samples: out, zero: self.zero - start, own, sets: old_sets, ..self.clone() }))
+    }
+
     /// Frames before second `a` and from second `b` get a length of one tick, and all others keep their place.
     fn hide_outside(&mut self, a: f64, b: f64) {
         // Fine ticks, so that many of them are still short.
@@ -655,7 +768,8 @@ impl Drop for Steps {
 /// `player(time)` gets the time of the first picture of the file. It returns how much later the player shows it.
 /// `a` and `b` are times of the player, so the cut starts at the picture that the user sees.
 /// `pcm(file, from, to)` gives a part of the complete sound of a file as 48 kHz stereo. Called only for a changed sound.
-pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(f64) -> f64, pcm: &dyn Fn(&Path, f64, f64) -> io::Result<Vec<f32>>) -> io::Result<f64> {
+/// `encode` works with times of the player too. After an error the pictures before the start stay in the file, hidden.
+pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(f64) -> f64, pcm: &dyn Fn(&Path, f64, f64) -> io::Result<Vec<f32>>, encode: Encode) -> io::Result<f64> {
     let mut f = File::open(src)?;
     let (ftyp, mut tracks) = index(&mut f)?;
     // Of several pictures the first one stays: Windows plays that one too.
@@ -676,8 +790,21 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(
     let test = v.samples[first..=last].iter().filter(|s| s.key).map(|s| v.time(s) - a).filter(|t| *t >= 0.0).min_by(|x, y| (x - (b - a) / 2.0).abs().total_cmp(&(y - (b - a) / 2.0).abs())).unwrap_or(0.0);
     for t in &mut tracks {
         if t.video {
-            t.samples = t.samples[first..=last].to_vec();
-            t.hide_outside(a, b);
+            let step = Steps(vec![out.with_extension("openclip-start.mp4")]);
+            let clean = if how.no_video { Ok(None) } else { t.clean_start(&mut f, (first, last), a, b, &step.0[0], &|x, y, p| encode(x + late, y + late, p)) };
+            if let Err(e) = &clean {
+                #[cfg(test)]
+                println!("no clean start: {e}");
+                crate::log::note(format!("The pictures before the start of a cut stay in the file: {e}"));
+            }
+            if let Ok(Some(n)) = clean {
+                *t = n;
+                let first = t.time(&t.samples[0]);
+                t.hide_outside(first, b);
+            } else {
+                t.samples = t.samples[first..=last].to_vec();
+                t.hide_outside(a, b);
+            }
         } else if !t.foreign() {
             // One more frame at the start: the decoder needs it to start clean.
             let room = 1.5 * t.samples[0].len as f64 / t.scale as f64;
@@ -763,7 +890,7 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(
     }
     // Windows reads an edit list that starts inside of the sound in the wrong direction: the sound comes late.
     // So the sound starts with the first complete frame, and up to 21 ms before it are silent.
-    for t in tracks.iter_mut().filter(|t| !t.video && t.own.is_none()) {
+    for t in tracks.iter_mut().filter(|t| !t.video && t.own.is_empty()) {
         let from = (a * t.scale as f64).round() as i64 + t.zero;
         let keep: Vec<Sample> = t.samples.iter().filter(|s| s.dts as i64 >= from).copied().collect();
         if !keep.is_empty() {
@@ -787,13 +914,13 @@ pub fn join(video: &Path, sound: Option<&Path>, out: &Path) -> io::Result<()> {
             let mut data = vec![];
             for x in &mut t.samples {
                 s.seek(SeekFrom::Start(x.at))?;
-                x.at = data.len() as u64;
+                x.at = data.len() as u64 | OWN;
                 let n = data.len() + x.size as usize;
                 data.resize(n, 0);
-                s.read_exact(&mut data[x.at as usize..])?;
+                s.read_exact(&mut data[n - x.size as usize..])?;
             }
             t.samples.retain(|x| (x.dts as i64 - t.zero) as f64 / (t.scale as f64) < end);
-            t.own = Some(data);
+            t.own = data;
             tracks.push(t);
         }
     }
@@ -805,6 +932,14 @@ pub fn join(video: &Path, sound: Option<&Path>, out: &Path) -> io::Result<()> {
 pub fn is_ours(src: &Path) -> bool {
     let read = || index(&mut File::open(src)?);
     read().map_or(false, |(_, t)| t.iter().any(|t| t.video && t.hdlr.windows(9).any(|w| w == b"OpenClip\0")))
+}
+
+/// Are there pictures in the file that no player shows? See the top of this file. `start`: only those before the first
+/// one that the player shows. After the end there can be up to three.
+pub fn hides(src: &Path, start: bool) -> bool {
+    let read = || index(&mut File::open(src)?);
+    let most = if start { 1 } else { usize::MAX };
+    read().map_or(false, |(_, t)| t.iter().any(|t| t.video && t.samples.iter().take(most).any(|s| (s.len as f64 / t.scale as f64) < 0.0005)))
 }
 
 /// Is the picture H.264?
@@ -845,7 +980,7 @@ fn own_sound(t: &mut Track, read: &mut dyn FnMut(f64, f64) -> io::Result<Vec<f32
     let mut at = 0;
     t.samples = sizes.iter().enumerate().map(|(i, s)| {
         at += *s as u64;
-        Sample { at: at - *s as u64, size: *s, dts: i as u64 * FRAME as u64, len: FRAME as u32, shift: 0, key: true }
+        Sample { at: (at - *s as u64) | OWN, size: *s, dts: i as u64 * FRAME as u64, len: FRAME as u32, shift: 0, key: true, sets: false }
     }).collect();
     t.samples.truncate(count + 1);
     t.scale = RATE as u32;
@@ -856,7 +991,7 @@ fn own_sound(t: &mut Track, read: &mut dyn FnMut(f64, f64) -> io::Result<Vec<f32
         u32b(m, 1);
         mp4a(m, bitrate);
     });
-    t.own = Some(data);
+    t.own = data;
     Ok(())
 }
 
@@ -916,19 +1051,24 @@ fn write(f: &mut File, out: &Path, ftyp: &[u8], tracks: &[Track], a: f64, b: f64
         let mut i = 0;
         while i < s.len() {
             // Read what lies together in one step.
-            let (from, mut n) = (s[i].at, 0u64);
-            while i < s.len() && s[i].at == from + n && n < 1 << 26 {
+            let (from, mut n) = (s[i].at, s[i].size as u64);
+            if s[i].sets {
+                w.write_all(&t.sets)?;
+                n -= t.sets.len() as u64;
+            }
+            i += 1;
+            while i < s.len() && !s[i].sets && s[i].at == from + n && n < 1 << 26 {
                 n += s[i].size as u64;
                 i += 1;
             }
-            match &t.own {
-                Some(d) => w.write_all(&d[from as usize..(from + n) as usize])?,
-                None => {
-                    buf.resize(n as usize, 0);
-                    f.seek(SeekFrom::Start(from))?;
-                    f.read_exact(&mut buf)?;
-                    w.write_all(&buf)?;
-                }
+            if from & OWN != 0 {
+                let from = (from ^ OWN) as usize;
+                w.write_all(&t.own[from..from + n as usize])?;
+            } else {
+                buf.resize(n as usize, 0);
+                f.seek(SeekFrom::Start(from))?;
+                f.read_exact(&mut buf)?;
+                w.write_all(&buf)?;
             }
         }
     }
@@ -1204,13 +1344,35 @@ pub mod tests {
         clip(&b, 50, 101, &["OpenClip", PARTS[0], PARTS[2]]);
         near(&a, &[0.5, 1.5], 0.002);
         for (from, bitrate) in [(0.0, 0), (0.2, 0), (0.21, 0), (0.2, 128_000), (0.21, 128_000)] {
-            cut(&a, &out, from, 9.0, &Sound { bitrate, ..Sound::SAME }, &|_| 0.0, &|p, x, y| unsafe { crate::media::pcm(p, x, y) }.map_err(|e| bad(&e.message()))).unwrap();
+            cut(&a, &out, from, 9.0, &Sound { bitrate, ..Sound::SAME }, &|_| 0.0, &|p, x, y| unsafe { crate::media::pcm(p, x, y) }.map_err(|e| bad(&e.message())), &|_, _, _| Err(bad("no encoder here"))).unwrap();
             near(&out, &[0.5 - from, 1.5 - from], 0.002);
         }
         for f in ["a.mp4", "b.mp4", "cut.mp4"] {
             let _ = std::fs::remove_file(file(f));
         }
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// A clip with more than 4 GB: each sample has its right place. Only the index, without the data.
+    #[test]
+    fn large_clips() {
+        let store = crate::ring::Store::new().unwrap();
+        let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 60];
+        for size in [10_000_000, 30_000_000] {
+            let frames: Vec<Frame> = (0..200).map(|i| Frame { data: crate::ring::large(&store, size), key: i % 30 == 0, index: i }).collect();
+            let sound = AudioInfo { frames: (0..150).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name: "OpenClip" };
+            let (head, data) = mp4::header(&VideoInfo { width: 640, height: 360, fps: 60, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &[sound]);
+            assert_eq!(data, 200 * size as u64 + 150 * 9);
+            let end = head.len() as u64 + data;
+            let moov = need(&head, b"moov").unwrap();
+            let mut all: Vec<(u64, u64)> = boxes(moov).iter().filter(|b| b.0 == *b"trak").flat_map(|t| track(t.2, 1000, end).unwrap().unwrap().samples).map(|s| (s.at, s.at + s.size as u64)).collect();
+            all.sort();
+            assert!(all.len() == 350 && all[0].0 == head.len() as u64 && all[349].1 == end && all.windows(2).all(|w| w[0].1 == w[1].0));
+            // The box with the data tells its length in one of two ways.
+            let m = head.windows(4).rposition(|w| w == b"mdat").unwrap();
+            let long = end > u32::MAX as u64;
+            assert_eq!(if long { be64(&head, m + 4).unwrap() } else { be32(&head, m - 4).unwrap() as u64 }, data + head.len() as u64 - m as u64 + 4);
+        }
     }
 
     /// A damaged file gives an error, it never ends the program. Each file has some wrong bytes in its index.
@@ -1234,7 +1396,7 @@ pub mod tests {
             std::fs::write(&test, d).unwrap();
             parts(&test);
             let ok = is_h264(&test);
-            let _ = cut(&test, &out, 0.4, 1.2, &Sound::SAME, &|_| 0.0, &|_, _, _| Err(bad("no sound here")));
+            let _ = cut(&test, &out, 0.4, 1.2, &Sound::SAME, &|_| 0.0, &|_, _, _| Err(bad("no sound here")), &|_, _, _| Err(bad("no encoder here")));
             ok
         };
         assert!(run(&mp4) && run(&mkv));
@@ -1265,8 +1427,8 @@ pub mod tests {
     #[test]
     fn b_frames_keep_their_time() {
         let show = [0, 3, 1, 2, 6, 4, 5];
-        let samples = show.iter().enumerate().map(|(i, s)| Sample { at: 0, size: 1, dts: i as u64 * 1000, len: 1000, shift: (s + 2 - i as i32) * 1000, key: i == 0 }).collect();
-        let mut t = Track { video: true, part: None, scale: 60000, size: (0, 0), hdlr: vec![], head: vec![], stsd: vec![], tkhd_matrix: MATRIX, samples, zero: 2000, own: None };
+        let samples = show.iter().enumerate().map(|(i, s)| Sample { at: 0, size: 1, dts: i as u64 * 1000, len: 1000, shift: (s + 2 - i as i32) * 1000, key: i == 0, sets: false }).collect();
+        let mut t = Track { video: true, part: None, scale: 60000, size: (0, 0), hdlr: vec![], head: vec![], stsd: vec![], tkhd_matrix: MATRIX, samples, zero: 2000, own: vec![], sets: vec![] };
         // From picture 2 to the end of picture 5. Two early pictures, one late picture, one tick each.
         t.hide_outside(2.0 / 60.0, 6.0 / 60.0);
         let at: Vec<i64> = t.samples.iter().map(|s| s.dts as i64 + s.shift as i64).collect();

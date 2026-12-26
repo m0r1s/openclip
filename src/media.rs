@@ -225,7 +225,7 @@ unsafe fn duration(rd: &IMFSourceReader) -> i64 {
         .unwrap_or(0) as i64
 }
 
-/// The exact picture at `t`. 64 pixels wide, only green.
+/// The exact picture at `t`. 64 pixels wide, only how bright it is.
 unsafe fn exact(path: &Path, t: f64) -> Result<Vec<u8>> {
     let mut last = None;
     pictures(path, t, t + 0.001, &mut |_, p| last = Some(p))?;
@@ -243,17 +243,28 @@ unsafe fn pictures(path: &Path, t: f64, end: f64, f: &mut dyn FnMut(f64, Vec<u8>
     let v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
     rd.SetStreamSelection(v, true)?;
-    let ty = MFCreateMediaType()?;
-    ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-    ty.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-    rd.SetCurrentMediaType(v, None, &ty)?;
-    let size = rd.GetCurrentMediaType(v)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+    let size = rd.GetNativeMediaType(v, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+    // The decoder gives NV12 at once. Most of the time would go into the change to colours.
+    let mut plain = false;
+    for sub in [&MFVideoFormat_NV12, &MFVideoFormat_RGB32] {
+        let ty = MFCreateMediaType()?;
+        ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        ty.SetGUID(&MF_MT_SUBTYPE, sub)?;
+        let r = rd.SetCurrentMediaType(v, None, &ty);
+        plain = *sub == MFVideoFormat_NV12;
+        if r.is_ok() || !plain {
+            r?;
+            break;
+        }
+    }
     rd.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from((t * 1e7) as i64))?;
+    let row = std::cell::Cell::new((rd.GetCurrentMediaType(v)?.GetUINT64(&MF_MT_FRAME_SIZE)? >> 32) as usize);
     let mut give = |time: f64, s: &IMFSample| -> Result<()> {
         let buf = s.ConvertToContiguousBuffer()?;
         let (mut p, mut len) = (std::ptr::null_mut(), 0);
         buf.Lock(&mut p, None, Some(&mut len))?;
-        f(time, small(std::slice::from_raw_parts(p, len as usize), (size >> 32) as usize, size as u32 as usize));
+        let (px, w, h) = (std::slice::from_raw_parts(p, len as usize), (size >> 32) as usize, size as u32 as usize);
+        f(time, if plain { bright(px, w, h, row.get()) } else { small(px, w, h) });
         buf.Unlock()
     };
     let mut before: Option<(f64, IMFSample)> = None;
@@ -261,6 +272,10 @@ unsafe fn pictures(path: &Path, t: f64, end: f64, f: &mut dyn FnMut(f64, Vec<u8>
     loop {
         let (mut flags, mut time, mut sample) = (0, 0, None);
         rd.ReadSample(v, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            // Now the decoder knows how long its rows are.
+            row.set((rd.GetCurrentMediaType(v)?.GetUINT64(&MF_MT_FRAME_SIZE)? >> 32) as usize);
+        }
         let time = time as f64 / 1e7;
         let over = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
         if over || (sample.is_some() && time > t) {
@@ -284,6 +299,12 @@ unsafe fn pictures(path: &Path, t: f64, end: f64, f: &mut dyn FnMut(f64, Vec<u8>
             return Ok(());
         }
     }
+}
+
+/// The same as `small` for an NV12 picture with rows of `row` bytes.
+fn bright(px: &[u8], w: usize, h: usize, row: usize) -> Vec<u8> {
+    let at = |i: usize| px.get((i / 64 * h / 36) * row + i % 64 * w / 64).copied().unwrap_or(16);
+    (0..36 * 64).map(|i| ((at(i) as i32 - 16) * 255 / 219).clamp(0, 255) as u8).collect()
 }
 
 fn small(px: &[u8], w: usize, h: usize) -> Vec<u8> {
@@ -360,7 +381,19 @@ pub unsafe fn make_cut(path: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> 
             let list: &[u32] = if q == p { list.get_or_init(|| tracks_to_play(p, &|| true).unwrap_or_default()) } else { &[] };
             complete(q, list, x, y).map_err(|e| std::io::Error::other(e.message()))
         };
-        crate::cut::cut(p, out, a, b, how, &|t| first_picture(p).map_or(0.0, |w| w - t), &sound)
+        let run = |encode: crate::cut::Encode| crate::cut::cut(p, out, a, b, how, &|t| first_picture(p).map_or(0.0, |w| w - t), &sound, encode);
+        // The places where new and old pictures meet. They must show the same as the old clip.
+        let seam = std::cell::Cell::new(None);
+        let t = run(&|x, y, to| {
+            seam.set(Some((x, y)));
+            crate::share::again(p, to, x, y).map_err(|e| std::io::Error::other(e.message()))
+        })?;
+        let good = |x: f64| same_picture(p, out, a, (x - a).max(0.0));
+        if seam.get().map_or(true, |(x, y)| good(x) && (y > b.min(seconds(p).unwrap_or(b)) - 0.1 || good(y))) {
+            return Ok(t);
+        }
+        crate::log::note("The new pictures at the start of a cut are not right, so the old ones stay in the file");
+        run(&|_, _, _| Err(no_video().into()))
     };
     if let Ok(t) = own(path, a, b) {
         return Ok(t);

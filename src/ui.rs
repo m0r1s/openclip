@@ -3931,7 +3931,12 @@ impl Ui {
                                 }
                             }
                             self.rescan();
-                            self.say(if over { "Clip overwritten" } else { "Saved as a new clip" });
+                            // Without H.264 the start cannot be clean. Someone who gives the clip away must know it.
+                            if crate::cut::hides(&p, true) {
+                                self.say("Saved, but the part before the cut stays hidden in the file");
+                            } else {
+                                self.say(if over { "Clip overwritten" } else { "Saved as a new clip" });
+                            }
                             if here {
                                 self.show(View { page: Page::Editor, clip: Some(p) });
                             }
