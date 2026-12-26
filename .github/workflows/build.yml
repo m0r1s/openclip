@@ -21,6 +21,8 @@ jobs:
         # The failed tests show up on the page of the run. The full log needs a GitHub account.
         shell: bash
         run: |
+          # A folder with a short name (RUNNER~1): this found a real fault.
+          export TMP="$(cygpath -d "$USERPROFILE/AppData/Local/Temp")"; export TEMP="$TMP"; echo "$TMP"
           cargo test --release --locked -- --skip dev_adapter 2>&1 | tee test.txt && exit
           grep -A6 -E "panicked at|^error|SIG|exit code" test.txt | head -60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' | sed 's/^/::error title=Test::/'
           echo; exit 1
