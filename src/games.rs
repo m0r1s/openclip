@@ -160,6 +160,11 @@ unsafe fn title_of(h: HWND) -> String {
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
 
+/// Does this process run, and is it OpenClip?
+pub fn runs(pid: u32) -> bool {
+    unsafe { exe_of(pid) }.map_or(false, |e| e.to_lowercase().contains("openclip"))
+}
+
 unsafe fn exe_of(pid: u32) -> Option<String> {
     let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
     let mut b = [0u16; 1024];

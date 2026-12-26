@@ -423,7 +423,8 @@ enum Done {
     Parts(PathBuf, [bool; 3]),
     /// How much of the file for Discord is done, then the file.
     Step(f32),
-    Shared(PathBuf, Option<PathBuf>),
+    /// True: the copy has no sound, because Windows cannot decode it.
+    Shared(PathBuf, Option<(PathBuf, bool)>),
     /// The old clip, the new one, and true when it took the place of the old one.
     Cut(PathBuf, Option<PathBuf>, bool),
     /// The sound devices: desktop sound, microphones.
@@ -603,6 +604,8 @@ struct Ui {
     asked: HashSet<PathBuf>,
     query: String,
     favs: HashSet<PathBuf>,
+    /// The file with the favorites is there, but nobody could read it yet.
+    favs_unread: bool,
     fav_only: bool,
     scroll: f32,
     scroll_to: f32,
@@ -1038,7 +1041,8 @@ impl Ui {
             imgs: HashMap::new(),
             asked: HashSet::new(),
             query: String::new(),
-            favs: settings::read_text(&Settings::favorites_path()).unwrap_or_default().lines().map(PathBuf::from).collect(),
+            favs: HashSet::new(),
+            favs_unread: true,
             fav_only: false,
             scroll: 0.0,
             scroll_to: 0.0,
@@ -3799,7 +3803,23 @@ impl Ui {
         }
     }
 
+    /// Read the favorites, if that did not work before. False: they are not known, so nothing may replace or ignore them.
+    fn read_favs(&mut self) -> bool {
+        if self.favs_unread {
+            match settings::read_text(&Settings::favorites_path()) {
+                Ok(t) => self.favs.extend(t.lines().map(PathBuf::from)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+            self.favs_unread = false;
+        }
+        true
+    }
+
     fn save_favs(&mut self) {
+        if !self.read_favs() {
+            return self.fail("Favorites cannot be read");
+        }
         let mut v: Vec<String> = self.favs.iter().map(|p| p.display().to_string()).collect();
         v.sort();
         if settings::write_whole(&Settings::favorites_path(), &v.join("\r\n")).is_err() {
@@ -3842,7 +3862,8 @@ impl Ui {
     }
 
     unsafe fn worker_results(&mut self) {
-        let mut failed = false;
+        // `show`: it worked, but there is something that the user must know.
+        let (mut failed, mut show) = (false, false);
         while let Ok(d) = self.done.try_recv() {
             match d {
                 Done::Thumb(p, img, len) => {
@@ -3894,10 +3915,14 @@ impl Ui {
                 Done::Shared(old, new) => {
                     self.sharing = None;
                     // Tests do not touch the clipboard of the user.
-                    let ok = new.map_or(false, |p| cfg!(test) || media::data_object(&p).and_then(|d| OleSetClipboard(&d)).and_then(|_| OleFlushClipboard()).is_ok());
+                    let lost = new.as_ref().map_or(false, |x| x.1);
+                    let ok = new.map_or(false, |(p, _)| cfg!(test) || media::data_object(&p).and_then(|d| OleSetClipboard(&d)).and_then(|_| OleFlushClipboard()).is_ok());
                     if ok {
                         // The icon in the editor shows it. Everywhere else a message does.
-                        if self.view.page != Page::Editor || self.view.clip.as_ref() != Some(&old) || self.full.is_some() {
+                        if lost {
+                            show = true;
+                            self.say("Copied without sound: Windows cannot read the sound of this clip");
+                        } else if self.view.page != Page::Editor || self.view.clip.as_ref() != Some(&old) || self.full.is_some() {
                             self.say("Copied for Discord");
                         }
                         self.shared = Some((old, Instant::now()));
@@ -3933,6 +3958,7 @@ impl Ui {
                             self.rescan();
                             // Without H.264 the start cannot be clean. Someone who gives the clip away must know it.
                             if crate::cut::hides(&p, true) {
+                                show = true;
                                 self.say("Saved, but the part before the cut stays hidden in the file");
                             } else {
                                 self.say(if over { "Clip overwritten" } else { "Saved as a new clip" });
@@ -3957,7 +3983,7 @@ impl Ui {
                 }
             }
         }
-        if self.closing && failed {
+        if self.closing && (failed || show) {
             // The user must see that.
             let _ = ShowWindow(self.hwnd, SW_SHOW);
         } else if self.closing && !self.busy() {
@@ -4639,6 +4665,7 @@ impl Ui {
             }
             Act::DiscordMb(v) => n.discord_mb = v,
             Act::Limit(v) if v == n.limit_gb => {}
+            Act::Limit(v) if v > 0 && !self.read_favs() => self.fail("Favorites cannot be read"),
             Act::Limit(v) => {
                 let l = tidy::list(&self.clips, v, &|p| self.favs.contains(p));
                 if l.is_empty() {
@@ -5518,6 +5545,7 @@ unsafe fn create() -> Option<HWND> {
     ui.scale = GetDpiForWindow(hwnd) as f32 / 96.0;
     let scale = ui.scale;
     UI = Box::into_raw(Box::new(ui));
+    (*UI).read_favs();
     let on = BOOL(1);
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as *const _, 4);
     // Windows keeps its shadow around the window, but draws no line. Windows 11 has a colour for that line.
@@ -6697,6 +6725,33 @@ mod tests {
             ui.worker_results();
             pump(100);
             assert!(!IsWindow(h).as_bool());
+
+            // Favorites that nobody can read now: they stay in the file, and no clip goes away.
+            let file = Settings::favorites_path();
+            std::fs::write(&file, "C:\\a.mp4\r\nC:\\b.mp4").unwrap();
+            let held = std::os::windows::fs::OpenOptionsExt::share_mode(&mut std::fs::File::options(), 0).read(true).open(&file).unwrap();
+            let h = create().expect("window");
+            let ui = &mut *UI;
+            assert!(ui.favs_unread);
+            ui.act(Act::Limit(20));
+            assert!(ui.s.limit_gb == 0 && ui.note.as_ref().unwrap().2);
+            ui.favs.insert("C:\\c.mp4".into());
+            ui.save_favs();
+            drop(held);
+            assert_eq!(settings::read_text(&file).unwrap(), "C:\\a.mp4\r\nC:\\b.mp4");
+            ui.save_favs();
+            assert_eq!(settings::read_text(&file).unwrap().lines().count(), 3);
+            std::fs::remove_file(&file).unwrap();
+            // The window comes back for a cut that has hidden pictures.
+            if let Ok(f) = std::env::var("OPENCLIP_TEST_HIDES") {
+                assert!(crate::cut::hides(Path::new(&f), true));
+                (ui.closing, ui.saving) = (true, true);
+                ui.tell.send(Done::Cut("C:\\old.mp4".into(), Some(f.into()), false)).unwrap();
+                ui.worker_results();
+                pump(100);
+                assert!(IsWindow(h).as_bool() && !ui.closing);
+                println!("{:?}", ui.note.as_ref().unwrap().0);
+            }
         }
     }
 

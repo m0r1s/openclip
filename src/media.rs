@@ -615,12 +615,8 @@ impl Parts {
     }
 }
 
-/// The streams that together are the complete sound. Empty: there are fewer than two, or the clip is from OpenClip.
-/// Windows plays only the last track. In clips of other programs that can be the microphone alone.
-unsafe fn tracks_to_play(path: &Path, go_on: &dyn Fn() -> bool) -> Result<Vec<u32>> {
-    if crate::cut::parts(path).contains(&true) {
-        return Ok(vec![]);
-    }
+/// All sound streams of the file, and its length in seconds.
+unsafe fn sounds(path: &Path) -> Result<(Vec<u32>, f64)> {
     let t = wide(&path.display().to_string());
     let rd = MFCreateSourceReaderFromURL(PCWSTR(t.as_ptr()), None)?;
     let (mut list, mut i) = (vec![], 0);
@@ -630,8 +626,35 @@ unsafe fn tracks_to_play(path: &Path, go_on: &dyn Fn() -> bool) -> Result<Vec<u3
         }
         i += 1;
     }
-    let len = duration(&rd) as f64 / 1e7;
-    drop(rd);
+    Ok((list, duration(&rd) as f64 / 1e7))
+}
+
+/// Is there something to hear from `a` to `b` seconds, in any track? An error: Windows cannot decode a track.
+pub unsafe fn loud(path: &Path, a: f64, b: f64) -> Result<bool> {
+    let mut bad = None;
+    for i in sounds(path)?.0 {
+        let mut at = a;
+        while at < b {
+            match pcm_of(path, i, at, (at + 30.0).min(b)) {
+                Ok(v) if v.iter().any(|x| x.abs() > 1e-4) => return Ok(true),
+                Ok(_) => at += 30.0,
+                Err(e) => {
+                    bad = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+    bad.map_or(Ok(false), Err)
+}
+
+/// The streams that together are the complete sound. Empty: there are fewer than two, or the clip is from OpenClip.
+/// Windows plays only the last track. In clips of other programs that can be the microphone alone.
+unsafe fn tracks_to_play(path: &Path, go_on: &dyn Fn() -> bool) -> Result<Vec<u32>> {
+    if crate::cut::parts(path).contains(&true) {
+        return Ok(vec![]);
+    }
+    let (list, len) = sounds(path)?;
     if list.len() < 2 {
         return Ok(vec![]);
     }

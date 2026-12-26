@@ -5,7 +5,7 @@
 
 use crate::app::wide;
 use crate::cut::{self, Sound};
-use crate::media::{make_cut, no_video, own_name, pcm, same_picture, seconds};
+use crate::media::{loud, make_cut, no_video, own_name, same_picture, seconds};
 use std::path::{Path, PathBuf};
 use windows::core::{Interface, Result, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::{HMODULE, TRUE};
@@ -266,15 +266,23 @@ unsafe fn look(path: &Path) -> Result<(u32, u32, f64)> {
 
 /// Make a file for Discord with the part from `a` to `b` seconds. It is never larger than `mb`.
 /// The file is in a new folder in the temporary folder and stays until the next one.
-pub unsafe fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn Fn(f32)) -> Result<PathBuf> {
+/// True: Windows cannot decode the sound of the clip, so the copy has none.
+pub unsafe fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn Fn(f32)) -> Result<(PathBuf, bool)> {
     // MB can mean 1 000 000 or 1 048 576 bytes. The smaller one is always right.
     let limit = mb as u64 * 1_000_000;
     let all = std::env::temp_dir().join("OpenClip");
     std::fs::create_dir_all(&all)?;
     for f in std::fs::read_dir(&all)?.flatten() {
-        // Only the folders from here. Something else can have the same place.
-        if f.file_name().to_string_lossy().starts_with("copy-") {
-            let _ = std::fs::remove_dir_all(f.path());
+        // Only the folders from here, and not those of another OpenClip that runs. Something else can have the same place.
+        let name = f.file_name();
+        let owner = name.to_str().and_then(|n| n.strip_prefix("copy-openclip-")?.strip_suffix(".dir")?.split_once('-')).filter(|x| x.1.parse::<u32>().is_ok());
+        let Some(pid) = owner.and_then(|x| x.0.parse::<u32>().ok()) else { continue };
+        if pid == std::process::id() || !crate::games::runs(pid) {
+            for x in std::fs::read_dir(f.path()).into_iter().flatten().flatten().filter(|x| x.path().extension().map_or(false, |e| e == "mp4" || e == "part")) {
+                let _ = std::fs::remove_file(x.path());
+            }
+            // Works only for an empty folder.
+            let _ = std::fs::remove_dir(f.path());
         }
     }
     // A program that still reads the old copy keeps its file. So each copy has its own folder.
@@ -287,7 +295,7 @@ pub unsafe fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn
     r
 }
 
-unsafe fn small_in(dir: &Path, src: &Path, a: f64, b: f64, how: &Sound, limit: u64, step: &dyn Fn(f32)) -> Result<PathBuf> {
+unsafe fn small_in(dir: &Path, src: &Path, a: f64, b: f64, how: &Sound, limit: u64, step: &dyn Fn(f32)) -> Result<(PathBuf, bool)> {
     // The name can have dots in it.
     let mut name = src.file_stem().unwrap_or_default().to_os_string();
     name.push(".mp4");
@@ -302,7 +310,7 @@ unsafe fn small_in(dir: &Path, src: &Path, a: f64, b: f64, how: &Sound, limit: u
         if let Ok(t) = make_cut(src, &out, a, b, &how) {
             if std::fs::metadata(&out)?.len() <= limit && cut::is_h264(&out) && !cut::hides(&out, false) && same_picture(src, &out, a, t) {
                 step(1.0);
-                return Ok(out);
+                return Ok((out, false));
             }
         }
     }
@@ -312,12 +320,20 @@ unsafe fn small_in(dir: &Path, src: &Path, a: f64, b: f64, how: &Sound, limit: u
     let most = (std::fs::metadata(src)?.len() as f64 * 8.0 / len.max(0.01) * 2.5).max(2_000_000.0);
     let mut p = plan(w, h, fps, b - a, limit as f64, most);
     let (pic, sound) = (dir.join("picture.part"), dir.join("sound.part"));
+    let mut lost = false;
     let r = (|| {
         let voice = match make_cut(src, &sound, a, b, &Sound { no_video: true, bitrate: p.audio, ..how }) {
             Ok(_) => true,
             // Nobody hears that the sound is missing until it is too late.
-            Err(e) if loud(src, a, b) => return Err(e),
-            Err(_) => false,
+            Err(e) => match loud(src, a, b) {
+                Ok(true) => return Err(e),
+                Ok(false) => false,
+                // The player is silent too, but the user must know it.
+                Err(_) => {
+                    lost = true;
+                    false
+                }
+            },
         };
         let mut gpu = manager().ok();
         #[cfg(test)]
@@ -347,20 +363,7 @@ unsafe fn small_in(dir: &Path, src: &Path, a: f64, b: f64, how: &Sound, limit: u
     })();
     let _ = std::fs::remove_file(&pic);
     let _ = std::fs::remove_file(&sound);
-    r.map(|_| out)
-}
-
-/// Is there something to hear from `a` to `b` seconds? A sound that Windows cannot decode is silent in the player too.
-unsafe fn loud(src: &Path, a: f64, b: f64) -> bool {
-    let mut at = a;
-    while at < b {
-        match pcm(src, at, (at + 30.0).min(b)) {
-            Ok(v) if v.iter().any(|x| x.abs() > 1e-4) => return true,
-            Ok(_) => at += 30.0,
-            Err(_) => return false,
-        }
-    }
-    false
+    r.map(|_| (out, lost))
 }
 
 #[cfg(test)]
@@ -401,7 +404,8 @@ mod tests {
                     let steps = std::cell::Cell::new(0);
                     let r = small(src, a, b, &Sound::SAME, mb, &|_| steps.set(steps.get() + 1));
                     let ms = t.elapsed().as_millis();
-                    let out = r.unwrap();
+                    let (out, lost) = r.unwrap();
+                    println!("   loud {:?}, lost {lost}", loud(src, a, b.min(len)).map_err(|e| e.message()));
                     let size = std::fs::metadata(&out).unwrap().len();
                     let want = b.min(len) - a;
                     let got = seconds(&out).unwrap();
