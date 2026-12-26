@@ -113,6 +113,30 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
     let v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
     rd.SetStreamSelection(v, true)?;
+    // Players guess the colours of small pictures wrongly when the file does not tell them.
+    let mut colours = vec![
+        (MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32),
+        (MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32),
+        (MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32),
+        (MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32),
+    ];
+    if each {
+        // The new pictures stand next to the old ones, so they keep what the clip says, or does not say.
+        // Only the decoder knows it, after the first picture.
+        let rd = MFCreateSourceReaderFromURL(PCWSTR(from.as_ptr()), None)?;
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        rd.SetStreamSelection(v, true)?;
+        rd.SetCurrentMediaType(v, None, &t)?;
+        let (mut flags, mut sample) = (0, None);
+        while sample.is_none() && flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 == 0 {
+            rd.ReadSample(v, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+        }
+        let old = rd.GetCurrentMediaType(v)?;
+        colours = colours.iter().filter_map(|(key, _)| old.GetUINT32(key).ok().map(|x| (*key, x))).collect();
+    }
     let kind = |sub: &windows::core::GUID| -> Result<IMFMediaType> {
         let t = MFCreateMediaType()?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -120,11 +144,9 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         t.SetUINT64(&MF_MT_FRAME_SIZE, pack(p.w, p.h))?;
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-        // Players guess the colours of small pictures wrongly when the file does not tell them.
-        t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-        t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-        t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
-        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+        for (key, x) in &colours {
+            t.SetUINT32(key, *x)?;
+        }
         Ok(t)
     };
     rd.SetCurrentMediaType(v, None, &kind(&MFVideoFormat_NV12)?)?;
