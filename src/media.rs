@@ -345,11 +345,15 @@ pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Resu
             old = (1..).map(|i| path.with_file_name(format!("{stem} old{}.{ext}", if i > 1 { format!(" {i}") } else { String::new() }))).find(|p| !p.exists()).unwrap();
             std::fs::rename(path, &old)?;
         }
-        if let Err(e) = std::fs::rename(&tmp, &out) {
-            if over {
-                std::fs::rename(&old, path)?;
+        // Another program can take the name while the cut runs. Then this one gets a number.
+        match crate::mp4::settle(&tmp, &out) {
+            Ok(p) => out = p,
+            Err(e) => {
+                if over {
+                    std::fs::rename(&old, path)?;
+                }
+                return Err(e.into());
             }
-            return Err(e.into());
         }
         if over {
             // The user said that this one goes away, so it needs no question.
@@ -1679,6 +1683,20 @@ mod tests {
             assert!(trim(&clip, 1.0, 3.0, &Sound::SAME, true).is_err());
             assert!(std::fs::read(&clip).unwrap() == before && std::fs::read_dir(&dir).unwrap().count() == 1);
             drop((open, held));
+            // Another file takes the name of the new clip while the cut runs.
+            let (d, other) = (dir.clone(), dir.join("clip 1.5 cut.mp4"));
+            let o = other.clone();
+            let thief = std::thread::spawn(move || {
+                while !std::fs::read_dir(&d).unwrap().flatten().any(|e| e.path().extension().map_or(false, |x| x != "mp4")) {
+                    std::thread::yield_now();
+                }
+                std::fs::write(&o, "other").unwrap();
+            });
+            let new = trim(&clip, 1.0, 3.0, &Sound::SAME, false).unwrap();
+            thief.join().unwrap();
+            assert!(new == dir.join("clip 1.5 cut 2.mp4") && std::fs::read(&other).unwrap() == b"other", "{new:?}");
+            std::fs::remove_file(&new).unwrap();
+            std::fs::remove_file(&other).unwrap();
             assert_eq!(trim(&clip, 1.0, 3.0, &Sound::SAME, true).unwrap(), clip);
             assert!((seconds(&clip).unwrap() - 2.0).abs() < 0.05);
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
