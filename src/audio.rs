@@ -258,8 +258,6 @@ unsafe fn device(en: &IMMDeviceEnumerator, flow: EDataFlow, want: &str) -> Resul
 
 /// All devices that are there now: the id, and the name for people. True = microphones.
 pub fn devices(mic: bool) -> Vec<(String, String)> {
-    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-    use windows::Win32::System::Com::STGM_READ;
     unsafe {
         let list = || -> Result<Vec<(String, String)>> {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -267,13 +265,20 @@ pub fn devices(mic: bool) -> Vec<(String, String)> {
             let mut v = vec![];
             for i in 0..all.GetCount()? {
                 let (d, id) = with_id(all.Item(i)?)?;
-                let name = d.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string();
+                let name = name_of(&d)?;
                 v.push((id, name));
             }
             Ok(v)
         };
         list().unwrap_or_default()
     }
+}
+
+/// The name for people.
+unsafe fn name_of(dev: &IMMDevice) -> Result<String> {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::System::Com::STGM_READ;
+    Ok(dev.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string())
 }
 
 unsafe fn with_id(dev: IMMDevice) -> Result<(IMMDevice, String)> {
@@ -283,8 +288,8 @@ unsafe fn with_id(dev: IMMDevice) -> Result<(IMMDevice, String)> {
     Ok((dev, id))
 }
 
-/// An open capture device. The COM objects are free-threaded, thus a move to another thread is safe.
-struct Opened(IAudioClient, IAudioCaptureClient, String);
+/// An open capture device: also its id, and its name for the log if that is on. The COM objects are free-threaded, thus a move to another thread is safe.
+struct Opened(IAudioClient, IAudioCaptureClient, String, String);
 unsafe impl Send for Opened {}
 
 /// Open the device. This can take many seconds on some PCs (measured: up to 14 s).
@@ -295,7 +300,8 @@ fn open_device(flow: EDataFlow, want: &str) -> Result<Opened> {
         let r = open_device_inner(flow, want);
         let what = if flow == eRender { "Desktop sound" } else { "Microphone" };
         match &r {
-            Ok(o) => crate::log::note(format!("{what}: {}", devices(flow == eCapture).into_iter().find(|d| d.0 == o.2).map_or("unknown device".into(), |d| d.1))),
+            Ok(o) if !o.3.is_empty() => crate::log::note(format!("{what}: {}", o.3)),
+            Ok(_) => {}
             Err(e) => crate::log::note(format!("{what}: no device works now: {e}")),
         }
         CoUninitialize();
@@ -317,7 +323,8 @@ unsafe fn open_device_inner(flow: EDataFlow, want: &str) -> Result<Opened> {
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10_000_000, 0, &wfx, None)?;
         let cap: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
-        Ok(Opened(client, cap, id))
+        let name = if crate::log::is_on() { name_of(&dev).unwrap_or("a device without a name".into()) } else { String::new() };
+        Ok(Opened(client, cap, id, name))
     }
 }
 
@@ -376,7 +383,7 @@ fn open_program(pid: u32, only: bool) -> Result<Opened> {
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 10_000_000, 0, &FORMAT, None)?;
         let cap: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
-        Ok(Opened(client, cap, pid.to_string()))
+        Ok(Opened(client, cap, pid.to_string(), String::new()))
     }
 }
 
@@ -1017,6 +1024,25 @@ mod tests {
             let r = std::thread::spawn(move || open_device(eRender, &want).map(|o| o.2)).join().unwrap();
             println!("{name}: {:?} after {} ms", r.as_ref().map(|i| *i == id), t.elapsed().as_millis());
         }
+    }
+
+    /// What the name of a device costs: of all devices, and of one.
+    #[test]
+    #[ignore]
+    fn name_time() {
+        std::thread::spawn(|| unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let (dev, _) = device(&en, eRender, "").unwrap();
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                let n = devices(false).len();
+                let all = t.elapsed();
+                let t = std::time::Instant::now();
+                name_of(&dev).unwrap();
+                println!("{n} devices: {:.2} ms, one name: {:.2} ms", all.as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3);
+            }
+        }).join().unwrap();
     }
 
     fn adts(out: &mut Vec<u8>, f: &[u8]) {

@@ -197,4 +197,5 @@ fn main() {
     } else {
         app::run(args.iter().any(|a| a == "--again"), args.iter().any(|a| a == "--paused"));
     }
+    log::finish(std::time::Duration::from_secs(1));
 }

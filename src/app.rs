@@ -782,7 +782,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // Windows shuts down. A recording that is too long for the rest of the time is completed at the next start.
         WM_ENDSESSION if wp.0 != 0 => {
             crate::log::note("Windows ends");
-            app.stop_recorder()
+            app.stop_recorder();
+            // Windows can stop this process as soon as this returns.
+            crate::log::finish(std::time::Duration::from_secs(1));
         }
         WM_DESTROY => {
             app.stop_recorder();
