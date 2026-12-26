@@ -443,6 +443,8 @@ struct Ui {
     w: f32,
     h: f32,
     s: Settings,
+    /// The settings as they are in the file. `s` goes back to them when a save fails.
+    kept: Settings,
     /// 0 = the background program does not run, 2 = recording
     state: isize,
     autostart: bool,
@@ -943,6 +945,7 @@ impl Ui {
             w: 0.0,
             h: 0.0,
             clips: vec![],
+            kept: s.clone(),
             s,
             state: 0,
             autostart: autostart_is_on(),
@@ -1844,11 +1847,13 @@ impl Ui {
         let now = |p: &PathBuf| u.files.iter().zip(&back).find(|x| x.0 .0 == *p).and_then(|x| x.1.clone());
         // With the old names?
         let ok = u.files.iter().zip(&back).all(|(f, b)| b.as_ref() == Some(&f.0));
-        self.favs.extend(u.favs.iter().filter_map(now));
-        self.save_favs();
+        let favs: Vec<PathBuf> = u.favs.iter().filter_map(now).collect();
+        let starred = favs.is_empty() || self.set_favs(|f| f.extend(favs));
         self.rescan();
         self.hold = None;
-        self.note = None;
+        if starred {
+            self.note = None;
+        }
         // The clip that was open. It can be one that was not deleted.
         let mut view = u.view.clone();
         view.clip = view.clip.and_then(|p| now(&p).or(Some(p).filter(|p| !u.files.iter().any(|f| f.0 == *p) && p.exists())));
@@ -3829,15 +3834,25 @@ impl Ui {
         true
     }
 
-    fn save_favs(&mut self) {
+    /// Change the favorites. The window shows only what is in the file: the storage limit reads the file.
+    fn set_favs(&mut self, f: impl FnOnce(&mut HashSet<PathBuf>)) -> bool {
         if !self.read_favs() {
-            return self.fail("Favorites cannot be read");
+            self.fail("Favorites cannot be read");
+            return false;
         }
-        let mut v: Vec<String> = self.favs.iter().map(|p| p.display().to_string()).collect();
+        let mut new = self.favs.clone();
+        f(&mut new);
+        if new == self.favs {
+            return true;
+        }
+        let mut v: Vec<String> = new.iter().map(|p| p.display().to_string()).collect();
         v.sort();
         if settings::write_whole(&Settings::favorites_path(), &v.join("\r\n")).is_err() {
             self.fail("Favorite not saved");
+            return false;
         }
+        self.favs = new;
+        true
     }
 
     /// The player loaded something or finished a seek.
@@ -3958,14 +3973,16 @@ impl Ui {
                             if here {
                                 self.cut_off();
                             }
+                            let mut starred = true;
                             if over {
                                 // The same name, but another content.
                                 self.imgs.remove(&old);
                                 self.asked.remove(&old);
                                 if self.favs.contains(&old) && old != p {
-                                    self.favs.remove(&old);
-                                    self.favs.insert(p.clone());
-                                    self.save_favs();
+                                    starred = self.set_favs(|f| {
+                                        f.remove(&old);
+                                        f.insert(p.clone());
+                                    });
                                 }
                             }
                             self.rescan();
@@ -3973,7 +3990,7 @@ impl Ui {
                             if crate::cut::hides(&p, true) {
                                 show = true;
                                 self.say("Saved, but the part before the cut stays hidden in the file");
-                            } else {
+                            } else if starred {
                                 self.say(if over { "Clip overwritten" } else { "Saved as a new clip" });
                             }
                             if here {
@@ -4127,12 +4144,21 @@ impl Ui {
         let moved = n.folder != self.s.folder;
         // A recording must not end because of a setting.
         let later = self.film.is_some() && self.s.restarts(&n);
-        self.s = n;
-        if later {
-            self.say("Starts after the recording");
+        let was = std::mem::replace(&mut self.s, n);
+        if !was.unread {
+            self.kept = was;
         }
         if self.s.save().is_err() {
-            self.fail("Settings not saved");
+            // The recorder goes on with the old values, so the window shows them.
+            self.s = self.kept.clone();
+            if let Some(p) = &self.player {
+                p.volume(self.s.volume);
+            }
+            return self.fail("Settings not saved");
+        }
+        self.kept = self.s.clone();
+        if later {
+            self.say("Starts after the recording");
         }
         if moved {
             self.game.clear();
@@ -4349,6 +4375,8 @@ impl Ui {
         self.player.take().map(Player::close);
         if new.exists() {
             self.fail("Name is in use");
+        } else if self.favs.contains(&old) && !self.set_favs(|f| _ = f.insert(new.clone())) {
+            // Without the star the storage limit could delete it.
         } else if std::fs::rename(&old, &new).is_ok() {
             if let Some(i) = self.imgs.remove(&old) {
                 self.imgs.insert(new.clone(), i);
@@ -4358,14 +4386,12 @@ impl Ui {
                     v.clip = Some(new.clone());
                 }
             }
-            if self.favs.remove(&old) {
-                self.favs.insert(new.clone());
-                self.save_favs();
-            }
+            self.favs.contains(&old).then(|| self.set_favs(|f| _ = f.remove(&old)));
             self.rescan();
             self.show(View { page: self.view.page, clip: Some(new) });
             return;
         } else {
+            self.favs.contains(&old).then(|| self.set_favs(|f| _ = f.remove(&new)));
             self.fail("Not renamed");
         }
         self.show(View { page: self.view.page, clip: Some(old) });
@@ -4387,10 +4413,8 @@ impl Ui {
         self.back.retain(|v| v.clip.as_ref().map_or(true, |p| !gone.contains(&p)));
         self.forward.retain(|v| v.clip.as_ref().map_or(true, |p| !gone.contains(&p)));
         let favs: Vec<PathBuf> = self.favs.iter().filter(|p| gone.contains(p)).cloned().collect();
-        let n = self.favs.len();
-        self.favs.retain(|p| !gone.contains(&p));
-        if self.favs.len() != n {
-            self.save_favs();
+        if !favs.is_empty() {
+            self.set_favs(|f| f.retain(|p| !gone.contains(&p)));
         }
         self.picked.clear();
         self.rescan();
@@ -4637,10 +4661,11 @@ impl Ui {
                 self.scroll_to = 0.0;
             }
             Act::Fav(p) => {
-                if !self.favs.remove(&p) {
-                    self.favs.insert(p);
-                }
-                self.save_favs();
+                self.set_favs(|f| {
+                    if !f.remove(&p) {
+                        f.insert(p);
+                    }
+                });
             }
             Act::Prev => self.neighbour(-1),
             Act::Next => self.neighbour(1),
@@ -6760,8 +6785,8 @@ mod tests {
             assert!(ui.favs_unread);
             ui.act(Act::Limit(20));
             assert!(ui.s.limit_gb == 0 && ui.note.as_ref().unwrap().2);
-            ui.favs.insert("C:\\c.mp4".into());
-            ui.save_favs();
+            ui.act(Act::Fav("C:\\c.mp4".into()));
+            assert!(ui.favs.is_empty() && ui.note.as_ref().unwrap().2);
             // A new name would take the star away.
             let clip = std::env::temp_dir().join("openclip rename test.mp4");
             std::fs::write(&clip, "x").unwrap();
@@ -6772,8 +6797,25 @@ mod tests {
             ui.view.clip = None;
             drop(held);
             assert_eq!(settings::read_text(&file).unwrap(), "C:\\a.mp4\r\nC:\\b.mp4");
-            ui.save_favs();
+            ui.act(Act::Fav("C:\\c.mp4".into()));
             assert_eq!(settings::read_text(&file).unwrap().lines().count(), 3);
+            // The file can be read, but not written: the star and the setting go back.
+            let hold = |p: &Path| std::os::windows::fs::OpenOptionsExt::share_mode(&mut std::fs::File::options(), 1).read(true).open(p).unwrap();
+            let held = (hold(&file), hold(&Settings::path()));
+            ui.act(Act::Fav("C:\\d.mp4".into()));
+            assert!(ui.favs.len() == 3 && ui.note.as_ref().unwrap().2);
+            ui.note = None;
+            let was = ui.s.clone();
+            ui.act(Act::Mic);
+            assert!(ui.s == was && Settings::load() == was && ui.note.as_ref().unwrap().2);
+            // A slider changes the value before it is saved.
+            ui.s.volume = 7;
+            let n = std::mem::replace(&mut ui.s, Settings::load());
+            ui.apply(n);
+            assert!(ui.s == was);
+            drop(held);
+            ui.act(Act::Mic);
+            assert!(ui.s != was && Settings::load() == ui.s);
             std::fs::remove_file(&file).unwrap();
             // The window comes back for a cut that has hidden pictures.
             if let Ok(f) = std::env::var("OPENCLIP_TEST_HIDES") {
