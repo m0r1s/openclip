@@ -386,7 +386,7 @@ impl Settings {
         (a.popup, a.sound, a.volume, a.mic_volume) = (new.popup, new.sound, new.volume, new.mic_volume);
         (a.updates, a.told, a.sort, a.column, a.log) = (new.updates, new.told.clone(), new.sort, new.column, new.log);
         (a.name, a.date, a.folders, a.corner) = (new.name.clone(), new.date, new.folders, new.corner);
-        (a.discord, a.screen, a.games) = (new.discord, new.screen.clone(), new.games.clone());
+        (a.discord, a.discord_mb, a.screen, a.games) = (new.discord, new.discord_mb, new.screen.clone(), new.games.clone());
         // The buffer depends only on the longest clip.
         let same = a.longest() == new.longest();
         a.set_keys(new.keys());
@@ -453,6 +453,59 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new start of the recorder loses the replay.
+    #[test]
+    fn only_these_settings_restart() {
+        let old = Settings::default();
+        let test = |change: &dyn Fn(&mut Settings)| {
+            let mut new = old.clone();
+            change(&mut new);
+            assert!(new != old, "the test changes nothing");
+            old.restarts(&new)
+        };
+        let yes: [&dyn Fn(&mut Settings); 10] = [
+            &|s| s.fps = 30,
+            &|s| s.height = 720,
+            &|s| s.quality = 50,
+            &|s| s.folder = "D:\\x".into(),
+            &|s| s.desktop_audio = !s.desktop_audio,
+            &|s| s.mic = !s.mic,
+            &|s| s.sound_device = "x".into(),
+            &|s| s.mic_device = "x".into(),
+            &|s| s.disk = !s.disk,
+            &|s| s.clip_seconds = 600,
+        ];
+        let no: [&dyn Fn(&mut Settings); 21] = [
+            &|s| s.discord_mb = 10,
+            &|s| s.discord = !s.discord,
+            &|s| s.hotkey_vk = 0x70,
+            &|s| s.hotkey_mods = 1,
+            &|s| s.more.push(Key { vk: 0x71, mods: 0, seconds: 15 }),
+            &|s| s.record_vk = 0x72,
+            &|s| s.record_mods = 1,
+            &|s| s.limit_gb = 50,
+            &|s| s.screen = "x".into(),
+            &|s| s.mic_volume = 50,
+            &|s| s.popup = !s.popup,
+            &|s| s.corner = 2,
+            &|s| s.sound = !s.sound,
+            &|s| s.volume = 7,
+            &|s| s.name = "{date}".into(),
+            &|s| s.date = 2,
+            &|s| s.folders = !s.folders,
+            &|s| s.updates = !s.updates,
+            &|s| s.log = !s.log,
+            &|s| s.told = "9.9.9".into(),
+            &|s| s.games.push(("x.exe".into(), "X".into())),
+        ];
+        for (i, c) in yes.iter().enumerate() {
+            assert!(test(c), "yes {i}");
+        }
+        for (i, c) in no.iter().enumerate() {
+            assert!(!test(c), "no {i}");
+        }
+    }
 
     #[test]
     fn unreadable_settings_keep_the_log_off() {
