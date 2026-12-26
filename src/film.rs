@@ -958,7 +958,14 @@ fn rescue(folder: &Path, name: &Naming) -> (Vec<PathBuf>, bool) {
             Ok(p) => saved.push(p),
             Err(e) => {
                 println!("{}: {e}", p.display());
-                crate::log::fault(format!("A recording from before cannot be completed: {e}"));
+                // The file is in use: a recording goes on in it. And another error comes again every 30 seconds.
+                const IN_USE: i32 = 32;
+                static TOLD: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
+                let (mut told, this) = (TOLD.lock().unwrap(), (p.clone(), e.to_string()));
+                if e.raw_os_error() != Some(IN_USE) && !told.contains(&this) {
+                    crate::log::fault(format!("A recording from before cannot be completed: {e}"));
+                    told.push(this);
+                }
                 again |= e.kind() != ErrorKind::InvalidData;
             }
         }
