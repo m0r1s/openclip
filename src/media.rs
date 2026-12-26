@@ -310,17 +310,29 @@ pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Resu
         i += 1;
     }
     // Not a clip name: the library does not show it.
-    let tmp = path.with_file_name(format!("{stem}.openclip-part"));
+    let tmp = path.with_file_name(own_name("openclip-part"));
     let r = make_cut(path, &tmp, a, b, how).and_then(|test| {
         // Never give the user a clip without a picture, and never replace a good clip by it.
         if !same_picture(path, &tmp, a, test) {
             return Err(no_video());
         }
         let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        if over && { recycle(&[path.to_path_buf()], false); path.exists() } {
-            return Err(no_video());
+        // The old clip gets another name first. Only when the new one is in its place, the old one goes away.
+        let mut old = path.with_file_name(format!("{stem} old"));
+        if over {
+            let ext = path.extension().unwrap_or_default().to_string_lossy();
+            old = (1..).map(|i| path.with_file_name(format!("{stem} old{}.{ext}", if i > 1 { format!(" {i}") } else { String::new() }))).find(|p| !p.exists()).unwrap();
+            std::fs::rename(path, &old)?;
         }
-        std::fs::rename(&tmp, &out)?;
+        if let Err(e) = std::fs::rename(&tmp, &out) {
+            if over {
+                std::fs::rename(&old, path)?;
+            }
+            return Err(e.into());
+        }
+        if over {
+            recycle(&[old], false);
+        }
         if let Some(g) = label {
             let _ = crate::games::set(&out, &g);
         }
@@ -332,6 +344,12 @@ pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Resu
     });
     let _ = std::fs::remove_file(&tmp);
     r.map(|_| out)
+}
+
+/// A name for a file that is only there for a moment. Two processes can work in the same folder.
+pub fn own_name(ext: &str) -> String {
+    static NR: AtomicU32 = AtomicU32::new(0);
+    format!("openclip-{}-{}.{ext}", std::process::id(), NR.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Returns the time of a keyframe in the new file.
@@ -348,7 +366,7 @@ pub unsafe fn make_cut(path: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> 
         return Ok(t);
     }
     // Not a normal mp4 or mkv file: Windows writes the mp4 file. It starts at the keyframe before `a`.
-    let step = path.with_extension("openclip-step.mp4");
+    let step = out.with_file_name(own_name("mp4"));
     let r = trim_to(path, &step, a, b).and_then(|key| Ok(own(&step, (a - key).max(0.0), 1e9)?));
     let _ = std::fs::remove_file(&step);
     r
@@ -1124,8 +1142,7 @@ impl Player {
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             for i in 0..3 {
-                static NR: AtomicU32 = AtomicU32::new(0);
-                let step = std::env::temp_dir().join(format!("openclip-{}-{}.part", std::process::id(), NR.fetch_add(1, Ordering::Relaxed)));
+                let step = std::env::temp_dir().join(own_name("part"));
                 let v = crate::cut::take_part(&path, &step, i).ok().and_then(|len| pcm(&step, 0.0, len).ok());
                 let _ = std::fs::remove_file(&step);
                 if parts.quit.load(Ordering::Relaxed) {
@@ -1514,6 +1531,51 @@ mod tests {
                 println!("{how:?}: {ms} ms, mix {mix:?}, parts {each:?}");
                 assert!(mix.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.025));
             }
+        }
+    }
+
+    /// Save over the old clip. When the new one cannot take its place, the old one stays as it was.
+    #[test]
+    fn overwrite() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
+            let dir = std::env::temp_dir().join(format!("openclip over {}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let clip = dir.join("clip.mp4");
+            // Windows cannot decode this one, so the check of the picture says no.
+            std::fs::write(&clip, vec![5u8; 5000]).unwrap();
+            assert!(trim(&clip, 0.0, 1.0, &Sound::SAME, true).is_err());
+            assert_eq!(std::fs::read(&clip).unwrap(), vec![5u8; 5000]);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// The same with a real clip: OPENCLIP_TEST_FILE. The old clip goes to the recycle bin.
+    #[test]
+    #[ignore]
+    fn overwrite_a_clip() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
+            let dir = std::env::temp_dir().join(format!("openclip over {}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let clip = dir.join("clip 1.5.mp4");
+            std::fs::copy(std::env::var("OPENCLIP_TEST_FILE").unwrap(), &clip).unwrap();
+            crate::games::set(&clip, "PEAK").unwrap();
+            // Another program reads the old clip, and Windows cannot rename it.
+            let open = std::fs::File::open(&clip).unwrap();
+            let held = std::os::windows::fs::OpenOptionsExt::share_mode(&mut std::fs::File::options(), 3).read(true).open(&clip).unwrap();
+            let before = std::fs::read(&clip).unwrap();
+            assert!(trim(&clip, 1.0, 3.0, &Sound::SAME, true).is_err());
+            assert!(std::fs::read(&clip).unwrap() == before && std::fs::read_dir(&dir).unwrap().count() == 1);
+            drop((open, held));
+            assert_eq!(trim(&clip, 1.0, 3.0, &Sound::SAME, true).unwrap(), clip);
+            assert!((seconds(&clip).unwrap() - 2.0).abs() < 0.05);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            assert_eq!(crate::games::label(&clip).as_deref(), Some("PEAK"));
+            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 
