@@ -1865,7 +1865,7 @@ impl Ui {
         }
         let list = self.view.page != Page::Library || self.dust.as_ref().map_or(false, |a| a.scroll == self.scroll);
         match &mut self.dust {
-            Some(a) if here && ok && list && !a.clips.is_empty() && a.page == self.view.page => a.back = true,
+            Some(a) if here && ok && list && !a.clips.is_empty() && a.clips.iter().all(|p| p.exists()) && a.page == self.view.page => a.back = true,
             _ => self.dust = None,
         }
         if back.contains(&None) {
@@ -4431,12 +4431,24 @@ impl Ui {
         }
         pics.retain(|p| gone.contains(&&p.0));
         self.to_dust(pics, &was);
-        self.undo = (!files.is_empty()).then(|| Undo { files, favs, view, pos, then: self.view.clone() });
+        // After the second question, those from the first one can still come back.
+        let before = self.undo.take().filter(|_| self.forever.is_some());
+        let n = before.as_ref().map_or(0, |u| u.files.len());
+        self.undo = match before {
+            Some(mut u) => {
+                u.files.extend(files);
+                u.favs.extend(favs);
+                u.then = self.view.clone();
+                Some(u)
+            }
+            None => (!files.is_empty()).then(|| Undo { files, favs, view, pos, then: self.view.clone() }),
+        };
         if !stay.is_empty() && self.limit_ask.is_none() {
-            // Enter must not delete them.
             (self.confirm, self.forever, self.focus) = (Some(stay), Some(Instant::now()), Some(Act::No));
         } else if gone.len() < list.len() {
             self.fail("Not deleted");
+        } else if n > 0 {
+            self.say(&format!("{} clips deleted, {} for ever", n + list.len(), list.len()));
         } else if list.len() == 1 {
             self.say("Clip deleted");
         } else {
@@ -4629,6 +4641,12 @@ impl Ui {
                         n.limit_gb = v;
                     }
                     self.delete(l);
+                }
+            }
+            // The others are gone already, and "Undo" brings them back.
+            Act::No if self.forever.is_some() => {
+                if let Some(n) = self.undo.as_ref().map(|u| u.files.len()) {
+                    self.say(&if n == 1 { "Clip deleted".into() } else { format!("{n} clips deleted") });
                 }
             }
             Act::No => {}
@@ -5017,7 +5035,8 @@ impl Ui {
         if self.confirm.is_some() {
             match k {
                 VK_ESCAPE => self.act(Act::No),
-                VK_RETURN if self.focus != Some(Act::No) => self.act(Act::Yes),
+                // A click takes the focus away. "For ever" needs it on the button.
+                VK_RETURN if self.focus == Some(Act::Yes) || self.focus != Some(Act::No) && self.forever.is_none() => self.act(Act::Yes),
                 VK_RETURN => self.act(Act::No),
                 VK_TAB | VK_LEFT | VK_RIGHT => self.focus = Some(if self.focus == Some(Act::No) { Act::Yes } else { Act::No }),
                 _ => {}
@@ -7147,6 +7166,8 @@ mod tests {
                 assert!(far.exists() && ui.confirm.is_some());
                 settle();
                 std::thread::sleep(std::time::Duration::from_millis(600));
+                // A click beside the buttons takes the focus away.
+                ui.focus = None;
                 key(VK_RETURN.0 as u32);
                 assert!(far.exists() && ui.confirm.is_none(), "Enter deleted it");
                 ui.act(Act::Delete(far.clone()));
@@ -7155,6 +7176,25 @@ mod tests {
                 settle();
                 click(h, |a| *a == Act::Yes);
                 assert!(!far.exists() && ui.confirm.is_none() && ui.undo.is_none());
+                settle();
+                // One clip goes to the recycle bin and one does not fit. "Undo" stays, after "Cancel" and after "Delete".
+                let near = dir.join("near.mp4");
+                std::fs::copy(&ui.clips[0].path, &near).unwrap();
+                for yes in [false, true] {
+                    std::fs::copy(&near, &far).unwrap();
+                    (ui.confirm, ui.limit_ask, ui.forever) = (Some(vec![near.clone(), far.clone()]), None, None);
+                    ui.act(Act::Yes);
+                    assert!(!near.exists() && far.exists() && ui.confirm == Some(vec![far.clone()]));
+                    std::thread::sleep(std::time::Duration::from_millis(650));
+                    ui.act(if yes { Act::Yes } else { Act::No });
+                    assert!(far.exists() != yes && ui.can_undo(), "{:?}", ui.note.as_ref().map(|n| &n.0));
+                    println!("{}", ui.note.as_ref().unwrap().0);
+                    ui.act(Act::Undo);
+                    assert!(near.exists() && ui.undo.is_none());
+                    settle();
+                }
+                std::fs::remove_file(&near).unwrap();
+                ui.refresh();
                 settle();
                 println!("no recycle bin: ok");
             }
