@@ -6,9 +6,9 @@ use crate::settings::Settings;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
@@ -17,7 +17,7 @@ use windows::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EX
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject, INFINITE};
 
 /// A larger file loses its older half.
 const MOST: usize = if cfg!(test) { 1 << 16 } else { 1 << 20 };
@@ -117,12 +117,12 @@ fn writer(jobs: Receiver<Job>) {
             Job::Line(start, text, bad) => {
                 if let Some(t) = again(&mut last, &text) {
                     let lines: String = t.lines().map(|l| line(&start, l)).collect();
-                    append(&path(), &lines, bad, &head);
+                    append(&path(), &lines, bad, &head, INFINITE);
                 }
             }
             // The user can turn the log off while the facts are on their way.
             Job::Facts(why, facts) if ON.load(Ordering::Relaxed) => {
-                append(&path(), &format!("\r\n{why}{facts}\r\n"), false, &facts);
+                append(&path(), &format!("\r\n{why}{facts}\r\n"), false, &facts, INFINITE);
                 head = facts;
             }
             Job::Facts(..) => {}
@@ -135,9 +135,25 @@ fn writer(jobs: Receiver<Job>) {
 
 /// Before a process ends: waits until the lines are in the file, but not for a disk that hangs.
 pub fn finish(most: Duration) {
+    if let Some(q) = QUEUE.get() {
+        written(q, most);
+    }
+}
+
+/// True: all lines are in the file.
+fn written(q: &SyncSender<Job>, most: Duration) -> bool {
+    let end = Instant::now() + most;
     let (tell, done) = sync_channel(1);
-    send(Job::Done(tell));
-    let _ = done.recv_timeout(most);
+    let mut job = Job::Done(tell);
+    // The queue can be full. The writer makes room.
+    while let Err(TrySendError::Full(j)) = q.try_send(job) {
+        if Instant::now() >= end {
+            return false;
+        }
+        job = j;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    done.recv_timeout(end.saturating_duration_since(Instant::now())).is_ok()
 }
 
 /// The start of a line: the time of the event, and not of the write.
@@ -159,11 +175,11 @@ fn line(start: &str, text: &str) -> String {
 struct Alone(HANDLE, bool);
 
 impl Alone {
-    fn wait() -> Alone {
+    fn wait(most: u32) -> Alone {
         unsafe {
             let Ok(m) = CreateMutexW(None, false, w!("openclip_log")) else { return Alone(HANDLE::default(), false) };
             // Abandoned: the other process ended in the middle of it. Then it is ours.
-            let got = WaitForSingleObject(m, 1000);
+            let got = WaitForSingleObject(m, most);
             Alone(m, got == WAIT_OBJECT_0 || got == WAIT_ABANDONED)
         }
     }
@@ -183,8 +199,10 @@ impl Drop for Alone {
 }
 
 /// An error has no place to go: the folder cannot be written.
-fn append(path: &Path, text: &str, sure: bool, head: &str) {
-    let alone = Alone::wait();
+/// `most` is the time to wait for other processes. The writer waits as long as it takes: a line that goes in
+/// while another process makes the file smaller is lost. Only a crash cannot wait.
+fn append(path: &Path, text: &str, sure: bool, head: &str, most: u32) {
+    let alone = Alone::wait(most);
     let Ok(mut f) = std::fs::File::options().append(true).create(true).open(path) else { return };
     let _ = f.write_all(text.as_bytes());
     if sure {
@@ -192,7 +210,7 @@ fn append(path: &Path, text: &str, sure: bool, head: &str) {
     }
     let long = !head.is_empty() && f.metadata().map_or(false, |m| m.len() > MOST as u64);
     drop(f);
-    // Not alone: another process hangs. This line is in the file, and the file gets smaller another time.
+    // Not alone: the file gets smaller another time.
     if long && alone.1 {
         if let Ok(all) = std::fs::read(path) {
             let _ = crate::settings::write_whole(path, &newer(&all, head));
@@ -211,7 +229,8 @@ fn newer(all: &[u8], head: &str) -> String {
 fn private(text: &str) -> String {
     static ME: OnceLock<(String, String)> = OnceLock::new();
     let (home, name) = ME.get_or_init(|| {
-        let of = |k: &str| std::env::var(k).unwrap_or_default();
+        // One space, as in the lines.
+        let of = |k: &str| std::env::var(k).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
         (of("USERPROFILE"), of("USERNAME"))
     });
     hide(&hide(text, home, "%USERPROFILE%"), name, "<user>")
@@ -220,7 +239,7 @@ fn private(text: &str) -> String {
 /// Replaces `what` where it is a whole word. Upper and lower case are the same.
 fn hide(text: &str, what: &str, with: &str) -> String {
     let (t, w): (Vec<char>, Vec<char>) = (text.chars().collect(), what.chars().collect());
-    if w.len() < 2 {
+    if w.is_empty() {
         return text.to_string();
     }
     let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
@@ -248,7 +267,7 @@ pub fn crash(text: &str) {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let start = stamp(true);
         finish(Duration::from_millis(300));
-        append(&path(), &line(&start, &format!("Crash: {text}")), true, "");
+        append(&path(), &line(&start, &format!("Crash: {text}")), true, "", 300);
     }
 }
 
@@ -398,6 +417,8 @@ mod tests {
         // Part of another word, and nothing to hide.
         assert_eq!(h("Zoëy C:\\Users\\Zoëy"), "Zoëy C:\\Users\\Zoëy");
         assert_eq!(hide("abc", "", "x"), "abc");
+        // A name with one letter.
+        assert_eq!(hide("J's headset, Joy", "j", "<user>"), "<user>'s headset, Joy");
         assert_eq!(hide("", "ab", "x"), "");
     }
 
@@ -407,7 +428,7 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         let mut most = 0;
         for i in 0..30_000 {
-            append(&p, &format!("line {i} {}\r\n", "x".repeat(50)), false, "the pc\r\n");
+            append(&p, &format!("line {i} {}\r\n", "x".repeat(50)), false, "the pc\r\n", INFINITE);
             most = most.max(std::fs::metadata(&p).unwrap().len());
         }
         let t = std::fs::read_to_string(&p).unwrap();
@@ -430,7 +451,7 @@ mod tests {
         std::thread::scope(|s| {
             for n in 0..4 {
                 let p = &p;
-                s.spawn(move || (0..N).for_each(|i| append(p, &format!("{n} {i} end\r\n"), false, if n == 0 { "pc\r\n" } else { "" })));
+                s.spawn(move || (0..N).for_each(|i| append(p, &format!("{n} {i} end\r\n"), false, if n == 0 { "pc\r\n" } else { "" }, INFINITE)));
             }
         });
         let t = std::fs::read_to_string(&p).unwrap();
@@ -469,6 +490,27 @@ mod tests {
             set(false);
             assert_eq!(std::fs::remove_file(path()).is_ok(), on);
         }
+        // The process ends with a full queue, and another process has the file for longer than a second.
+        let (q, jobs) = sync_channel(2);
+        for i in 0..2 {
+            q.send(Job::Line(String::new(), format!("last {i}"), false)).unwrap();
+        }
+        std::thread::scope(|s| {
+            let (tell, held) = sync_channel(1);
+            s.spawn(move || {
+                let _alone = Alone::wait(INFINITE);
+                tell.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(1300));
+                assert!(!path().exists(), "written while another process has the file");
+            });
+            held.recv().unwrap();
+            assert!(!written(&q, Duration::from_millis(50)));
+            s.spawn(move || writer(jobs));
+            assert!(written(&q, Duration::from_secs(10)));
+            assert_eq!(std::fs::read_to_string(path()).unwrap(), "last 0\r\nlast 1\r\n");
+            drop(q);
+        });
+        std::fs::remove_file(path()).unwrap();
     }
 
     #[test]
