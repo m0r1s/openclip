@@ -495,6 +495,8 @@ struct Ui {
     confirm_was: Option<Vec<PathBuf>>,
     /// The question is about this new storage limit.
     limit_ask: Option<u32>,
+    /// The question is about clips that do not fit in the recycle bin, since this moment.
+    forever: Option<Instant>,
 
     /// The sign in the save button: what it shows, the sign before, the time of the change.
     pill_now: Pill,
@@ -972,6 +974,7 @@ impl Ui {
             pick_from: None,
             confirm: None,
             limit_ask: None,
+            forever: None,
             confirm_was: None,
             pill_now: Pill::Start,
             pill_old: Pill::Start.sign(0.0),
@@ -1836,15 +1839,21 @@ impl Ui {
         let Some(u) = self.undo.take() else { return };
         // The same place as before, when the user did not go anywhere else.
         let here = self.view == u.then;
-        let ok = media::restore(&u.files);
-        self.favs.extend(u.favs.into_iter().filter(|p| p.exists()));
+        let back = media::restore(&u.files);
+        // The place now of a clip that had this one.
+        let now = |p: &PathBuf| u.files.iter().zip(&back).find(|x| x.0 .0 == *p).and_then(|x| x.1.clone());
+        // With the old names?
+        let ok = u.files.iter().zip(&back).all(|(f, b)| b.as_ref() == Some(&f.0));
+        self.favs.extend(u.favs.iter().filter_map(now));
         self.save_favs();
         self.rescan();
         self.hold = None;
         self.note = None;
-        let one = u.view.clip.as_ref().map_or(false, |p| p.exists());
-        if here && one && u.view != self.view {
-            self.show(u.view.clone());
+        // The clip that was open. It can be one that was not deleted.
+        let mut view = u.view.clone();
+        view.clip = view.clip.and_then(|p| now(&p).or(Some(p).filter(|p| !u.files.iter().any(|f| f.0 == *p) && p.exists())));
+        if here && view.clip.is_some() && view != self.view {
+            self.show(view);
             if let Some(p) = &self.player {
                 p.seek(u.pos);
             }
@@ -1854,7 +1863,7 @@ impl Ui {
             Some(a) if here && ok && list && !a.clips.is_empty() && a.page == self.view.page => a.back = true,
             _ => self.dust = None,
         }
-        if !ok {
+        if back.contains(&None) {
             self.fail("Not restored");
         }
         self.animate();
@@ -2065,6 +2074,10 @@ impl Ui {
             c.fill(b, 14.0, C(0x1b1b1b, 1.0));
             c.ring(b.grow(-0.5), 13.5, wa(0.16), 1.0);
             let (big, small) = match list.as_slice() {
+                l if self.forever.is_some() => {
+                    let n = l.len();
+                    (if n == 1 { "Delete this clip for ever?".into() } else { format!("Delete {n} clips for ever?") }, (if n == 1 { "It does not fit in the recycle bin" } else { "They do not fit in the recycle bin" }).to_string())
+                }
                 l if self.limit_ask.is_some() => {
                     let gb = self.limit_ask.unwrap_or(0);
                     (if l.len() == 1 { "Delete the oldest clip?".into() } else { format!("Delete the {} oldest clips?", l.len()) }, format!("More than {gb} GB. They go to the recycle bin"))
@@ -4368,7 +4381,8 @@ impl Ui {
         let was = if film { order.clone() } else { self.found() };
         let (view, pos) = (self.view.clone(), self.player.as_ref().map_or(0.0, |p| p.pos()));
         self.player.take().map(Player::close);
-        let files = media::recycle(&list, self.limit_ask.is_some());
+        // A clip that does not fit in the recycle bin needs one more question. For the storage limit it stays.
+        let (files, stay) = media::recycle(&list, self.forever.is_none());
         let gone: Vec<&PathBuf> = list.iter().filter(|p| !p.exists()).collect();
         self.back.retain(|v| v.clip.as_ref().map_or(true, |p| !gone.contains(&p)));
         self.forward.retain(|v| v.clip.as_ref().map_or(true, |p| !gone.contains(&p)));
@@ -4394,7 +4408,10 @@ impl Ui {
         pics.retain(|p| gone.contains(&&p.0));
         self.to_dust(pics, &was);
         self.undo = (!files.is_empty()).then(|| Undo { files, favs, view, pos, then: self.view.clone() });
-        if gone.len() < list.len() {
+        if !stay.is_empty() && self.limit_ask.is_none() {
+            // Enter must not delete them.
+            (self.confirm, self.forever, self.focus) = (Some(stay), Some(Instant::now()), Some(Act::No));
+        } else if gone.len() < list.len() {
             self.fail("Not deleted");
         } else if list.len() == 1 {
             self.say("Clip deleted");
@@ -4570,7 +4587,7 @@ impl Ui {
             Act::DeletePicked => {
                 let l: Vec<PathBuf> = self.clips.iter().map(|c| c.path.clone()).filter(|p| self.picked.contains(p)).collect();
                 if !l.is_empty() {
-                    (self.confirm, self.limit_ask) = (Some(l), None);
+                    (self.confirm, self.limit_ask, self.forever) = (Some(l), None, None);
                 }
             }
             Act::Delete(p) if self.picked.contains(&p) => return self.act(Act::DeletePicked),
@@ -4578,8 +4595,10 @@ impl Ui {
                 if let Some(q) = &self.player {
                     q.play(false);
                 }
-                (self.confirm, self.limit_ask) = (Some(vec![p]), None);
+                (self.confirm, self.limit_ask, self.forever) = (Some(vec![p]), None, None);
             }
+            // The second click of a double click is no answer.
+            Act::Yes if self.forever.map_or(false, |t| t.elapsed().as_millis() < 600) => {}
             Act::Yes => {
                 if let Some(l) = self.confirm.take() {
                     if let Some(v) = self.limit_ask {
@@ -4679,7 +4698,7 @@ impl Ui {
                     }
                 } else {
                     // Nothing goes away without a question.
-                    (self.confirm, self.limit_ask) = (Some(l), Some(v));
+                    (self.confirm, self.limit_ask, self.forever) = (Some(l), Some(v), None);
                 }
             }
             Act::Show(p) => media::show_in_folder(&p),
@@ -7074,6 +7093,29 @@ mod tests {
             settle();
             ui.act(Act::Limit(0));
             ui.undo = None;
+            // A clip on a place without a recycle bin needs a second question, and a double click is no answer.
+            if let Ok(d) = std::env::var("OPENCLIP_TEST_NO_BIN") {
+                let far = PathBuf::from(d).join("far.mp4");
+                std::fs::copy(&ui.clips[0].path, &far).unwrap();
+                ui.act(Act::Delete(far.clone()));
+                settle();
+                ui.act(Act::Yes);
+                assert!(far.exists() && ui.confirm == Some(vec![far.clone()]) && ui.focus == Some(Act::No));
+                ui.act(Act::Yes);
+                assert!(far.exists() && ui.confirm.is_some());
+                settle();
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                key(VK_RETURN.0 as u32);
+                assert!(far.exists() && ui.confirm.is_none(), "Enter deleted it");
+                ui.act(Act::Delete(far.clone()));
+                ui.act(Act::Yes);
+                std::thread::sleep(std::time::Duration::from_millis(650));
+                settle();
+                click(h, |a| *a == Act::Yes);
+                assert!(!far.exists() && ui.confirm.is_none() && ui.undo.is_none());
+                settle();
+                println!("no recycle bin: ok");
+            }
             // A drag inside the window does nothing.
             let q = place(|a| matches!(a, Act::Open(_)));
             mouse(h, WM_LBUTTONDOWN, q.x + 60.0, q.y + 60.0);
@@ -7111,7 +7153,8 @@ mod tests {
                 pump(20);
             }
             pump(400);
-            assert!(!ui.player.as_ref().unwrap().playing() && ui.player.as_ref().unwrap().pos() < 0.05, "an opened clip must wait");
+            let p = ui.player.as_ref().unwrap();
+            assert!(!p.playing() && p.pos() < 0.05, "an opened clip must wait: plays {}, at {}", p.playing(), p.pos());
             assert!(ui.player.as_ref().unwrap().frame.is_some());
             (*UI).paint();
             assert!(!ui.hits.iter().any(|x| matches!(x.1, Act::Menu(_) | Act::Edit(_))), "the bar has no menu and no edit button");

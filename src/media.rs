@@ -352,6 +352,7 @@ pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Resu
             return Err(e.into());
         }
         if over {
+            // The user said that this one goes away, so it needs no question.
             recycle(&[old], false);
         }
         if let Some(g) = label {
@@ -1303,6 +1304,8 @@ struct Bin {
     out: std::rc::Rc<RefCell<Vec<Binned>>>,
     /// Never delete a file for ever: a drive without a recycle bin, or a file that is too large for it.
     safe: bool,
+    /// The files that stay because of `safe`.
+    stay: std::rc::Rc<RefCell<Vec<PathBuf>>>,
 }
 
 #[allow(non_snake_case)]
@@ -1320,12 +1323,22 @@ impl IFileOperationProgressSink_Impl for Bin_Impl {
     fn PreRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
     fn PostRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
     fn PreMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
-    fn PostMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
+    /// A file that comes back: the first part is empty.
+    fn PostMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, hr: HRESULT, new: Option<&IShellItem>) -> Result<()> {
+        if let (true, Some(new)) = (hr.is_ok(), new) {
+            self.out.borrow_mut().push((PathBuf::new(), new.clone()));
+        }
+        Ok(())
+    }
     fn PreCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
     fn PostCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
-    fn PreDeleteItem(&self, flags: u32, _: Option<&IShellItem>) -> Result<()> {
+    fn PreDeleteItem(&self, flags: u32, item: Option<&IShellItem>) -> Result<()> {
         // Windows tells here if the file goes to the recycle bin.
-        if self.safe && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 { Err(E_ABORT.into()) } else { Ok(()) }
+        if self.safe && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+            self.stay.borrow_mut().extend(item.and_then(|i| unsafe { place(i) }));
+            return Err(E_ABORT.into());
+        }
+        Ok(())
     }
     fn PreNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
     fn PostNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
@@ -1355,17 +1368,24 @@ pub fn free_space(folder: &Path) -> Option<u64> {
     unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(PCWSTR(name.as_ptr()), Some(&mut free), None, None).ok().map(|_| free) }
 }
 
-/// Move files to the recycle bin. Gives those that `restore` can bring back.
+/// Move files to the recycle bin. Gives those that `restore` can bring back, and those that stay because of `safe`.
 /// `safe`: a file that cannot go to the recycle bin stays. Without it, Windows deletes such a file.
-pub unsafe fn recycle(paths: &[PathBuf], safe: bool) -> Vec<Binned> {
+pub unsafe fn recycle(paths: &[PathBuf], safe: bool) -> (Vec<Binned>, Vec<PathBuf>) {
     if safe && paths.len() > 1 {
         // One file that must stay does not stop the others.
-        return paths.iter().flat_map(|p| recycle(std::slice::from_ref(p), true)).collect();
+        let mut all = (vec![], vec![]);
+        for p in paths {
+            let (gone, stay) = recycle(std::slice::from_ref(p), true);
+            all.0.extend(gone);
+            all.1.extend(stay);
+        }
+        return all;
     }
     let out = std::rc::Rc::new(RefCell::new(vec![]));
+    let stay = std::rc::Rc::new(RefCell::new(vec![]));
     let run = || -> Result<()> {
         let op = file_operation(FOFX_RECYCLEONDELETE)?;
-        let sink: IFileOperationProgressSink = Bin { out: out.clone(), safe }.into();
+        let sink: IFileOperationProgressSink = Bin { out: out.clone(), safe, stay: stay.clone() }.into();
         for p in paths {
             if let Ok(i) = shell_item(p) {
                 op.DeleteItem(&i, &sink)?;
@@ -1376,31 +1396,36 @@ pub unsafe fn recycle(paths: &[PathBuf], safe: bool) -> Vec<Binned> {
     if let Err(e) = run() {
         eprintln!("recycle: {e}");
     }
-    out.take()
+    (out.take(), stay.take())
 }
 
-/// Bring files back from the recycle bin to their old places. True when all are there again.
-pub unsafe fn restore(files: &[Binned]) -> bool {
+/// Bring files back from the recycle bin to their old places. Gives the place of each one now: when another file has
+/// the old name, Windows gives a new one. None: it did not come back.
+pub unsafe fn restore(files: &[Binned]) -> Vec<Option<PathBuf>> {
+    let outs: Vec<_> = files.iter().map(|_| std::rc::Rc::new(RefCell::new(Vec::<Binned>::new()))).collect();
     let run = || -> Result<()> {
         let op = file_operation(FOF_RENAMEONCOLLISION)?;
-        for (p, i) in files {
+        for ((p, i), out) in files.iter().zip(&outs) {
             let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { continue };
             // The folder of a game can be gone when it was empty.
             let _ = std::fs::create_dir_all(dir);
             let name = wide(&name.to_string_lossy());
-            op.MoveItem(i, &shell_item(dir)?, PCWSTR(name.as_ptr()), None)?;
+            let sink: IFileOperationProgressSink = Bin { out: out.clone(), safe: false, stay: Default::default() }.into();
+            op.MoveItem(i, &shell_item(dir)?, PCWSTR(name.as_ptr()), &sink)?;
         }
         op.PerformOperations()
     };
     let bin: Vec<Option<PathBuf>> = files.iter().map(|f| place(&f.1)).collect();
-    let ok = run().is_ok();
+    if let Err(e) = run() {
+        eprintln!("restore: {e}");
+    }
     // Windows leaves its note about the old place (`$I...` for the file `$R...`). Without the file it is of no use.
     for r in bin.into_iter().flatten().filter(|r| !r.exists()) {
         if let Some(n) = r.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("$R")) {
             let _ = std::fs::remove_file(r.with_file_name(format!("$I{n}")));
         }
     }
-    ok && files.iter().all(|f| f.0.exists())
+    outs.iter().map(|o| o.borrow().first().and_then(|n| place(&n.1)).filter(|p| p.exists())).collect()
 }
 
 /// The mouse carries a file to another program. No picture goes with it, only the normal mouse pointer.
@@ -1676,7 +1701,8 @@ mod tests {
             }
             let time = std::fs::metadata(&files[1]).unwrap().modified().unwrap();
             let t = std::time::Instant::now();
-            let bin = recycle(&files, true);
+            let (bin, stay) = recycle(&files, true);
+            assert!(stay.is_empty());
             println!("delete {} ms", t.elapsed().as_millis());
             assert!(bin.len() == 2 && files.iter().all(|f| !f.exists()));
             let inside = |i: &IShellItem| PathBuf::from(i.GetDisplayName(SIGDN_FILESYSPATH).unwrap().to_string().unwrap());
@@ -1686,15 +1712,31 @@ mod tests {
             // Its folder is gone too.
             std::fs::remove_dir(&dir).unwrap();
             let t = std::time::Instant::now();
-            assert!(restore(&bin));
+            assert_eq!(restore(&bin), files.clone().map(Some));
             println!("restore {} ms", t.elapsed().as_millis());
             assert_eq!(std::fs::read(&files[1]).unwrap(), vec![2; 1000]);
             assert_eq!(std::fs::metadata(&files[1]).unwrap().modified().unwrap(), time);
             assert_eq!(crate::games::of(&files[0], dir.parent().unwrap()).as_deref(), Some("PEAK"));
             assert!(!r.exists() && !info.exists(), "something is left in the recycle bin");
+            // Another file took the name: the old one gets a new name, and we know it.
+            let (bin, _) = recycle(&files[..1], true);
+            std::fs::write(&files[0], "other").unwrap();
+            let back = restore(&bin)[0].clone().unwrap();
+            assert!(back != files[0] && std::fs::read(&back).unwrap() == vec![1; 1000], "{back:?}");
+            assert_eq!(std::fs::read(&files[0]).unwrap(), b"other");
+            std::fs::remove_file(back).unwrap();
             files.iter().for_each(|f| std::fs::remove_file(f).unwrap());
             let _ = std::fs::remove_dir(&dir);
             let _ = std::fs::remove_dir(dir.parent().unwrap());
+            // Clips on a place without a recycle bin.
+            if let Ok(d) = std::env::var("OPENCLIP_TEST_NO_BIN") {
+                let two = [PathBuf::from(&d).join("a.mp4"), PathBuf::from(&d).join("b.mp4")];
+                two.iter().for_each(|f| std::fs::write(f, "x").unwrap());
+                let (gone, stay) = recycle(&two, true);
+                assert!(gone.is_empty() && stay == two && two.iter().all(|f| f.exists()), "{stay:?}");
+                assert!(recycle(&two, false).0.is_empty() && two.iter().all(|f| !f.exists()));
+                println!("no recycle bin: ok");
+            }
         }
     }
 
