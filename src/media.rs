@@ -620,9 +620,13 @@ unsafe fn sounds(path: &Path) -> Result<(Vec<u32>, f64)> {
     let t = wide(&path.display().to_string());
     let rd = MFCreateSourceReaderFromURL(PCWSTR(t.as_ptr()), None)?;
     let (mut list, mut i) = (vec![], 0);
-    while let Ok(ty) = rd.GetNativeMediaType(i, 0) {
-        if ty.GetGUID(&MF_MT_MAJOR_TYPE)? == MFMediaType_Audio {
-            list.push(i);
+    loop {
+        match rd.GetNativeMediaType(i, 0) {
+            Ok(ty) if ty.GetGUID(&MF_MT_MAJOR_TYPE)? == MFMediaType_Audio => list.push(i),
+            Ok(_) => {}
+            // Only this one is the end of the list.
+            Err(e) if e.code() == MF_E_INVALIDSTREAMNUMBER => break,
+            Err(e) => return Err(e),
         }
         i += 1;
     }

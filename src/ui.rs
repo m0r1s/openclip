@@ -4328,6 +4328,10 @@ impl Ui {
         if clean.is_empty() || new == old {
             return;
         }
+        // The clip can be a favorite, and the list needs its new name.
+        if !self.read_favs() {
+            return self.fail("Favorites cannot be read");
+        }
         // The player holds the file open.
         self.player.take().map(Player::close);
         if new.exists() {
@@ -4711,6 +4715,8 @@ impl Ui {
                 let b = self.save_at;
                 self.menu = Some((b.right() - 228.0, b.y - 84.0, Menu::Save));
             }
+            // The new file can have another ending, and then the star goes with it.
+            Act::SaveCut(true) if !self.read_favs() => self.fail("Favorites cannot be read"),
             Act::SaveCut(over) => {
                 if let (true, false, Some(p)) = (self.is_changed(), self.saving, self.view.clip.clone()) {
                     self.saving = true;
@@ -6737,6 +6743,14 @@ mod tests {
             assert!(ui.s.limit_gb == 0 && ui.note.as_ref().unwrap().2);
             ui.favs.insert("C:\\c.mp4".into());
             ui.save_favs();
+            // A new name would take the star away.
+            let clip = std::env::temp_dir().join("openclip rename test.mp4");
+            std::fs::write(&clip, "x").unwrap();
+            ui.view.clip = Some(clip.clone());
+            ui.rename("other");
+            assert!(clip.exists() && ui.note.as_ref().unwrap().2);
+            std::fs::remove_file(&clip).unwrap();
+            ui.view.clip = None;
             drop(held);
             assert_eq!(settings::read_text(&file).unwrap(), "C:\\a.mp4\r\nC:\\b.mp4");
             ui.save_favs();

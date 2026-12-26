@@ -277,6 +277,12 @@ pub unsafe fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn
         let name = f.file_name();
         let owner = name.to_str().and_then(|n| n.strip_prefix("copy-openclip-")?.strip_suffix(".dir")?.split_once('-')).filter(|x| x.1.parse::<u32>().is_ok());
         let Some(pid) = owner.and_then(|x| x.0.parse::<u32>().ok()) else { continue };
+        // A link can lead to files that are not from here.
+        const LINK: u32 = 0x400;
+        let real = f.path().symlink_metadata().map_or(false, |m| m.is_dir() && std::os::windows::fs::MetadataExt::file_attributes(&m) & LINK == 0);
+        if !real {
+            continue;
+        }
         if pid == std::process::id() || !crate::games::runs(pid) {
             for x in std::fs::read_dir(f.path()).into_iter().flatten().flatten().filter(|x| x.path().extension().map_or(false, |e| e == "mp4" || e == "part")) {
                 let _ = std::fs::remove_file(x.path());
