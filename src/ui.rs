@@ -6653,7 +6653,8 @@ mod tests {
             }
             assert!(ui.shared.is_some() && ui.note.is_none());
             println!("for Discord after {} ms, {:?}", t.elapsed().as_millis(), steps);
-            let small = std::env::temp_dir().join("OpenClip").join("OpenClip sounds.mp4");
+            let copies = std::fs::read_dir(std::env::temp_dir().join("OpenClip")).unwrap().flatten().map(|f| f.path().join("OpenClip sounds.mp4"));
+            let small = copies.filter(|f| f.exists()).last().unwrap();
             assert!(std::fs::metadata(&small).unwrap().len() < 20_000_000 && crate::cut::parts(&small) == [false; 3]);
             pump(2000);
             settle();

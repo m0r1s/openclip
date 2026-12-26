@@ -5,7 +5,7 @@
 
 use crate::app::wide;
 use crate::cut::{self, Sound};
-use crate::media::{make_cut, no_video, same_picture, seconds};
+use crate::media::{make_cut, no_video, own_name, pcm, same_picture, seconds};
 use std::path::{Path, PathBuf};
 use windows::core::{Interface, Result, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::{HMODULE, TRUE};
@@ -99,7 +99,8 @@ pub unsafe fn again(src: &Path, out: &Path, a: f64, b: f64) -> Result<()> {
 /// `each`: each picture one time, whatever its length is.
 unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&IMFDXGIDeviceManager>, each: bool, step: &dyn Fn(f32)) -> Result<()> {
     let at = attributes()?;
-    at.SetUINT32(if gpu.is_some() { &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING } else { &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING }, 1)?;
+    // The simple one cannot change the size.
+    at.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
     let to = attributes()?;
     to.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
     if let Some(m) = gpu {
@@ -108,35 +109,20 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         to.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, m)?;
         to.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
     }
-    let (from, name) = (wide(&src.display().to_string()), wide(&out.display().to_string()));
-    let rd = MFCreateSourceReaderFromURL(PCWSTR(from.as_ptr()), &at)?;
+    let (file, name) = (wide(&src.display().to_string()), wide(&out.display().to_string()));
+    let rd = MFCreateSourceReaderFromURL(PCWSTR(file.as_ptr()), &at)?;
     let v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
     rd.SetStreamSelection(v, true)?;
     // Players guess the colours of small pictures wrongly when the file does not tell them.
-    let mut colours = vec![
+    let sdr = vec![
         (MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32),
+        (MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32),
         (MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32),
         (MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32),
-        (MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32),
     ];
-    if each {
-        // The new pictures stand next to the old ones, so they keep what the clip says, or does not say.
-        // Only the decoder knows it, after the first picture.
-        let rd = MFCreateSourceReaderFromURL(PCWSTR(from.as_ptr()), None)?;
-        let t = MFCreateMediaType()?;
-        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-        rd.SetStreamSelection(v, true)?;
-        rd.SetCurrentMediaType(v, None, &t)?;
-        let (mut flags, mut sample) = (0, None);
-        while sample.is_none() && flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 == 0 {
-            rd.ReadSample(v, 0, None, Some(&mut flags), None, Some(&mut sample))?;
-        }
-        let old = rd.GetCurrentMediaType(v)?;
-        colours = colours.iter().filter_map(|(key, _)| old.GetUINT32(key).ok().map(|x| (*key, x))).collect();
-    }
+    // Pictures next to old ones keep what the clip says, or does not say.
+    let colours = if each { colours(src)? } else { sdr };
     let kind = |sub: &windows::core::GUID| -> Result<IMFMediaType> {
         let t = MFCreateMediaType()?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -150,16 +136,30 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         Ok(t)
     };
     rd.SetCurrentMediaType(v, None, &kind(&MFVideoFormat_NV12)?)?;
-    // The scaler of Windows makes a constant frame rate: it leaves pictures out when the file tells a wrong one.
-    if let Ok(x) = rd.cast::<IMFSourceReaderEx>() {
-        for i in 0.. {
-            let mut t = None;
-            if x.GetTransformForStream(v, i, None, &mut t).is_err() {
-                break;
-            }
-            if let Some(a) = t.and_then(|t| t.GetAttributes().ok()) {
-                let _ = a.SetUINT32(&MF_XVP_DISABLE_FRC, 1);
-            }
+    if !each {
+        // The scaler gets the colours of the clip with the first picture.
+        rd.ReadSample(v, 0, None, Some(&mut 0), Some(&mut 0), Some(&mut None))?;
+    }
+    let x = rd.cast::<IMFSourceReaderEx>()?;
+    for i in 0.. {
+        let (mut t, mut what) = (None, windows::core::GUID::zeroed());
+        if x.GetTransformForStream(v, i, Some(&mut what), &mut t).is_err() {
+            break;
+        }
+        let Some(t) = t.filter(|_| what == MFT_CATEGORY_VIDEO_PROCESSOR) else { continue };
+        // The scaler makes a constant frame rate: it leaves pictures out when the file tells a wrong one.
+        if let Ok(a) = t.GetAttributes() {
+            let _ = a.SetUINT32(&MF_XVP_DISABLE_FRC, 1);
+        }
+        let old = t.GetInputCurrentType(0)?;
+        if !each && old.GetUINT32(&MF_MT_TRANSFER_FUNCTION).is_err() {
+            // The clip does not tell its brightness curve, like those of OpenClip. Windows would guess it wrong in
+            // some sizes, and the picture becomes much brighter.
+            let new = MFCreateMediaType()?;
+            old.CopyAllItems(&new)?;
+            new.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            new.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+            t.SetInputType(0, &new, 0)?;
         }
     }
 
@@ -231,6 +231,29 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
     wr.Finalize()
 }
 
+/// What a clip tells about its colours. Only the decoder knows it, after the first picture.
+unsafe fn colours(path: &Path) -> Result<Vec<(windows::core::GUID, u32)>> {
+    let t = wide(&path.display().to_string());
+    let rd = MFCreateSourceReaderFromURL(PCWSTR(t.as_ptr()), None)?;
+    let v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+    rd.SetStreamSelection(v, true)?;
+    // A decoder without NV12 (10 bit) tells it in the type of the file, or not at all.
+    let t = MFCreateMediaType()?;
+    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+    t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+    if rd.SetCurrentMediaType(v, None, &t).is_ok() {
+        let (mut flags, mut sample) = (0, None);
+        while sample.is_none() && flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 == 0 {
+            rd.ReadSample(v, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+        }
+    }
+    let t = rd.GetCurrentMediaType(v)?;
+    let all = [MF_MT_YUV_MATRIX, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_TRANSFER_FUNCTION];
+    // 0 and 1 of the primaries mean "unknown".
+    Ok(all.iter().filter_map(|k| t.GetUINT32(k).ok().map(|x| (*k, x))).filter(|c| c.0 != MF_MT_VIDEO_PRIMARIES || c.1 > 1).collect())
+}
+
 /// Size, frame rate and length of a clip.
 unsafe fn look(path: &Path) -> Result<(u32, u32, f64)> {
     let t = wide(&path.display().to_string());
@@ -242,16 +265,33 @@ unsafe fn look(path: &Path) -> Result<(u32, u32, f64)> {
 }
 
 /// Make a file for Discord with the part from `a` to `b` seconds. It is never larger than `mb`.
-/// The file is in the temporary folder and stays until the next one.
+/// The file is in a new folder in the temporary folder and stays until the next one.
 pub unsafe fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn Fn(f32)) -> Result<PathBuf> {
     // MB can mean 1 000 000 or 1 048 576 bytes. The smaller one is always right.
     let limit = mb as u64 * 1_000_000;
-    let dir = std::env::temp_dir().join("OpenClip");
-    std::fs::create_dir_all(&dir)?;
-    for f in std::fs::read_dir(&dir)?.flatten() {
-        let _ = std::fs::remove_file(f.path());
+    let all = std::env::temp_dir().join("OpenClip");
+    std::fs::create_dir_all(&all)?;
+    for f in std::fs::read_dir(&all)?.flatten() {
+        // Only the folders from here. Something else can have the same place.
+        if f.file_name().to_string_lossy().starts_with("copy-") {
+            let _ = std::fs::remove_dir_all(f.path());
+        }
     }
-    let out = dir.join(src.file_stem().unwrap_or_default()).with_extension("mp4");
+    // A program that still reads the old copy keeps its file. So each copy has its own folder.
+    let dir = all.join(format!("copy-{}", own_name("dir")));
+    std::fs::create_dir_all(&dir)?;
+    let r = small_in(&dir, src, a, b, how, limit, step);
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    r
+}
+
+unsafe fn small_in(dir: &Path, src: &Path, a: f64, b: f64, how: &Sound, limit: u64, step: &dyn Fn(f32)) -> Result<PathBuf> {
+    // The name can have dots in it.
+    let mut name = src.file_stem().unwrap_or_default().to_os_string();
+    name.push(".mp4");
+    let out = dir.join(name);
     let len = seconds(src)?;
     let (a, b) = (a.max(0.0), b.min(len));
     let how = Sound { only_mix: true, ..*how };
@@ -273,10 +313,21 @@ pub unsafe fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn
     let mut p = plan(w, h, fps, b - a, limit as f64, most);
     let (pic, sound) = (dir.join("picture.part"), dir.join("sound.part"));
     let r = (|| {
-        let voice = make_cut(src, &sound, a, b, &Sound { no_video: true, bitrate: p.audio, ..how }).is_ok();
+        let voice = match make_cut(src, &sound, a, b, &Sound { no_video: true, bitrate: p.audio, ..how }) {
+            Ok(_) => true,
+            // Nobody hears that the sound is missing until it is too late.
+            Err(e) if loud(src, a, b) => return Err(e),
+            Err(_) => false,
+        };
         let mut gpu = manager().ok();
+        #[cfg(test)]
+        if std::env::var("OPENCLIP_TEST_CPU").is_ok() {
+            gpu = None;
+        }
         for _ in 0..4 {
             if let Err(e) = video(src, &pic, a, b, &p, gpu.as_ref(), false, step) {
+                #[cfg(test)]
+                println!("no graphics card: {e}");
                 // Without the graphics card it is slow, but it works.
                 if gpu.take().is_none() {
                     return Err(e);
@@ -296,10 +347,20 @@ pub unsafe fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn
     })();
     let _ = std::fs::remove_file(&pic);
     let _ = std::fs::remove_file(&sound);
-    if r.is_err() {
-        let _ = std::fs::remove_file(&out);
-    }
     r.map(|_| out)
+}
+
+/// Is there something to hear from `a` to `b` seconds? A sound that Windows cannot decode is silent in the player too.
+unsafe fn loud(src: &Path, a: f64, b: f64) -> bool {
+    let mut at = a;
+    while at < b {
+        match pcm(src, at, (at + 30.0).min(b)) {
+            Ok(v) if v.iter().any(|x| x.abs() > 1e-4) => return true,
+            Ok(_) => at += 30.0,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -348,6 +409,7 @@ mod tests {
                     let same: Vec<bool> = [0.2, 0.5, 0.8].iter().map(|x| same_picture(src, &out, a, want * x)).collect();
                     println!("{} {a:.1} s: {:.1} -> {:.2} MB in {ms} ms, {got:.2} of {want:.2} s, {} steps, picture {same:?}", src.file_name().unwrap().to_string_lossy(), std::fs::metadata(src).unwrap().len() as f64 / 1e6, size as f64 / 1e6, steps.get());
                     assert!(size <= mb as u64 * 1_000_000 && (got - want).abs() < 0.1);
+                    assert_eq!(out.file_stem(), src.file_stem());
                     std::fs::rename(&out, to.join(format!("small {n} {k}.mp4"))).unwrap();
                 }
             }
