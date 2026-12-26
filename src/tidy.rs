@@ -17,10 +17,16 @@ fn ours(p: &Path) -> bool {
 const NEW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 /// The clips that must go for this limit in bytes, the oldest first. `clips` has the newest one first.
-/// The favorites and the newest clip always stay.
-pub fn too_much(clips: &[Clip], limit: u64, stays: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
-    let mut used: u64 = clips.iter().map(|c| c.bytes).sum();
+/// The favorites and the newest clip always stay. Only the files in `ours` count: nobody can make room with the others.
+pub fn too_much(clips: &[Clip], limit: u64, ours: &dyn Fn(&Path) -> bool, stays: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let sum = |v: &[&Clip]| v.iter().map(|c| c.bytes).sum::<u64>();
+    let mut clips: Vec<&Clip> = clips.iter().collect();
     let mut out = vec![];
+    // It takes time to look into each file, and most of the time it is not necessary.
+    if sum(&clips) > limit {
+        clips.retain(|c| ours(&c.path));
+    }
+    let mut used = sum(&clips);
     for c in clips.iter().skip(1).rev() {
         if used <= limit {
             break;
@@ -43,13 +49,13 @@ pub fn list(clips: &[Clip], gb: u32, is_favorite: &dyn Fn(&Path) -> bool) -> Vec
     if gb == 0 {
         return vec![];
     }
-    too_much(clips, gb as u64 * 1_000_000_000, &|p| is_favorite(p) || is_new(clips, p) || !ours(p))
+    too_much(clips, gb as u64 * 1_000_000_000, &ours, &|p| is_favorite(p) || is_new(clips, p))
 }
 
 pub fn run() {
     let s = Settings::load();
     // Without the list of the favorites nothing goes. No file means that there are none.
-    let favorites: Vec<PathBuf> = match std::fs::read_to_string(Settings::favorites_path()) {
+    let favorites: Vec<PathBuf> = match crate::settings::read_text(&Settings::favorites_path()) {
         Ok(t) => t.lines().map(PathBuf::from).collect(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
         Err(e) => return crate::log::fault(format!("The list of favorites cannot be read, so nothing is deleted: {e}")),
@@ -74,11 +80,15 @@ mod tests {
         // 0 is the newest.
         let clips = [clip(0, 50), clip(1, 10), clip(2, 10), clip(3, 10), clip(4, 10)];
         let names = |limit: u64, stays: &[&str]| -> Vec<String> {
-            too_much(&clips, limit, &|p| stays.iter().any(|s| Path::new(s) == p)).iter().map(|p| p.display().to_string()).collect()
+            too_much(&clips, limit, &|p| p != Path::new("foreign.mp4"), &|p| stays.iter().any(|s| Path::new(s) == p)).iter().map(|p| p.display().to_string()).collect()
         };
         assert!(names(90, &[]).is_empty());
         assert_eq!(names(89, &[]), ["4.mp4"]);
         assert_eq!(names(70, &[]), ["4.mp4", "3.mp4"]);
+        // Videos of other programs do not push the clips out.
+        let mixed = [clip(0, 50), Clip { path: "foreign.mp4".into(), ..clip(1, 900) }, clip(2, 10), clip(3, 10)];
+        let gone = |limit| too_much(&mixed, limit, &|p| p != Path::new("foreign.mp4"), &|_| false).len();
+        assert_eq!((gone(70), gone(60)), (0, 1));
         // Favorites stay, and the next ones go.
         assert_eq!(names(70, &["4.mp4"]), ["3.mp4", "2.mp4"]);
         // The newest clip stays, also when it is larger than the limit.
@@ -87,6 +97,6 @@ mod tests {
         let now = SystemTime::now();
         let young = [Clip { time: now - Duration::from_secs(3600), ..clip(0, 10) }, Clip { time: now - Duration::from_secs(90_000), ..clip(1, 10) }, Clip { time: now + Duration::from_secs(900), ..clip(2, 10) }];
         assert_eq!([0, 1, 2].map(|i| is_new(&young, &young[i].path)), [true, false, true]);
-        assert!(too_much(&[], 1, &|_| false).is_empty() && list(&clips, 0, &|_| false).is_empty());
+        assert!(too_much(&[], 1, &|_| true, &|_| false).is_empty() && list(&clips, 0, &|_| false).is_empty());
     }
 }
