@@ -56,6 +56,11 @@ struct Track {
 fn be32(d: &[u8], i: usize) -> io::Result<u32> {
     d.get(i..i + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap())).ok_or(bad("short box"))
 }
+/// The first byte of a box tells how long its numbers are.
+fn version(d: &[u8]) -> io::Result<u8> {
+    d.first().copied().ok_or(bad("empty box"))
+}
+
 fn be64(d: &[u8], i: usize) -> io::Result<u64> {
     Ok((be32(d, i)? as u64) << 32 | be32(d, i + 4)? as u64)
 }
@@ -72,7 +77,7 @@ fn boxes(d: &[u8]) -> Vec<([u8; 4], &[u8], &[u8])> {
         } else if n == 0 {
             n = d.len() - i;
         }
-        if n < h || i + n > d.len() {
+        if n < h || n > d.len() - i {
             break;
         }
         v.push((d[i + 4..i + 8].try_into().unwrap(), &d[i..i + n], &d[i + h..i + n]));
@@ -162,7 +167,7 @@ fn mkv(f: &File) -> io::Result<Vec<Track>> {
             }
             0xA3 | 0xA1 => {
                 let h = read(&mut rd, from, n.min(8))?;
-                let k = h[0].leading_zeros() as usize + 1;
+                let k = h.first().map_or(8, |x| x.leading_zeros() as usize + 1);
                 if h.len() < k + 3 {
                     break;
                 }
@@ -341,7 +346,7 @@ fn index(f: &mut File) -> io::Result<(Vec<u8>, Vec<Track>)> {
         } else if n == 0 {
             n = end - at;
         }
-        if n < 8 || at + n > end {
+        if n < 8 || n > end - at {
             break;
         }
         match &h[4..8] {
@@ -357,19 +362,20 @@ fn index(f: &mut File) -> io::Result<(Vec<u8>, Vec<Track>)> {
         at += n;
     }
     let moov = moov.ok_or(bad("no index"))?;
-    let moov = boxes(&moov)[0].2;
+    let moov = need(&moov, b"moov")?;
     let mvhd = need(moov, b"mvhd")?;
-    let movie = be32(mvhd, if mvhd[0] == 1 { 20 } else { 12 })?.max(1);
+    let movie = be32(mvhd, if version(mvhd)? == 1 { 20 } else { 12 })?.max(1);
     let mut v = vec![];
     for t in boxes(moov).into_iter().filter(|b| &b.0 == b"trak") {
-        if let Some(t) = track(t.2, movie)? {
+        if let Some(t) = track(t.2, movie, end)? {
             v.push(t);
         }
     }
     Ok((ftyp, v))
 }
 
-fn track(t: &[u8], movie: u32) -> io::Result<Option<Track>> {
+/// `size` = the length of the file.
+fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
     let mdia = need(t, b"mdia")?;
     let (hdlr, h) = find(mdia, b"hdlr").ok_or(bad("no hdlr"))?;
     let video = match h.get(8..12) {
@@ -378,13 +384,13 @@ fn track(t: &[u8], movie: u32) -> io::Result<Option<Track>> {
         _ => return Ok(None),
     };
     let mdhd = need(mdia, b"mdhd")?;
-    let scale = be32(mdhd, if mdhd[0] == 1 { 20 } else { 12 })?.max(1);
+    let scale = be32(mdhd, if version(mdhd)? == 1 { 20 } else { 12 })?.max(1);
     let minf = need(mdia, b"minf")?;
     let head = find(minf, if video { b"vmhd" } else { b"smhd" }).ok_or(bad("no media header"))?.0.to_vec();
     let stbl = need(minf, b"stbl")?;
     let stsd = find(stbl, b"stsd").ok_or(bad("no stsd"))?.0.to_vec();
     let tkhd = need(t, b"tkhd")?;
-    let m = if tkhd[0] == 1 { 52 } else { 40 };
+    let m = if version(tkhd)? == 1 { 52 } else { 40 };
     let mut tkhd_matrix = MATRIX;
     for (i, x) in tkhd_matrix.iter_mut().enumerate() {
         *x = be32(tkhd, m + 4 * i)?;
@@ -396,7 +402,11 @@ fn track(t: &[u8], movie: u32) -> io::Result<Option<Track>> {
     if count == 0 {
         return Ok(None);
     }
-    let mut samples = Vec::with_capacity(count);
+    // A damaged file can tell any number here. Each sample has at least one byte in the file.
+    if same as u64 * count as u64 > size {
+        return Err(bad("more samples than data"));
+    }
+    let mut samples = Vec::with_capacity(count.min(z.len() / 4 + 1));
     for i in 0..count {
         let size = if same > 0 { same } else { be32(z, 12 + 4 * i)? };
         samples.push(Sample { at: 0, size, dts: 0, len: 0, shift: 0, key: true });
@@ -422,6 +432,9 @@ fn track(t: &[u8], movie: u32) -> io::Result<Option<Track>> {
     }
     if i < count {
         return Err(bad("samples without a place"));
+    }
+    if samples.iter().any(|s| s.at.saturating_add(s.size as u64) > size) {
+        return Err(bad("samples after the end of the file"));
     }
     // Times
     let tt = need(stbl, b"stts")?;
@@ -457,7 +470,7 @@ fn track(t: &[u8], movie: u32) -> io::Result<Option<Track>> {
     // The edit list: empty time at the start, then the first place that is played.
     let mut zero = 0i64;
     if let Some((_, e)) = find(t, b"edts").and_then(|b| find(b.1, b"elst")) {
-        let long = e[0] == 1;
+        let long = version(e)? == 1;
         let step = if long { 20 } else { 12 };
         for k in 0..be32(e, 4)? as usize {
             let p = 8 + step * k;
@@ -469,11 +482,11 @@ fn track(t: &[u8], movie: u32) -> io::Result<Option<Track>> {
             zero -= (len as f64 * scale as f64 / movie as f64) as i64;
         }
     }
-    let size = if video { (be32(tkhd, m + 36)?, be32(tkhd, m + 40)?) } else { (0, 0) };
+    let frame = if video { (be32(tkhd, m + 36)?, be32(tkhd, m + 40)?) } else { (0, 0) };
     // Only OpenClip has tracks with these names that are off.
     let name = h.get(24..).unwrap_or(&[]).split(|b| *b == 0).next().unwrap_or(&[]);
-    let part = PARTS.iter().position(|p| p.as_bytes() == name).filter(|_| !video && tkhd[3] & 1 == 0);
-    Ok(Some(Track { video, part, scale, size, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: None }))
+    let part = PARTS.iter().position(|p| p.as_bytes() == name).filter(|_| !video && be32(tkhd, 0).map_or(false, |f| f & 1 == 0));
+    Ok(Some(Track { video, part, scale, size: frame, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: None }))
 }
 
 impl Track {
@@ -620,6 +633,9 @@ pub fn take_part(src: &Path, out: &Path, part: usize) -> io::Result<f64> {
 pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(f64) -> f64, pcm: &mut dyn FnMut(&Path, f64) -> io::Result<Vec<f32>>) -> io::Result<f64> {
     let mut f = File::open(src)?;
     let (ftyp, mut tracks) = index(&mut f)?;
+    // Of several pictures the first one stays: Windows plays that one too.
+    let mut one = false;
+    tracks.retain(|t| !t.video || !std::mem::replace(&mut one, true));
     let video = tracks.iter().position(|t| t.video).ok_or(bad("no video"))?;
 
     // The keyframe before the start. The data of all tracks starts there.
@@ -1148,6 +1164,54 @@ pub mod tests {
             let _ = std::fs::remove_file(file(f));
         }
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// A damaged file gives an error, it never ends the program. Each file has some wrong bytes in its index.
+    #[test]
+    fn damaged_files() {
+        let dir = std::env::temp_dir().join(format!("openclip-damaged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (good, test, out) = (dir.join("good.mp4"), dir.join("test"), dir.join("out.mp4"));
+        let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 60];
+        let frames: Vec<Frame> = (0..90).map(|i| Frame { data: vec![0, 0, 0, 1, 0x65].into(), key: i % 30 == 0, index: i }).collect();
+        let sound = |name| AudioInfo { frames: (0..70).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name };
+        mp4::write(&good, &VideoInfo { width: 640, height: 360, fps: 60, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &[sound("OpenClip"), sound(PARTS[0]), sound(PARTS[1])]).unwrap();
+        let mp4 = std::fs::read(&good).unwrap();
+        // Header, segment, one track, a cluster with three blocks.
+        let el = |id: &[u8], v: &[u8]| [id, &[0x40 | (v.len() >> 8) as u8, v.len() as u8], v].concat();
+        let track = el(&[0xAE], &[el(&[0xD7], &[1]), el(&[0x83], &[1]), el(&[0x86], b"V_MPEG4/ISO/AVC"), el(&[0x63, 0xA2], &[1; 20]), el(&[0xE0], &[el(&[0xB0], &[2, 0]), el(&[0xBA], &[1, 0])].concat())].concat());
+        let block = |t: u8| el(&[0xA3], &[0x81, 0, t, 0x80, 5, 5, 5]);
+        let seg = [el(&[0x16, 0x54, 0xAE, 0x6B], &track), el(&[0x1F, 0x43, 0xB6, 0x75], &[el(&[0xE7], &[0]), block(0), block(16), block(33)].concat())].concat();
+        let mkv = [el(&[0x1A, 0x45, 0xDF, 0xA3], &[]), el(&[0x18, 0x53, 0x80, 0x67], &seg)].concat();
+        let run = |d: &[u8]| {
+            std::fs::write(&test, d).unwrap();
+            parts(&test);
+            let ok = is_h264(&test);
+            let _ = cut(&test, &out, 0.4, 1.2, &Sound::SAME, &|_| 0.0, &mut |_, _| Err(bad("no sound here")));
+            ok
+        };
+        assert!(run(&mp4) && run(&mkv));
+        let mut x = 1u32;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        for (d, index) in [(&mp4, mp4.len() - 90 * 5 - 210 * 9), (&mkv, mkv.len())] {
+            for i in 0..1500 {
+                let mut d = d.clone();
+                for _ in 0..1 + i % 3 {
+                    let at = next(index);
+                    d[at] = [0, 1, 0x7f, 0x80, 0xff, next(256) as u8][next(6)];
+                }
+                if i % 5 == 0 {
+                    d.truncate(next(index));
+                }
+                run(&d);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Decode order I P B B P B B, 10 ticks each: the cut keeps the order and the times, also with B frames.
