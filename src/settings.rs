@@ -253,8 +253,19 @@ impl Settings {
 
     /// Read the file. A missing file or a bad value gives the default.
     pub fn load() -> Self {
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &std::path::Path) -> Self {
         let mut s = Settings::default();
-        let Ok(text) = std::fs::read_to_string(Self::path()) else { return s };
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                // A first run has no file. An unreadable one may say to keep the log off.
+                s.log = e.kind() == std::io::ErrorKind::NotFound;
+                return s;
+            }
+        };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
@@ -442,6 +453,21 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_settings_keep_the_log_off() {
+        let dir = std::env::temp_dir().join(format!("openclip-settings-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let p = dir.join("openclip.ini");
+        assert!(Settings::load_from(&p).log);
+        assert!(!Settings::load_from(&dir).log);
+        for (text, on) in [(&b"fps=60"[..], true), (b"log=0", false), (b"log=1", true), (b"log=0\n\xff", false)] {
+            std::fs::write(&p, text).unwrap();
+            assert_eq!(Settings::load_from(&p).log, on);
+        }
+        std::fs::remove_file(p).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn clip_names() {

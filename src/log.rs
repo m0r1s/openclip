@@ -34,9 +34,10 @@ static STEP: Mutex<&str> = Mutex::new("");
 enum Job {
     /// The start of the line, the text, and whether it is a fault.
     Line(String, String, bool),
-    /// The reason, and the facts about the PC. Only the recorder has them, and only it makes the file smaller.
+    /// The reason, and the facts about the PC.
     Facts(String, String),
-    Done(SyncSender<()>),
+    /// Flush repetitions and an optional final crash report before replying.
+    Done(SyncSender<()>, Option<String>),
 }
 
 pub fn path() -> PathBuf {
@@ -55,7 +56,7 @@ pub fn set(on: bool) {
 pub fn open(who: &'static str) {
     let _ = WHO.set(who);
     let (q, jobs) = sync_channel(1000);
-    if std::thread::Builder::new().spawn(move || writer(jobs)).is_ok() {
+    if std::thread::Builder::new().spawn(move || writer(jobs, &path())).is_ok() {
         let _ = QUEUE.set(q);
     }
     set(Settings::load().log);
@@ -110,41 +111,57 @@ fn send(job: Job) {
 }
 
 /// The one thread of this process that writes.
-fn writer(jobs: Receiver<Job>) {
-    let (mut last, mut head) = (Default::default(), String::new());
+fn writer(jobs: Receiver<Job>, path: &Path) {
+    let mut last = Default::default();
     for job in jobs {
         match job {
             Job::Line(start, text, bad) => {
                 if let Some(t) = again(&mut last, &text) {
                     let lines: String = t.lines().map(|l| line(&start, l)).collect();
-                    append(&path(), &lines, bad, &head, INFINITE);
+                    append(path, &lines, bad);
                 }
             }
             // The user can turn the log off while the facts are on their way.
             Job::Facts(why, facts) if ON.load(Ordering::Relaxed) => {
-                append(&path(), &format!("\r\n{why}{facts}\r\n"), false, &facts, INFINITE);
-                head = facts;
+                let end = repetitions(&mut last);
+                append(path, &format!("{end}\r\n{why}{facts}\r\n"), false);
             }
             Job::Facts(..) => {}
-            Job::Done(tell) => {
+            Job::Done(tell, crash) => {
+                let mut end = repetitions(&mut last);
+                if let Some(text) = &crash {
+                    end.push_str(&line(&stamp(true), text));
+                }
+                if !end.is_empty() {
+                    append(path, &end, crash.is_some());
+                }
                 let _ = tell.try_send(());
             }
         }
     }
 }
 
+fn repetitions(last: &mut (String, u32)) -> String {
+    let (_, count) = std::mem::take(last);
+    if count > 1 {
+        line(&stamp(false), &format!("(The line before came {count} times)"))
+    } else {
+        String::new()
+    }
+}
+
 /// Before a process ends: waits until the lines are in the file, but not for a disk that hangs.
 pub fn finish(most: Duration) {
     if let Some(q) = QUEUE.get() {
-        written(q, most);
+        written(q, most, None);
     }
 }
 
 /// True: all lines are in the file.
-fn written(q: &SyncSender<Job>, most: Duration) -> bool {
+fn written(q: &SyncSender<Job>, most: Duration, crash: Option<String>) -> bool {
     let end = Instant::now() + most;
     let (tell, done) = sync_channel(1);
-    let mut job = Job::Done(tell);
+    let mut job = Job::Done(tell, crash);
     // The queue can be full. The writer makes room.
     while let Err(TrySendError::Full(j)) = q.try_send(job) {
         if Instant::now() >= end {
@@ -175,11 +192,12 @@ fn line(start: &str, text: &str) -> String {
 struct Alone(HANDLE, bool);
 
 impl Alone {
-    fn wait(most: u32) -> Alone {
+    fn wait() -> Alone {
         unsafe {
-            let Ok(m) = CreateMutexW(None, false, w!("openclip_log")) else { return Alone(HANDLE::default(), false) };
+            let name = if cfg!(test) { w!("openclip_log_test") } else { w!("openclip_log") };
+            let Ok(m) = CreateMutexW(None, false, name) else { return Alone(HANDLE::default(), false) };
             // Abandoned: the other process ended in the middle of it. Then it is ours.
-            let got = WaitForSingleObject(m, most);
+            let got = WaitForSingleObject(m, INFINITE);
             Alone(m, got == WAIT_OBJECT_0 || got == WAIT_ABANDONED)
         }
     }
@@ -199,29 +217,38 @@ impl Drop for Alone {
 }
 
 /// An error has no place to go: the folder cannot be written.
-/// `most` is the time to wait for other processes. The writer waits as long as it takes: a line that goes in
-/// while another process makes the file smaller is lost. Only a crash cannot wait.
-fn append(path: &Path, text: &str, sure: bool, head: &str, most: u32) {
-    let alone = Alone::wait(most);
+fn append(path: &Path, text: &str, sure: bool) {
+    let alone = Alone::wait();
     let Ok(mut f) = std::fs::File::options().append(true).create(true).open(path) else { return };
     let _ = f.write_all(text.as_bytes());
     if sure {
         let _ = f.sync_data();
     }
-    let long = !head.is_empty() && f.metadata().map_or(false, |m| m.len() > MOST as u64);
+    let long = f.metadata().map_or(false, |m| m.len() > MOST as u64);
     drop(f);
     // Not alone: the file gets smaller another time.
     if long && alone.1 {
         if let Ok(all) = std::fs::read(path) {
-            let _ = crate::settings::write_whole(path, &newer(&all, head));
+            let _ = crate::settings::write_whole(path, &newer(&all));
         }
     }
 }
 
-/// The facts about the PC, then the newer half.
-fn newer(all: &[u8], head: &str) -> String {
+/// Any process can rotate the file, even before the recorder knows the facts.
+/// Keep the latest version line and its indented rows if they would be discarded.
+fn newer(all: &[u8]) -> String {
     let from = all.len().saturating_sub(MOST / 2);
     let from = all[from..].iter().position(|b| *b == b'\n').map_or(from, |i| from + i + 1);
+    let text = String::from_utf8_lossy(all);
+    let mut head = String::new();
+    if let Some(i) = text.rfind("\nOpenClip ").map(|i| i + 1).or_else(|| text.starts_with("OpenClip ").then_some(0)) {
+        let mut rows = text[i..].split_inclusive('\n');
+        head.push_str(rows.next().unwrap());
+        head.extend(rows.take_while(|l| l.starts_with("  ")));
+        if i >= from || head.len() > MOST / 2 {
+            head.clear();
+        }
+    }
     format!("{head}(Older lines are gone, so the file stays small)\r\n\r\n{}", String::from_utf8_lossy(&all[from..]))
 }
 
@@ -261,13 +288,11 @@ fn hide(text: &str, what: &str, with: &str) -> String {
 
 // ---------------------------------------------------------------- a crash
 
-/// The process ends now. The writer can hang or be the one that crashed, so this waits only a moment and then writes itself.
+/// The writer or the disk may be stuck. Never do file I/O on the crashing thread.
 pub fn crash(text: &str) {
-    if ON.load(Ordering::Relaxed) {
+    if let Some(q) = QUEUE.get().filter(|_| is_on()) {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let start = stamp(true);
-        finish(Duration::from_millis(300));
-        append(&path(), &line(&start, &format!("Crash: {text}")), true, "", 300);
+        written(q, Duration::from_millis(300), Some(format!("Crash: {text}")));
     }
 }
 
@@ -425,23 +450,23 @@ mod tests {
     #[test]
     fn stays_small() {
         let p = std::env::temp_dir().join(format!("openclip-log-{}.txt", std::process::id()));
-        let _ = std::fs::remove_file(&p);
+        std::fs::write(&p, "OpenClip 1\r\n  the pc\r\n\r\n").unwrap();
         let mut most = 0;
         for i in 0..30_000 {
-            append(&p, &format!("line {i} {}\r\n", "x".repeat(50)), false, "the pc\r\n", INFINITE);
+            append(&p, &format!("line {i} {}\r\n", "x".repeat(50)), false);
             most = most.max(std::fs::metadata(&p).unwrap().len());
         }
         let t = std::fs::read_to_string(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
         assert!(most < MOST as u64 + 1000 && t.len() > MOST / 4, "{most} {}", t.len());
-        assert!(t.starts_with("the pc\r\n(Older lines") && t.ends_with("x\r\n") && t.contains("line 29999 "));
+        assert!(t.starts_with("OpenClip 1\r\n  the pc\r\n(Older lines") && t.ends_with("x\r\n") && t.contains("line 29999 "));
         // No line is cut, and none is missing in the part that is left.
         let nr: Vec<u32> = t.lines().filter_map(|l| l.strip_prefix("line ")?.split(' ').next()?.parse().ok()).collect();
         assert!(nr.windows(2).all(|w| w[0] + 1 == w[1]));
-        assert_eq!(t.lines().filter(|l| l.starts_with("line ")).count() + 3, t.lines().count());
+        assert_eq!(t.lines().filter(|l| l.starts_with("line ")).count() + 4, t.lines().count());
     }
 
-    /// Several processes write, and one of them makes the file smaller. Here these are threads:
+    /// Several processes write before there are any facts. Here these are threads:
     /// each has its own file and its own handle to the lock.
     #[test]
     fn no_line_is_lost() {
@@ -451,7 +476,7 @@ mod tests {
         std::thread::scope(|s| {
             for n in 0..4 {
                 let p = &p;
-                s.spawn(move || (0..N).for_each(|i| append(p, &format!("{n} {i} end\r\n"), false, if n == 0 { "pc\r\n" } else { "" }, INFINITE)));
+                s.spawn(move || (0..N).for_each(|i| append(p, &format!("{n} {i} end\r\n"), false)));
             }
         });
         let t = std::fs::read_to_string(&p).unwrap();
@@ -464,12 +489,13 @@ mod tests {
             assert!(nr.last().map_or(true, |l| *l == N - 1), "writer {n} lost its end");
             seen += nr.len();
         }
-        assert!(seen > 1000 && seen + 3 == t.lines().count(), "{seen}");
+        assert!(seen > 1000 && seen + 2 == t.lines().count(), "{seen}");
     }
 
     /// The disk hangs: the writer takes nothing. The caller goes on.
     #[test]
     fn the_caller_never_waits() {
+        let p = std::env::temp_dir().join(format!("openclip-wait-{}.txt", std::process::id()));
         let (q, _jobs) = sync_channel(2);
         QUEUE.set(q).ok().unwrap();
         set(true);
@@ -480,15 +506,20 @@ mod tests {
         let t = std::time::Instant::now();
         finish(Duration::from_millis(50));
         assert!(t.elapsed().as_millis() < 1000);
+        set(true);
+        let t = Instant::now();
+        crash("stuck writer");
+        set(false);
+        assert!(t.elapsed() < Duration::from_secs(1));
         // The facts come after the user turned the log off, and then while it is on.
         for on in [false, true] {
             set(on);
             let (q, jobs) = sync_channel(2);
             q.send(Job::Facts("why\r\n".into(), "facts\r\n".into())).unwrap();
             drop(q);
-            writer(jobs);
+            writer(jobs, &p);
             set(false);
-            assert_eq!(std::fs::remove_file(path()).is_ok(), on);
+            assert_eq!(std::fs::remove_file(&p).is_ok(), on);
         }
         // The process ends with a full queue, and another process has the file for longer than a second.
         let (q, jobs) = sync_channel(2);
@@ -497,20 +528,41 @@ mod tests {
         }
         std::thread::scope(|s| {
             let (tell, held) = sync_channel(1);
+            let p = &p;
             s.spawn(move || {
-                let _alone = Alone::wait(INFINITE);
+                let _alone = Alone::wait();
                 tell.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(1300));
-                assert!(!path().exists(), "written while another process has the file");
+                assert!(!p.exists(), "written while another process has the file");
             });
             held.recv().unwrap();
-            assert!(!written(&q, Duration::from_millis(50)));
-            s.spawn(move || writer(jobs));
-            assert!(written(&q, Duration::from_secs(10)));
-            assert_eq!(std::fs::read_to_string(path()).unwrap(), "last 0\r\nlast 1\r\n");
+            assert!(!written(&q, Duration::from_millis(50), None));
+            s.spawn(move || writer(jobs, p));
+            assert!(written(&q, Duration::from_secs(10), None));
+            assert_eq!(std::fs::read_to_string(p).unwrap(), "last 0\r\nlast 1\r\n");
             drop(q);
         });
-        std::fs::remove_file(path()).unwrap();
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn finish_reports_repetitions_once() {
+        let p = std::env::temp_dir().join(format!("openclip-finish-{}.txt", std::process::id()));
+        let (q, jobs) = sync_channel(4);
+        std::thread::scope(|s| {
+            s.spawn(|| writer(jobs, &p));
+            for _ in 0..3 {
+                q.send(Job::Line(String::new(), "repeat".into(), false)).unwrap();
+            }
+            assert!(written(&q, Duration::from_secs(10), None));
+            assert!(std::fs::read_to_string(&p).unwrap().ends_with("(The line before came 3 times)\r\n"));
+            assert!(written(&q, Duration::from_secs(10), Some("Crash: test".into())));
+            drop(q);
+        });
+        let text = std::fs::read_to_string(&p).unwrap();
+        std::fs::remove_file(p).unwrap();
+        assert_eq!(text.matches("came 3 times").count(), 1);
+        assert!(text.ends_with("FAULT: Crash: test\r\n"));
     }
 
     #[test]
