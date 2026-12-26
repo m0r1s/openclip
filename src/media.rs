@@ -1385,13 +1385,13 @@ pub unsafe fn recycle(paths: &[PathBuf], safe: bool) -> (Vec<Binned>, Vec<PathBu
         }
         return all;
     }
-    let out = std::rc::Rc::new(RefCell::new(vec![]));
-    let stay = std::rc::Rc::new(RefCell::new(vec![]));
+    // One for each file: Windows can write the same path in another way (`RUNNER~1`), and the caller knows only its own.
+    let sinks: Vec<_> = paths.iter().map(|_| (std::rc::Rc::new(RefCell::new(Vec::<Binned>::new())), std::rc::Rc::new(RefCell::new(vec![])))).collect();
     let run = || -> Result<()> {
         let op = file_operation(FOFX_RECYCLEONDELETE)?;
-        let sink: IFileOperationProgressSink = Bin { out: out.clone(), safe, stay: stay.clone() }.into();
-        for p in paths {
+        for (p, (out, stay)) in paths.iter().zip(&sinks) {
             if let Ok(i) = shell_item(p) {
+                let sink: IFileOperationProgressSink = Bin { out: out.clone(), safe, stay: stay.clone() }.into();
                 op.DeleteItem(&i, &sink)?;
             }
         }
@@ -1400,7 +1400,8 @@ pub unsafe fn recycle(paths: &[PathBuf], safe: bool) -> (Vec<Binned>, Vec<PathBu
     if let Err(e) = run() {
         eprintln!("recycle: {e}");
     }
-    (out.take(), stay.take())
+    let gone = paths.iter().zip(&sinks).flat_map(|(p, s)| s.0.take().into_iter().map(|b| (p.clone(), b.1))).collect();
+    (gone, paths.iter().zip(&sinks).filter(|(_, s)| !s.1.borrow().is_empty()).map(|(p, _)| p.clone()).collect())
 }
 
 /// Bring files back from the recycle bin to their old places. Gives the place of each one now: when another file has
@@ -1429,7 +1430,9 @@ pub unsafe fn restore(files: &[Binned]) -> Vec<Option<PathBuf>> {
             let _ = std::fs::remove_file(r.with_file_name(format!("$I{n}")));
         }
     }
-    outs.iter().map(|o| o.borrow().first().and_then(|n| place(&n.1)).filter(|p| p.exists())).collect()
+    let now = |o: &RefCell<Vec<Binned>>| o.borrow().first().and_then(|n| place(&n.1)).filter(|p| p.exists());
+    // The same name is the old place, also when Windows writes the folder in another way.
+    files.iter().zip(&outs).map(|(f, o)| now(o).map(|p| if p.file_name() == f.0.file_name() { f.0.clone() } else { p })).collect()
 }
 
 /// The mouse carries a file to another program. No picture goes with it, only the normal mouse pointer.
