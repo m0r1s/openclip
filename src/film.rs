@@ -139,12 +139,16 @@ impl Drop for Film {
     }
 }
 
-fn tell(shared: &Shared, what: usize) {
+fn tell(shared: &Shared, what: usize) -> bool {
     let hwnd = shared.notify.load(Ordering::Relaxed);
-    if hwnd != 0 {
-        unsafe {
-            let _ = PostMessageW(HWND(hwnd as *mut _), WM_APP_FILM, WPARAM(what), LPARAM(0));
-        }
+    hwnd != 0 && unsafe { PostMessageW(HWND(hwnd as *mut _), WM_APP_FILM, WPARAM(what), LPARAM(0)) }.is_ok()
+}
+
+/// SAVED or FULL, with the recording. Without a message it must not wait for the next one.
+fn tell_saved(shared: &Shared, what: usize, p: PathBuf) {
+    DONE.lock().unwrap().push((what, p.clone()));
+    if !tell(shared, what) {
+        DONE.lock().unwrap().retain(|x| x.1 != p);
     }
 }
 
@@ -157,7 +161,8 @@ fn run(s: Setup, rx: Receiver<Msg>, waiting: Arc<AtomicU64>, shared: Arc<Shared>
             println!("recording not possible: {e}");
             crate::log::fault(format!("Recording not possible: {e}"));
             shared.film.store(false, Ordering::Relaxed);
-            return tell(&shared, FAILED);
+            tell(&shared, FAILED);
+            return;
         }
     };
     tell(&shared, STARTED);
@@ -183,9 +188,7 @@ fn run(s: Setup, rx: Receiver<Msg>, waiting: Arc<AtomicU64>, shared: Arc<Shared>
             let size = std::fs::metadata(&p).map_or(0, |m| m.len());
             crate::log::note(format!("Recording saved: {:.1} MB, index {} ms", size as f64 / 1e6, t.elapsed().as_millis()));
             remember(&folder, false);
-            let what = if full { FULL } else { SAVED };
-            DONE.lock().unwrap().push((what, p));
-            tell(&shared, what);
+            tell_saved(&shared, if full { FULL } else { SAVED }, p);
         }
         Err(e) => {
             println!("recording not saved: {e}");
@@ -936,8 +939,7 @@ pub fn rescue_later(folder: PathBuf, name: Naming, shared: Arc<Shared>) {
                     crate::log::note(format!("Recordings completed that a crash or a full disk left: {}", saved.len()));
                 }
                 if let Some(p) = saved.last() {
-                    DONE.lock().unwrap().push((SAVED, p.clone()));
-                    tell(&shared, SAVED);
+                    tell_saved(&shared, SAVED, p.clone());
                 }
                 if !more {
                     remember(f, false);
@@ -1302,7 +1304,9 @@ mod tests {
         }
         assert!(!film.ended());
         film.stop().join().unwrap();
-        let done = done(SAVED).unwrap();
+        // No window, so no message and nothing that waits.
+        assert!(done(SAVED).is_none());
+        let done = std::fs::read_dir(&out).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().map_or(false, |x| x == "mp4")).unwrap();
         assert_eq!(crate::games::label(&done).as_deref(), Some("Test Game"));
         // The files as they were in the middle, with half an entry at the end.
         let name = shared.name.lock().unwrap().clone();

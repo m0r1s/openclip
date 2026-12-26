@@ -928,6 +928,8 @@ pub fn run(again: bool, paused: bool) {
         app.register_keys(u32::MAX);
         app.register_record();
         app.watch_mouse();
+        // Also when the recorder does not start now.
+        app.shared.notify.store(app.hwnd.0 as isize, Ordering::Relaxed);
         film::rescue_later(app.settings.folder.clone(), app.naming(), app.shared.clone());
         if app.keys_bad != 0 {
             app.key_alarm();
