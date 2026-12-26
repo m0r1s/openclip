@@ -837,20 +837,7 @@ fn finish(mut f: File, data: &Path, list: &Path, folder: &Path, name: &Naming, c
     drop(f);
     let path = clip_path(folder, name, film.game.as_deref(), film.time);
     let _ = std::fs::create_dir_all(path.parent().unwrap());
-    // A virus scanner can hold the file for a moment.
-    let mut r = mp4::settle(data, &path);
-    for _ in 0..20 {
-        if r.is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        r = mp4::settle(data, &path);
-    }
-    // Windows does not take that name or that folder. The file is complete, so it gets a plain name.
-    let path = match r {
-        Ok(p) => p,
-        Err(_) => mp4::settle(data, &data.with_extension("mp4"))?,
-    };
+    let path = mp4::settle_well(data, &path)?;
     let _ = std::fs::remove_file(list);
     let _ = crate::games::set(&path, film.game.as_deref().unwrap_or(crate::games::DESKTOP));
     Ok(path)

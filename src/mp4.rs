@@ -125,11 +125,11 @@ struct Chunk {
     track: usize,
     first: usize,
     count: usize,
-    offset: u32,
+    offset: u64,
 }
 
 /// Video and audio alternate in the file, in parts of about 0.5 s.
-fn layout(vframes: &[Frame], audio: &[AudioInfo], fps: u32, data_start: u32) -> Vec<Chunk> {
+fn layout(vframes: &[Frame], audio: &[AudioInfo], fps: u32, data_start: u64) -> Vec<Chunk> {
     let v_chunk = (fps as usize / 2).max(1);
     let mut chunks = Vec::new();
     let mut next = vec![0usize; audio.len() + 1];
@@ -146,11 +146,11 @@ fn layout(vframes: &[Frame], audio: &[AudioInfo], fps: u32, data_start: u32) -> 
         let first = next[track];
         let (count, bytes) = if track == 0 {
             let f = &vframes[first..vframes.len().min(first + v_chunk)];
-            (f.len(), f.iter().map(|f| f.data.len() as u32).sum::<u32>())
+            (f.len(), f.iter().map(|f| f.data.len() as u64).sum::<u64>())
         } else {
             let all = &audio[track - 1].frames;
             let f = &all[first..all.len().min(first + A_CHUNK)];
-            (f.len(), f.iter().map(|f| f.len() as u32).sum::<u32>())
+            (f.len(), f.iter().map(|f| f.len() as u64).sum::<u64>())
         };
         chunks.push(Chunk { track, first, count, offset });
         offset += bytes;
@@ -159,7 +159,7 @@ fn layout(vframes: &[Frame], audio: &[AudioInfo], fps: u32, data_start: u32) -> 
 }
 
 /// The tables that tell the player where each sample is.
-fn sample_tables(m: &mut Vec<u8>, chunks: &[Chunk], track: usize, sizes: &mut dyn Iterator<Item = u32>, count: u32) {
+fn sample_tables(m: &mut Vec<u8>, chunks: &[Chunk], track: usize, sizes: &mut dyn Iterator<Item = u32>, count: u32, long: bool) {
     let mine: Vec<&Chunk> = chunks.iter().filter(|c| c.track == track).collect();
     bx(m, b"stsc", |m| {
         u32b(m, 0);
@@ -184,11 +184,15 @@ fn sample_tables(m: &mut Vec<u8>, chunks: &[Chunk], track: usize, sizes: &mut dy
             u32b(m, s);
         }
     });
-    bx(m, b"stco", |m| {
+    bx(m, if long { b"co64" } else { b"stco" }, |m| {
         u32b(m, 0);
         u32b(m, mine.len() as u32);
         for c in &mine {
-            u32b(m, c.offset);
+            if long {
+                m.extend_from_slice(&c.offset.to_be_bytes());
+            } else {
+                u32b(m, c.offset as u32);
+            }
         }
     });
 }
@@ -302,7 +306,7 @@ pub fn avc1(m: &mut Vec<u8>, v: &VideoInfo) {
     });
 }
 
-fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: u32) -> Vec<u8> {
+fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: u64, long: bool) -> Vec<u8> {
     let count = frames.len() as u32;
     // Frame numbers follow the real clock. A missing number means the frame before it stays longer.
     let span = (frames[frames.len() - 1].index - frames[0].index + 1) as u32;
@@ -370,7 +374,7 @@ fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: 
                                 u32b(m, k);
                             }
                         });
-                        sample_tables(m, &chunks, 0, &mut frames.iter().map(|f| f.data.len() as u32), count);
+                        sample_tables(m, &chunks, 0, &mut frames.iter().map(|f| f.data.len() as u32), count, long);
                     });
                 });
             });
@@ -416,7 +420,7 @@ fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: 
                             u32b(m, a_count);
                             u32b(m, A_FRAME);
                         });
-                        sample_tables(m, &chunks, i + 1, &mut a.frames.iter().map(|f| f.len() as u32), a_count);
+                        sample_tables(m, &chunks, i + 1, &mut a.frames.iter().map(|f| f.len() as u32), a_count, long);
                     });
                 });
             });
@@ -426,16 +430,12 @@ fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: 
     m
 }
 
-/// Write a clip. `frames` must start with a keyframe.
-pub fn write(path: &Path, v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) -> io::Result<(u64, std::path::PathBuf)> {
-    if frames.is_empty() || v.sps.len() < 4 || v.pps.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "no video data"));
-    }
+/// All that is in the file before the data, and the length of the data.
+pub fn header(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) -> (Vec<u8>, u64) {
     let data_len: u64 =
         frames.iter().map(|f| f.data.len() as u64).sum::<u64>() + audio.iter().flat_map(|a| &a.frames).map(|f| f.len() as u64).sum::<u64>();
-    if data_len > u32::MAX as u64 - (1 << 20) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "clip is larger than 4 GB"));
-    }
+    // From 4 GB on, the places in the file need 64 bits.
+    let long = data_len > 0xf000_0000;
     let mut head = Vec::new();
     bx(&mut head, b"ftyp", |m| {
         m.extend_from_slice(b"isom");
@@ -443,17 +443,39 @@ pub fn write(path: &Path, v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) 
         m.extend_from_slice(b"isomiso2avc1mp41");
     });
     // The index size does not depend on the offsets. Build it one time to learn its size.
-    let moov_len = build_moov(v, frames, audio, 0).len();
-    let data_start = (head.len() + moov_len + 8) as u32;
-    head.extend_from_slice(&build_moov(v, frames, audio, data_start));
-    u32b(&mut head, data_len as u32 + 8);
+    let moov_len = build_moov(v, frames, audio, 0, long).len();
+    let data_start = (head.len() + moov_len + if long { 16 } else { 8 }) as u64;
+    head.extend_from_slice(&build_moov(v, frames, audio, data_start, long));
+    u32b(&mut head, if long { 1 } else { data_len as u32 + 8 });
     head.extend_from_slice(b"mdat");
+    if long {
+        head.extend_from_slice(&(data_len + 16).to_be_bytes());
+    }
+    (head, data_len)
+}
 
-    // Write to a temporary name first. A crash leaves no broken .mp4 file.
-    let tmp = path.with_extension("mp4.part");
-    let mut f = io::BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
-    f.write_all(&head)?;
-    for c in layout(frames, audio, v.fps, data_start) {
+/// Write a clip. `frames` must start with a keyframe.
+pub fn write(path: &Path, v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) -> io::Result<(u64, std::path::PathBuf)> {
+    if frames.is_empty() || v.sps.len() < 4 || v.pps.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "no video data"));
+    }
+    let (head, data_len) = header(v, frames, audio);
+    // Write to a temporary name first. A crash leaves no broken .mp4 file. Two saves can run at the same moment,
+    // so each one has its own name.
+    static NR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let tmp = path.with_file_name(format!("openclip-{}-{}.mp4.part", std::process::id(), NR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    if let Err(e) = write_data(&tmp, &head, v, frames, audio) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // The clip is complete now. An error with the name must not delete it.
+    Ok((head.len() as u64 + data_len, settle_well(&tmp, path)?))
+}
+
+fn write_data(tmp: &Path, head: &[u8], v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) -> io::Result<()> {
+    let mut f = io::BufWriter::with_capacity(1 << 20, File::create(tmp)?);
+    f.write_all(head)?;
+    for c in layout(frames, audio, v.fps, head.len() as u64) {
         if c.track > 0 {
             for a in &audio[c.track - 1].frames[c.first..c.first + c.count] {
                 f.write_all(a)?;
@@ -466,9 +488,21 @@ pub fn write(path: &Path, v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) 
     }
     f.flush()?;
     // After a power cut the name must not be there without the data.
-    f.get_ref().sync_all()?;
-    drop(f);
-    Ok((head.len() as u64 + data_len, settle(&tmp, path)?))
+    f.get_ref().sync_all()
+}
+
+/// The same as `settle`, but it does not give up at once.
+pub fn settle_well(from: &Path, to: &Path) -> io::Result<std::path::PathBuf> {
+    // A virus scanner can hold the file for a moment.
+    for _ in 0..20 {
+        if let Ok(p) = settle(from, to) {
+            return Ok(p);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // Windows does not take that name or that folder. The file is complete, so it gets a plain name.
+    let name = from.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    settle(from, &from.with_file_name(format!("{}.mp4", name.trim_end_matches(".mp4"))))
 }
 
 /// Give a complete file its name. It never replaces a file: a clip and a recording can get the same name at the

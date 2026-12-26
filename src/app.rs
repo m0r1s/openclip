@@ -379,6 +379,11 @@ impl App {
         if self.paused {
             return;
         }
+        // While the recorder tries to start again there is no replay. The user must know that at once.
+        if self.shared.state.load(Ordering::Relaxed) == recorder::STATE_ERROR {
+            crate::log::note("No clip: the recorder does not work at the moment");
+            return recorder::saved(&self.shared, None);
+        }
         tell(2);
         self.look();
         *self.shared.game.lock().unwrap() = self.watch.game(k.seconds as usize / 2);
@@ -468,6 +473,9 @@ impl App {
                 // Do not wait for a thread that hangs. It ends by itself when its call comes back.
                 self.shared.quit.store(true, Ordering::Relaxed);
                 self.thread = None;
+                if self.shared.save.swap(0, Ordering::Relaxed) > 0 {
+                    recorder::saved(&self.shared, None);
+                }
                 let guard = std::mem::take(&mut self.guard);
                 self.start_recorder();
                 self.guard = guard;
@@ -493,8 +501,17 @@ impl App {
 
     fn stop_recorder(&mut self) {
         self.shared.quit.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(t) = self.thread.take() else { return };
+        // A thread that hangs in the graphics driver never ends. A long save of a recording is no hang: it has a beat.
+        let (mut beat, mut at) = (0, std::time::Instant::now());
+        while !t.is_finished() {
+            let now = self.shared.beat.load(Ordering::Relaxed);
+            if now != beat {
+                (beat, at) = (now, std::time::Instant::now());
+            } else if at.elapsed().as_secs() >= 5 {
+                return crate::log::fault(format!("The recorder does not end, last step \"{}\"", crate::log::last_step().trim()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
@@ -687,8 +704,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             _ => {}
         },
         WM_APP_SAVED => {
-            tell(wp.0.min(1));
-            if wp.0 == 1 {
+            // Two clips can be complete at the same moment. Each message has its own result.
+            let Some(clip) = recorder::RESULTS.lock().unwrap().pop_front() else { return LRESULT(0) };
+            tell(clip.is_some() as usize);
+            if clip.is_some() {
                 let t = windows::Win32::System::SystemInformation::GetLocalTime();
                 app.last_saved = format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond);
                 // The icon is a full disc for a moment: the clip is on the disk.
@@ -699,10 +718,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app.tray(NIM_MODIFY);
             // The popup process also plays the sound.
             if app.settings.popup || app.settings.sound {
-                let path = app.shared.last.lock().unwrap().clone();
-                match path {
-                    Some(p) if wp.0 == 1 => popup("saved", Some(p.as_os_str())),
-                    _ => popup("failed", None),
+                match clip {
+                    Some(p) => popup("saved", Some(p.as_os_str())),
+                    None if app.shared.state.load(Ordering::Relaxed) == recorder::STATE_ERROR => popup("stopped", None),
+                    None => popup("failed", None),
                 }
             }
         }
@@ -783,13 +802,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ENDSESSION if wp.0 != 0 => {
             crate::log::note("Windows ends");
             app.stop_recorder();
+            recorder::wait_for_saves(std::time::Duration::from_secs(4));
             // Windows can stop this process as soon as this returns.
             crate::log::finish(std::time::Duration::from_secs(1));
         }
         WM_DESTROY => {
-            app.stop_recorder();
-            crate::log::note("OpenClip ends");
             app.tray(NIM_DELETE);
+            app.stop_recorder();
+            recorder::wait_for_saves(LAST_SAVE);
+            crate::log::note("OpenClip ends");
             PostQuitMessage(0);
         }
         _ => {
@@ -828,6 +849,9 @@ unsafe extern "system" fn front_changed(_: HWINEVENTHOOK, _: u32, _: HWND, _: i3
     }
 }
 
+/// So long the program waits at its end for a clip that goes to a slow disk.
+pub const LAST_SAVE: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// `again` = the program before this one crashed. `paused` = it was paused before an update.
 pub fn run(again: bool, paused: bool) {
     // The code of the graphics driver runs in this process too. Its faults come to `crashed`.
@@ -844,7 +868,7 @@ pub fn run(again: bool, paused: bool) {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // After "Quit", the old program needs a moment to end. "Start" must work in that moment too.
             let ends = FindWindowW(WINDOW_CLASS, None).is_err();
-            let wait = mutex.as_ref().map_or(WAIT_FAILED, |m| WaitForSingleObject(*m, if ends || again { 8000 } else { 0 }));
+            let wait = mutex.as_ref().map_or(WAIT_FAILED, |m| WaitForSingleObject(*m, if ends || again { LAST_SAVE.as_millis() as u32 + 8000 } else { 0 }));
             if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
                 return;
             }

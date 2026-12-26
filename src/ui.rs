@@ -448,6 +448,8 @@ struct Ui {
     update: update::State,
     /// The new version is in place: start again when the window is closed.
     restart: bool,
+    /// The user closed the window, but a cut or a copy is not complete. The window is hidden until then.
+    closing: bool,
     /// For threads that work for the window.
     tell: Sender<Done>,
 
@@ -941,6 +943,7 @@ impl Ui {
             autostart: autostart_is_on(),
             update: update::State::Unknown,
             restart: false,
+            closing: false,
             tell,
             view: View { page: Page::Library, clip: None },
             back: vec![],
@@ -3833,7 +3836,13 @@ impl Ui {
         self.redraw();
     }
 
+    /// Does a thread write a file that the user asked for?
+    fn busy(&self) -> bool {
+        self.saving || self.sharing.is_some()
+    }
+
     unsafe fn worker_results(&mut self) {
+        let mut failed = false;
         while let Ok(d) = self.done.try_recv() {
             match d {
                 Done::Thumb(p, img, len) => {
@@ -3893,6 +3902,7 @@ impl Ui {
                         }
                         self.shared = Some((old, Instant::now()));
                     } else {
+                        failed = true;
                         self.fail("Not copied");
                     }
                 }
@@ -3935,11 +3945,18 @@ impl Ui {
                                 self.set_gain(gain);
                                 self.tell_parts();
                             }
+                            failed = true;
                             self.fail("Not saved");
                         }
                     }
                 }
             }
+        }
+        if self.closing && failed {
+            // The user must see that.
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+        } else if self.closing && !self.busy() {
+            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         self.new_version();
         self.redraw();
@@ -3947,7 +3964,7 @@ impl Ui {
 
     /// The new version starts, but not in the middle of a clip or a recording that the user began after the click.
     unsafe fn new_version(&self) {
-        if self.restart && !self.saving && self.sharing.is_none() && self.film.is_none() {
+        if self.restart && !self.busy() && self.asked_save.is_none() && self.film.is_none() {
             let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
@@ -5323,6 +5340,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 *ANSWER.lock().unwrap() = String::from_utf8_lossy(t).into_owned();
             }
         }
+        WM_CLOSE if ui.busy() => {
+            ui.closing = true;
+            if let Some(p) = &ui.player {
+                p.play(false);
+            }
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        // The user opened the window again.
+        WM_SHOWWINDOW if wp.0 == 1 => {
+            ui.closing = false;
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_DESTROY => {
             ui.player = None;
             PostQuitMessage(0);
@@ -5351,6 +5380,9 @@ pub fn run(updated: bool) {
         if let Some(old) = FindWindowW(UI_CLASS, None).ok().filter(|h| !h.is_invalid()) {
             if IsIconic(old).as_bool() {
                 let _ = ShowWindow(old, SW_RESTORE);
+            }
+            if !IsWindowVisible(old).as_bool() {
+                let _ = ShowWindow(old, SW_SHOW);
             }
             let _ = SetForegroundWindow(old);
             return;
@@ -6634,6 +6666,31 @@ mod tests {
             assert_eq!((ui.has, crate::cut::parts(&new)), ([true, false, true], [true, false, true]));
             let _ = DestroyWindow(h);
             std::fs::remove_file(&new).unwrap();
+        }
+    }
+
+    /// The window waits for a cut or a copy before it closes. Hidden window.
+    #[test]
+    #[ignore]
+    fn close_waits() {
+        unsafe {
+            Settings { folder: std::env::temp_dir().join("openclip-no-clips"), ..Default::default() }.save().unwrap();
+            let h = create().expect("window");
+            let ui = &mut *UI;
+            ui.sharing = Some((PathBuf::from("a.mp4"), 0.5));
+            let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+            pump(100);
+            assert!(IsWindow(h).as_bool() && ui.closing);
+            // The user opens it again, and closes it again.
+            SendMessageW(h, WM_SHOWWINDOW, WPARAM(1), LPARAM(0));
+            assert!(!ui.closing);
+            ui.worker_results();
+            SendMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+            assert!(ui.closing);
+            ui.sharing = None;
+            ui.worker_results();
+            pump(100);
+            assert!(!IsWindow(h).as_bool());
         }
     }
 

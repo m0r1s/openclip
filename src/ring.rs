@@ -43,6 +43,12 @@ impl Data {
     }
 }
 
+/// A frame of this size for tests, without the data.
+#[cfg(test)]
+pub fn large(store: &Arc<Store>, size: u32) -> Data {
+    Data::Disk(Arc::new(Block { store: store.clone(), at: 0 }), 0, size)
+}
+
 /// A temporary file. Windows removes it when the program ends, also after a crash.
 pub struct Store {
     file: File,

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use windows::core::Result;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, SYSTEMTIME, WPARAM};
 use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_LITE, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -113,8 +113,6 @@ pub struct Shared {
     pub size: AtomicU32,
     /// Window that gets WM_APP_SAVED. 0 = none.
     pub notify: AtomicIsize,
-    /// The last clip that was saved, for the popup.
-    pub last: std::sync::Mutex<Option<PathBuf>>,
     /// The game that is in front, and the pattern for the clip name. The tray program keeps them up to date.
     pub game: std::sync::Mutex<Option<String>>,
     pub name: std::sync::Mutex<Naming>,
@@ -144,7 +142,6 @@ impl Shared {
             filled: AtomicU32::new(0),
             size: AtomicU32::new(0),
             notify: AtomicIsize::new(0),
-            last: Default::default(),
             game: Default::default(),
             name: std::sync::Mutex::new(Naming { pattern: crate::settings::NAME.into(), date: 0, folders: false }),
             screen: Default::default(),
@@ -328,6 +325,10 @@ fn run_loop(cfg: Config, shared: Arc<Shared>) {
             }
         }
         shared.fails.fetch_add(1, Ordering::Relaxed);
+        // The replay is gone, so a clip that the user asked for in the last moment is not possible.
+        if shared.save.swap(0, Ordering::Relaxed) > 0 {
+            saved(&shared, None);
+        }
         if cfg.test {
             std::process::exit(1);
         }
@@ -351,6 +352,111 @@ impl Drop for Quiet {
             sh.wake();
         }
     }
+}
+
+/// The clips that are not on the disk yet. The program must not end before them.
+static OPEN: (std::sync::Mutex<u32>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+struct Open;
+
+impl Open {
+    fn new() -> Open {
+        *OPEN.0.lock().unwrap() += 1;
+        Open
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        *OPEN.0.lock().unwrap() -= 1;
+        OPEN.1.notify_all();
+    }
+}
+
+/// Wait until all clips are on the disk, but not longer than `most`.
+pub fn wait_for_saves(most: std::time::Duration) {
+    drop(OPEN.1.wait_timeout_while(OPEN.0.lock().unwrap(), most, |n| *n > 0));
+}
+
+/// The results of the saves, in order: the new clip, or None after an error. One for each WM_APP_SAVED.
+pub static RESULTS: std::sync::Mutex<std::collections::VecDeque<Option<PathBuf>>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Tell the tray program how a save ended.
+pub fn saved(shared: &Shared, clip: Option<PathBuf>) {
+    RESULTS.lock().unwrap().push_back(clip);
+    shared.saves_done.fetch_add(1, Ordering::Relaxed);
+    let hwnd = shared.notify.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd as *mut _), WM_APP_SAVED, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Did the user ask for a clip? Then save it. `n` = the number of the next frame.
+fn save_clip(cfg: &Config, shared: &Arc<Shared>, ring: &ring::Ring, n: u64, size: (u32, u32), fill: Option<&h264::StreamInfo>, sound: Option<&Arc<audio::AudioShared>>) {
+    let want = shared.save.swap(0, Ordering::Relaxed).min(cfg.clip_seconds);
+    if want == 0 {
+        return;
+    }
+    let ((w, h), fps) = (size, cfg.fps);
+    // The writer thread shares the frame data. The recorder does not wait for the disk.
+    let clip_start = n.saturating_sub(want as u64 * fps as u64);
+    let frames = ring.snapshot(clip_start);
+    let fill2 = fill.cloned();
+    let clip_end = n;
+    let (sps, pps) = (ring.sps.clone(), ring.pps.clone());
+    let game = shared.game.lock().unwrap().clone();
+    let (folder, name, time) = (cfg.folder.clone(), shared.name.lock().unwrap().clone(), unsafe { GetLocalTime() });
+    let open = Open::new();
+    let shared2 = shared.clone();
+    let ash = sound.cloned();
+    std::thread::spawn(move || {
+        let t = Instant::now();
+        let path = clip_path(&folder, &name, game.as_deref(), time);
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let frames = h264::fill(frames, clip_start, clip_end, fill2.as_ref());
+        let pps2 = fill2.as_ref().map(|f| &f.pps[..]);
+        let info = mp4::VideoInfo { width: w, height: h, fps, sps: &sps, pps: &pps, pps2 };
+        let sound = match (ash, frames.first(), frames.last()) {
+            (Some(sh), Some(f0), Some(f1)) => clip_audio(&sh, f0.index, f1.index, fps),
+            _ => vec![],
+        };
+        let waited = t.elapsed().as_millis();
+        let mut done = None;
+        let whole = t;
+        let t = Instant::now();
+        match mp4::write(&path, &info, &frames, &sound) {
+            Ok((bytes, path)) => {
+                shared2.stats.lock().unwrap().saved = (whole.elapsed().as_millis() as u32, bytes);
+                println!(
+                "saved {} ({} frames, {:.1} s, {:.1} MB, {} audio frames in {} tracks, waited {waited} ms for audio, write {} ms)",
+                path.display(),
+                frames.len(),
+                (frames[frames.len() - 1].index - frames[0].index + 1) as f64 / fps as f64,
+                bytes as f64 / 1e6,
+                sound.first().map_or(0, |a| a.frames.len()),
+                sound.len(),
+                t.elapsed().as_millis()
+                );
+                crate::log::note(format!(
+                    "Clip saved: {:.1} s, {:.1} MB, {} sound tracks, {} ms",
+                    (frames[frames.len() - 1].index - frames[0].index + 1) as f64 / fps as f64, bytes as f64 / 1e6, sound.len(), whole.elapsed().as_millis()
+                ));
+                done = Some(path);
+            }
+            Err(e) => {
+                println!("save failed: {e}");
+                crate::log::fault(format!("Clip not saved, {} frames: {e}", frames.len()));
+            }
+        }
+        if let Some(path) = &done {
+            // Drives without NTFS cannot keep the label. The clip itself is complete.
+            let _ = crate::games::set(path, game.as_deref().unwrap_or(crate::games::DESKTOP));
+        }
+        saved(&shared2, done);
+        drop(open);
+    });
 }
 
 /// False: start again, the screen is at another graphics card.
@@ -428,8 +534,8 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     unsafe {
         let _ = QueryPerformanceFrequency(&mut freq);
     }
-    let timer: HANDLE =
-        unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)? };
+    // It closes itself, also after an error.
+    let timer = unsafe { windows::core::Owned::new(CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?) };
     let start = qpc();
     let mut n: u64 = 0;
     let start_frames = fps as u64 * 5;
@@ -576,8 +682,8 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                 if wait > 0 {
                     let rel = -(wait * 10_000_000 / freq);
                     unsafe {
-                        if SetWaitableTimer(timer, &rel, 0, None, None, false).is_ok() {
-                            WaitForSingleObject(timer, INFINITE);
+                        if SetWaitableTimer(*timer, &rel, 0, None, None, false).is_ok() {
+                            WaitForSingleObject(*timer, INFINITE);
                         }
                     }
                 }
@@ -734,73 +840,10 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             }
         }
 
-        let want = shared.save.swap(0, Ordering::Relaxed).min(cfg.clip_seconds);
-        if want > 0 {
-            // The writer thread shares the frame data. The recorder does not wait for the disk.
-            let clip_start = n.saturating_sub(want as u64 * fps as u64);
-            let frames = ring.snapshot(clip_start);
-            let fill2 = fill.clone();
-            let clip_end = n;
-            let (sps, pps) = (ring.sps.clone(), ring.pps.clone());
-            let game = shared.game.lock().unwrap().clone();
-            let path = clip_path(&cfg.folder, &shared.name.lock().unwrap(), game.as_deref(), unsafe { GetLocalTime() });
-            let shared2 = shared.clone();
-            let ash = audio.as_ref().map(|a| a.0.clone());
-            std::thread::spawn(move || {
-                let t = Instant::now();
-                let _ = std::fs::create_dir_all(path.parent().unwrap());
-                let frames = h264::fill(frames, clip_start, clip_end, fill2.as_ref());
-                let pps2 = fill2.as_ref().map(|f| &f.pps[..]);
-                let info = mp4::VideoInfo { width: w, height: h, fps, sps: &sps, pps: &pps, pps2 };
-                let sound = match (ash, frames.first(), frames.last()) {
-                    (Some(sh), Some(f0), Some(f1)) => clip_audio(&sh, f0.index, f1.index, fps),
-                    _ => vec![],
-                };
-                let waited = t.elapsed().as_millis();
-                let mut done = None;
-                let whole = t;
-                let t = Instant::now();
-                match mp4::write(&path, &info, &frames, &sound) {
-                    Ok((bytes, path)) => {
-                        shared2.stats.lock().unwrap().saved = (whole.elapsed().as_millis() as u32, bytes);
-                        println!(
-                        "saved {} ({} frames, {:.1} s, {:.1} MB, {} audio frames in {} tracks, waited {waited} ms for audio, write {} ms)",
-                        path.display(),
-                        frames.len(),
-                        (frames[frames.len() - 1].index - frames[0].index + 1) as f64 / fps as f64,
-                        bytes as f64 / 1e6,
-                        sound.first().map_or(0, |a| a.frames.len()),
-                        sound.len(),
-                        t.elapsed().as_millis()
-                        );
-                        crate::log::note(format!(
-                            "Clip saved: {:.1} s, {:.1} MB, {} sound tracks, {} ms",
-                            (frames[frames.len() - 1].index - frames[0].index + 1) as f64 / fps as f64, bytes as f64 / 1e6, sound.len(), whole.elapsed().as_millis()
-                        ));
-                        done = Some(path);
-                    }
-                    Err(e) => {
-                        println!("save failed: {e}");
-                        crate::log::fault(format!("Clip not saved, {} frames: {e}", frames.len()));
-                    }
-                }
-                let ok = done.is_some();
-                if let Some(path) = done {
-                    // Drives without NTFS cannot keep the label. The clip itself is complete.
-                    let _ = crate::games::set(&path, game.as_deref().unwrap_or(crate::games::DESKTOP));
-                    *shared2.last.lock().unwrap() = Some(path);
-                }
-                shared2.saves_done.fetch_add(1, Ordering::Relaxed);
-                // Tell the tray icon that the clip is on the disk.
-                let hwnd = shared2.notify.load(Ordering::Relaxed);
-                if hwnd != 0 {
-                    unsafe {
-                        let _ = PostMessageW(HWND(hwnd as *mut _), WM_APP_SAVED, WPARAM(ok as usize), LPARAM(0));
-                    }
-                }
-            });
-        }
+        save_clip(cfg, shared, &ring, n, (w, h), fill.as_ref(), audio.as_ref().map(|a| &a.0));
     }
+    // The user can ask for a clip at the same moment as for the end.
+    save_clip(cfg, shared, &ring, n, (w, h), fill.as_ref(), audio.as_ref().map(|a| &a.0));
 
     let secs = (qpc() - start) as f64 / freq as f64;
     let ms = |v: i64| v as f64 * 1000.0 / freq as f64;
@@ -831,6 +874,12 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+    // A clip that starts its save now needs the last sound too. It waits up to 600 ms for it.
+    let t = Instant::now();
+    while audio.is_some() && *OPEN.0.lock().unwrap() > 0 && t.elapsed().as_millis() < 700 {
+        shared.beat.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     if let Some((sh, thread)) = audio {
         sh.quit.store(true, Ordering::Relaxed);
         sh.wake();
@@ -846,9 +895,6 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     }
     drop(enc);
     drop(cap);
-    unsafe {
-        let _ = CloseHandle(timer);
-    }
     Ok(!again)
 }
 
@@ -878,6 +924,45 @@ mod tests {
         assert_eq!(g.look(STATE_STARTING, 0, 2), None);
         assert_eq!(g.look(STATE_RECORDING, 0, 9), Some(Alarm::Again));
         assert_eq!(g.look(STATE_RECORDING, 0, 11), None);
+    }
+
+    /// Records the screen for 2 s. Two clips get the same name, and the second one is asked for in the moment of the end.
+    #[test]
+    #[ignore]
+    fn save_at_the_end() {
+        let folder = std::env::temp_dir().join(format!("openclip-end-{}", std::process::id()));
+        for disk in [false, true] {
+            let cfg = Config {
+                fps: 60, clip_seconds: 5, rc: RateControl::Quality(70), quality: Some(70), height: 0, folder: folder.clone(), desktop_audio: true, mic: false,
+                sound_device: String::new(), mic_device: String::new(), disk, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false,
+            };
+            let shared = Shared::new();
+            *shared.name.lock().unwrap() = Naming { pattern: "same".into(), date: 0, folders: false };
+            let s = shared.clone();
+            let t = std::thread::spawn(move || run(cfg, s));
+            while shared.filled.load(Ordering::Relaxed) < 2000 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            shared.save.store(5, Ordering::Relaxed);
+            while shared.save.load(Ordering::Relaxed) > 0 {
+                std::thread::yield_now();
+            }
+            shared.save.store(5, Ordering::Relaxed);
+            shared.quit.store(true, Ordering::Relaxed);
+            t.join().unwrap();
+            wait_for_saves(std::time::Duration::from_secs(20));
+            let mut done: Vec<PathBuf> = RESULTS.lock().unwrap().drain(..).map(|r| r.unwrap()).collect();
+            done.sort();
+            done.dedup();
+            assert_eq!(done.len(), 2);
+            for p in &done {
+                let len = unsafe { crate::media::seconds(p) }.unwrap();
+                println!("{}: {len:.2} s, {} bytes", p.display(), std::fs::metadata(p).unwrap().len());
+                assert!(len > 1.9);
+            }
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
     }
 
     /// A short clip starts at the last keyframe before its start, not at the start of the buffer.

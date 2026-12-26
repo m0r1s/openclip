@@ -238,7 +238,7 @@ pub fn restart(state: isize) {
         if let Some(h) = find() {
             let _ = PostMessageW(h, WM_APP_COMMAND, WPARAM(crate::app::CMD_QUIT), LPARAM(0));
             let t = Instant::now();
-            while find().is_some() && t.elapsed().as_secs() < 15 {
+            while find().is_some() && t.elapsed() < crate::app::LAST_SAVE {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
