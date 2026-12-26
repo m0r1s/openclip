@@ -53,7 +53,7 @@ Drag the two ends to the part you want and save it as a new clip, or overwrite t
 
 <img src="docs/readme/editor.webp" alt="The editor, with a Rocket League goal cut to four seconds">
 
-If your friend was too loud, turn them down afterwards. OpenClip can record the game, the voice chat and your microphone as separate tracks.
+If your friend was too loud, turn them down afterwards. OpenClip can record the game, the voice chat and your microphone as separate tracks. The voice chat gets its own track only while "Sound device" is "Same as Windows".
 
 <p align="center"><img src="docs/readme/sounds.webp" width="348" alt="Sliders for game, voice and microphone"></p>
 

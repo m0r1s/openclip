@@ -870,9 +870,8 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
                 search_at = now + freq * 10;
                 heard = false;
                 // Windows can separate programs only in the sound of all devices together. So this is not possible
-                // when the user chose one device that is not the default one.
-                let all = desktop.map_or(false, |d| d.is_empty() || default_device(&en, eRender).map_or(false, |x| x.1 == d));
-                pump = voice_program().filter(|p| all && *p != refused).map(Pump::start);
+                // when the user chose one device: the others must not be in the clip.
+                pump = voice_program().filter(|p| desktop == Some("") && *p != refused).map(Pump::start);
             }
             if let Some(p) = &pump {
                 let state = p.state.load(Ordering::Relaxed);
