@@ -46,7 +46,8 @@ pub struct Config {
     pub disk: bool,
     /// Test mode: stop the program at the first error.
     pub test: bool,
-    /// Measurement only. 1 = capture without encoder, 2 = no capture and no encoder.
+    /// Measurement only. 1 = capture without encoder, 2 = no capture and no encoder, 3 = the graphics card without the
+    /// screen, 4 = with the screen, but without calls.
     pub probe: u32,
     /// Give unused RAM pages back to Windows after the start.
     pub trim: bool,
@@ -129,8 +130,6 @@ pub struct Shared {
     pub film_ms: AtomicU32,
     /// The game that is in front now, for the name of the recording.
     pub film_game: std::sync::Mutex<Option<String>>,
-    /// How many recordings ended.
-    pub films_done: AtomicU32,
 }
 
 impl Shared {
@@ -155,7 +154,6 @@ impl Shared {
             film: AtomicBool::new(false),
             film_ms: AtomicU32::new(0),
             film_game: Default::default(),
-            films_done: AtomicU32::new(0),
         })
     }
 }

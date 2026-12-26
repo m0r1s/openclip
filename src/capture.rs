@@ -624,13 +624,13 @@ impl Capture {
         }
     }
 
-    /// Get the newest desktop image, if there is a new one. Waits up to `wait_ms` for one.
-    /// Returns true when the picture changed (the screen or the mouse pointer).
     /// The screen is gone: lock screen, administrator prompt, new screen mode or a driver reset.
     pub fn is_lost(&self) -> bool {
         self.dupl.is_none()
     }
 
+    /// Get the newest desktop image, if there is a new one. Waits up to `wait_ms` for one.
+    /// Returns true when the picture changed (the screen or the mouse pointer).
     pub fn grab(&mut self, wait_ms: u32) -> bool {
         // In the first 10 ms Windows can report the pointer with a black image. The real one follows some ms later.
         for _ in 0..4 {

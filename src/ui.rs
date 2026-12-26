@@ -1289,12 +1289,12 @@ impl Ui {
         c.text(text, r(x + iw + gap, b.y - 0.5, tw + 2.0, b.h), 13.0, true, Al::L, fg);
     }
 
-    /// A thin line that shows a value, with a round handle.
     /// A place on a line, as a part of its length. When the line itself changes its length, the place moves with it.
     fn share(&mut self, key: impl Hash, part: f32, ms: f32) -> f32 {
         self.mo.px(key, part.clamp(0.0, 1.0) * 1000.0, ms) / 1000.0
     }
 
+    /// A thin line that shows a value, with a round handle.
     unsafe fn slider(&mut self, c: &Canvas, t: R, part: f32, room: f32, a: Act, ms: f32) {
         let x = t.x + t.w * self.share(("slide", &a), part, ms);
         if self.on_video {
@@ -2391,7 +2391,6 @@ impl Ui {
         }
     }
 
-    /// A short message inside the window. Red: something did not work.
     /// The message that is on the screen belongs to the last delete.
     fn can_undo(&self) -> bool {
         self.undo.is_some() && self.note.as_ref().map_or(false, |n| n.0.contains(" deleted"))
@@ -3579,6 +3578,7 @@ impl Ui {
         self.scroll_to = self.scroll_to.clamp(0.0, room);
     }
 
+    /// A short message inside the window.
     fn say(&mut self, t: &str) {
         self.note = Some((t.into(), Instant::now(), false));
     }
@@ -4041,7 +4041,7 @@ impl Ui {
         }
     }
 
-    /// The recorder tells what it does: 0 = not saved, 1 = saved, 2 = it saves now, 3 = another state.
+    /// The recorder tells what it does. The numbers are at `WM_APP_EVENT`.
     unsafe fn recorder_event(&mut self, what: usize) {
         match what {
             4 => {
@@ -5717,7 +5717,6 @@ pub fn shots(out: &Path, clips: &Path) {
         // A clip turns to dust. The file stays: the clip only leaves the list of these pictures.
         ui.show(View { page: Page::Library, clip: None });
         snap(&mut ui, "16-dust-0.png", w, h);
-        let all = ui.clips.clone();
         if let Some(p) = ui.found().get(1).map(|c| c.path.clone()) {
             (ui.mo.still, ui.mo.fixed, ui.scale) = (false, Some(0.0), K);
             snap(&mut ui, "16-dust-0.png", w, h);
@@ -5734,7 +5733,6 @@ pub fn shots(out: &Path, clips: &Path) {
             (ui.dust, ui.hold, ui.undo, ui.note) = (None, None, None, None);
             (ui.mo.still, ui.mo.fixed) = (true, None);
         }
-        ui.clips = all;
         ui.clips.clear();
         for (n, filled, trouble) in [("a", Some(12_000), None), ("b", None, Some(Pill::Key)), ("c", None, Some(Pill::DiskFull)), ("d", None, Some(Pill::NoFolder))] {
             (ui.filled, ui.trouble) = (filled, trouble);

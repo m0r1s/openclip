@@ -33,6 +33,7 @@ pub const WM_APP_EVENT: u32 = WM_APP + 7;
 pub const WM_APP_COMMAND: u32 = WM_APP + 8;
 /// Questions of the window. All answers are one more than the value. 0 = an older recorder that does not know.
 /// wParam: 1 = ms in the buffer, 2 = the keys that another program has (one bit for each), 3 = KB of a clip,
+/// 4 = the technical values, which come as `WM_COPYDATA` to the window in lParam,
 /// 5 = ms of the recording and one more (0 = there is none), 6 = 1 when another program has the key for it.
 pub const WM_APP_INFO: u32 = WM_APP + 9;
 pub const WINDOW_CLASS: PCWSTR = w!("openclip_main");
@@ -131,7 +132,6 @@ pub unsafe fn load_icon(mark: Mark, n: i32) -> HICON {
     LoadImageW(exe, PCWSTR(mark as usize as *const u16), IMAGE_ICON, n, n, LR_DEFAULTCOLOR).map(|h| HICON(h.0)).unwrap_or_default()
 }
 
-/// Show a popup. It is its own process and gone after some seconds, so the recorder needs no drawing code in RAM.
 /// The program file. `winget` starts it through a link in another folder. The settings and the updates need the real
 /// place.
 pub fn exe() -> std::io::Result<std::path::PathBuf> {
@@ -143,6 +143,7 @@ pub fn exe() -> std::io::Result<std::path::PathBuf> {
     })
 }
 
+/// Show a popup. It is its own process and gone after some seconds, so the recorder needs no drawing code in RAM.
 fn popup(kind: &str, what: Option<&std::ffi::OsStr>) {
     if let Ok(exe) = crate::app::exe() {
         let mut c = std::process::Command::new(exe);
@@ -599,7 +600,6 @@ impl App {
                     let _ = std::process::Command::new(exe).arg("--ui").spawn();
                 }
             }
-            CMD_AUTOSTART => set_autostart(!autostart_is_on()),
             CMD_PAUSE => self.pause(),
             CMD_RECORD => self.film(),
             CMD_COVER => {

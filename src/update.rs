@@ -18,7 +18,7 @@ const PLACE: &str = match option_env!("OPENCLIP_UPDATE_URL") {
     Some(u) => u,
     None => "https://github.com/m0r1s/openclip/releases",
 };
-/// The program has about 1 MB. A much larger answer is wrong.
+/// The program has 1.4 MB. A much larger answer is wrong.
 const MOST: usize = 64 << 20;
 
 /// Locked while files change their place. The window takes it before it ends.

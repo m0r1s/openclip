@@ -190,7 +190,6 @@ fn run(s: Setup, rx: Receiver<Msg>, waiting: Arc<AtomicU64>, shared: Arc<Shared>
             }
         }
     }
-    shared.films_done.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Take frames until the end. True: the disk is full or too slow.

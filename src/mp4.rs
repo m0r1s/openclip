@@ -1,4 +1,4 @@
-//! Minimal MP4 writer: one H.264 video track and one optional AAC audio track.
+//! Minimal MP4 writer: one H.264 video track and up to four AAC audio tracks.
 //!
 //! The clip is complete in RAM at save time. Thus the index (`moov`) goes
 //! before the data (`mdat`), and players can start the clip at once.

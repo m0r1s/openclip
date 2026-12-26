@@ -647,7 +647,6 @@ impl Canvas<'_> {
         self.image_zoom(key, img, b, rad, 1.0);
     }
 
-    /// The same, with the image larger inside of its place.
     /// The part of an image behind `b`, very soft, like frosted glass. The image lies at `v`.
     /// It is made from a few points only, so it costs little also while a clip plays.
     pub unsafe fn frost(&self, img: &Img, v: R, b: R, rad: f32) {
@@ -756,6 +755,7 @@ impl Canvas<'_> {
         true
     }
 
+    /// The same as `image`, with the image larger inside of its place.
     pub unsafe fn image_zoom(&self, key: &str, img: &Img, b: R, rad: f32, zoom: f32) {
         if !self.load(key, img, None) {
             return;
