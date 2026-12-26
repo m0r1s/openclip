@@ -15,7 +15,7 @@ use crate::audio::{Aac, FRAME, PARTS, RATE};
 use crate::mp4::{bx, mp4a, u16b, u32b, zeros, MATRIX};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn bad(t: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, t.to_string())
@@ -173,10 +173,10 @@ fn mkv(f: &File) -> io::Result<Vec<Track>> {
                 }
                 let nr = uint(&h[..k]) & !(1 << (7 * k));
                 let time = cluster as i64 + i16::from_be_bytes([h[k], h[k + 1]]) as i64;
-                if h[k + 2] & 0x06 != 0 {
-                    return Err(bad("mkv lacing"));
-                }
                 if let Some((_, t)) = list.iter_mut().find(|t| t.0 == nr) {
+                    if h[k + 2] & 0x06 != 0 && !t.foreign() {
+                        return Err(bad("mkv lacing"));
+                    }
                     let head = k as u64 + 3;
                     // A block in a group is a keyframe when it has no reference. That comes after it.
                     t.samples.push(Sample { at: from + head, size: (n - head) as u32, dts: time.max(0) as u64, len: 0, shift: 0, key: id == 0xA1 || h[k + 2] & 0x80 != 0 });
@@ -242,11 +242,13 @@ fn mkv_track(d: &[u8]) -> Option<(u64, Track)> {
     let uint = |v: &[u8]| v.iter().fold(0u64, |a, b| a << 8 | *b as u64);
     let part = |outer: u32, id: u32| get(outer).and_then(|o| small(o).into_iter().find(|x| x.0 == id).map(|x| x.1.to_vec()));
     let nr = uint(get(0xD7)?);
-    let private = get(0x63A2)?;
+    let private = get(0x63A2).unwrap_or(&[]);
     let mut stsd = vec![];
     let mut head = vec![];
     let mut hdlr = vec![];
     let (video, sample, config) = match get(0x86)? {
+        // Each other sound: a track without a header, see `Track::foreign`.
+        _ if get(0x83) == Some(&[2]) && get(0x86) != Some(b"A_AAC") => (false, b"none", b"none"),
         b"V_AV1" => (true, b"av01", b"av1C"),
         b"V_MPEG4/ISO/AVC" => (true, b"avc1", b"avcC"),
         b"V_MPEGH/ISO/HEVC" => (true, b"hvc1", b"hvcC"),
@@ -294,7 +296,7 @@ fn mkv_track(d: &[u8]) -> Option<(u64, Track)> {
         scale = rate as u32;
         let channels = part(0xE1, 0x9F).map_or(1, |v| uint(&v));
         bx(&mut head, b"smhd", |m| zeros(m, 8));
-        bx(&mut stsd, b"stsd", |m| {
+        if sample != b"none" { bx(&mut stsd, b"stsd", |m| {
             u32b(m, 0);
             u32b(m, 1);
             bx(m, sample, |m| {
@@ -315,7 +317,7 @@ fn mkv_track(d: &[u8]) -> Option<(u64, Track)> {
                     m.extend_from_slice(&[6, 1, 2]);
                 });
             });
-        });
+        }) }
     }
     Some((nr, Track { video, part: None, scale: scale.max(1), size, hdlr, head, stsd, tkhd_matrix: MATRIX, samples: vec![], zero: 0, own: None }))
 }
@@ -490,6 +492,10 @@ fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
 }
 
 impl Track {
+    /// Sound that OpenClip cannot take over as it is, for example Opus in an mkv file.
+    fn foreign(&self) -> bool {
+        !self.video && self.stsd.is_empty()
+    }
     /// Display time of a sample in seconds of the clip.
     fn time(&self, s: &Sample) -> f64 {
         (s.dts as i64 + s.shift as i64 - self.zero) as f64 / self.scale as f64
@@ -625,12 +631,31 @@ pub fn take_part(src: &Path, out: &Path, part: usize) -> io::Result<f64> {
     Ok(end)
 }
 
+/// Sound for a new track: a file, the second in it where the clip starts, and how loud it is.
+#[derive(Clone)]
+struct Source {
+    file: PathBuf,
+    start: f64,
+    level: f32,
+}
+
+/// Files that are only there while a cut runs.
+struct Steps(Vec<PathBuf>);
+
+impl Drop for Steps {
+    fn drop(&mut self) {
+        for f in &self.0 {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
 /// Write the part from `a` to `b` seconds of `src` to `out`.
 /// Returns the time of a keyframe in the new file. A test of the picture there is fast.
 /// `player(time)` gets the time of the first picture of the file. It returns how much later the player shows it.
 /// `a` and `b` are times of the player, so the cut starts at the picture that the user sees.
-/// `pcm(file, seconds)` gives the sound of a file with one track as 48 kHz stereo. Called only for a changed sound.
-pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(f64) -> f64, pcm: &mut dyn FnMut(&Path, f64) -> io::Result<Vec<f32>>) -> io::Result<f64> {
+/// `pcm(file, from, to)` gives a part of the complete sound of a file as 48 kHz stereo. Called only for a changed sound.
+pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(f64) -> f64, pcm: &dyn Fn(&Path, f64, f64) -> io::Result<Vec<f32>>) -> io::Result<f64> {
     let mut f = File::open(src)?;
     let (ftyp, mut tracks) = index(&mut f)?;
     // Of several pictures the first one stays: Windows plays that one too.
@@ -649,12 +674,11 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(
     let b = v.samples[first..=last].iter().map(|s| v.time(s) + s.len as f64 / v.scale as f64).fold(0.0, f64::max).min(b);
 
     let test = v.samples[first..=last].iter().filter(|s| s.key).map(|s| v.time(s) - a).filter(|t| *t >= 0.0).min_by(|x, y| (x - (b - a) / 2.0).abs().total_cmp(&(y - (b - a) / 2.0).abs())).unwrap_or(0.0);
-    let step = out.with_extension("openclip-sound");
     for t in &mut tracks {
         if t.video {
             t.samples = t.samples[first..=last].to_vec();
             t.hide_outside(a, b);
-        } else {
+        } else if !t.foreign() {
             // One more frame at the start: the decoder needs it to start clean.
             let room = 1.5 * t.samples[0].len as f64 / t.scale as f64;
             let keep: Vec<Sample> = t.samples.iter().filter(|s| t.time(s) > a - room && t.time(s) < b).copied().collect();
@@ -662,44 +686,56 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(
         }
     }
     tracks.retain(|t| !t.samples.is_empty());
-    let mut sound = |t: &Track| {
+    // Sound that cannot go into the new file as it is: Windows decodes the complete sound, and it becomes one track.
+    let foreign = tracks.iter().any(|t| t.foreign());
+    if foreign {
+        let mut one = false;
+        tracks.retain(|t| t.video || !std::mem::replace(&mut one, true));
+    }
+    let mut steps = Steps(vec![]);
+    let mut source = |t: &Track, level: f32| -> io::Result<Source> {
+        if foreign {
+            return Ok(Source { file: src.to_path_buf(), start: a + late, level });
+        }
         // Windows has its own order of the tracks. A file with one track leaves no doubt.
         // Windows also moves the sound in the wrong direction for an edit list. So this file starts with its first
-        // sample and has no list, and the part before `a` goes away here.
-        let early = ((a - (t.samples[0].dts as i64 - t.zero) as f64 / t.scale as f64) * RATE as f64).round() as i64;
+        // sample and has no list, and `start` is the place of `a` in it.
+        let start = ((a - (t.samples[0].dts as i64 - t.zero) as f64 / t.scale as f64) * RATE as f64).round() / RATE as f64;
         let mut t = t.clone();
         t.zero = t.samples[0].dts as i64;
-        let more = early as f64 / RATE as f64;
-        let sound = write(&mut f, &step, &ftyp, std::slice::from_ref(&t), 0.0, b - a + more).and_then(|_| pcm(&step, b - a + more));
-        let _ = std::fs::remove_file(&step);
-        sound.map(|mut v| {
-            if early > 0 {
-                v.drain(..(early as usize * 2).min(v.len()));
-            } else {
-                v.splice(0..0, std::iter::repeat(0.0).take(-early as usize * 2));
-            }
-            v
-        })
+        let file = out.with_extension(format!("openclip-sound{}", steps.0.len()));
+        steps.0.push(file.clone());
+        write(&mut f, &file, &ftyp, std::slice::from_ref(&t), 0.0, b - a + start)?;
+        Ok(Source { file, start, level })
+    };
+    // A block of the new sound. A long recording has too much sound for the RAM.
+    let read = |from: &[Source], x: f64, y: f64| -> io::Result<Vec<f32>> {
+        let mut sum: Vec<f32> = vec![];
+        for s in from {
+            let v = pcm(&s.file, s.start + x, s.start + y)?;
+            sum.resize(sum.len().max(v.len()), 0.0);
+            sum.iter_mut().zip(v).for_each(|(o, x)| *o += x * s.level);
+        }
+        Ok(sum)
     };
     // Other levels for the parts: the mix is made again from them.
-    let mut mix: Option<Vec<f32>> = None;
+    let mut mix: Option<Vec<Source>> = None;
     if tracks.iter().any(|t| t.part.map_or(false, |p| how.parts[p] != 1.0)) {
-        let all = mix.insert(vec![0.0; ((b - a) * RATE as f64) as usize * 2]);
-        for t in tracks.iter().filter(|t| t.part.map_or(false, |p| how.parts[p] > 0.0)) {
-            all.iter_mut().zip(sound(t)?).for_each(|(o, x)| *o += x * how.parts[t.part.unwrap()]);
-        }
+        mix = Some(tracks.iter().filter_map(|t| t.part.map(|p| (t, how.parts[p]))).filter(|x| x.1 > 0.0).map(|(t, l)| source(t, l)).collect::<io::Result<_>>()?);
     }
     // Another program wrote several tracks, and only one can stay: it gets the complete sound.
     if how.only_mix && tracks.iter().filter(|t| !t.video && t.part.is_none()).count() > 1 {
-        let all = tracks.iter().filter(|t| !t.video && t.part.is_none()).map(&mut sound).collect::<io::Result<Vec<_>>>()?;
+        let all = tracks.iter().filter(|t| !t.video && t.part.is_none()).map(|t| source(t, 1.0)).collect::<io::Result<Vec<_>>>()?;
         let mut same = Overlap::new(all.len());
-        same.add(&all);
+        let mut at = 0.0;
+        while at < b - a {
+            let to = (at + 30.0).min(b - a);
+            same.add(&all.iter().map(|s| read(std::slice::from_ref(s), at, to)).collect::<io::Result<Vec<_>>>()?);
+            at = to;
+        }
         let need = same.needed();
         if need.len() > 1 {
-            let sum = mix.insert(vec![0.0; ((b - a) * RATE as f64) as usize * 2]);
-            for i in &need {
-                sum.iter_mut().zip(&all[*i]).for_each(|(o, x)| *o += x);
-            }
+            mix = Some(all.into_iter().enumerate().filter(|x| need.contains(&x.0)).map(|x| x.1).collect());
         }
         let mut nr = 0;
         tracks.retain(|t| t.video || t.part.is_some() || { nr += 1; nr - 1 == need[0] });
@@ -712,11 +748,12 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(
     for t in tracks.iter_mut().filter(|t| !t.video) {
         let gain = how.gain * t.part.map_or(1.0, |p| how.parts[p]);
         // Only the mix of OpenClip is made again. It is the only track that is not a part.
-        match (&mix, t.part) {
-            (Some(m), None) => own_sound(t, m, gain, a, how.bitrate),
-            _ if gain != 1.0 || how.bitrate > 0 => own_sound(t, &sound(t)?, gain, a, how.bitrate),
-            _ => Ok(()),
-        }.map_err(|e| bad(&e.message()))?;
+        let from = match (&mix, t.part) {
+            (Some(m), None) => m.clone(),
+            _ if gain != 1.0 || how.bitrate > 0 || foreign => vec![source(t, 1.0)?],
+            _ => continue,
+        };
+        own_sound(t, &mut |x, y| read(&from, x, y), b - a, gain, a, how.bitrate)?;
     }
     if how.no_video {
         tracks.retain(|t| !t.video);
@@ -776,9 +813,11 @@ pub fn is_h264(src: &Path) -> bool {
 }
 
 /// Replace the sound of a track by newly encoded sound that starts at second `from`.
-fn own_sound(t: &mut Track, pcm: &[f32], gain: f32, from: f64, bitrate: u32) -> windows::core::Result<()> {
+/// `read(x, y)` gives the sound between these seconds, and `len` is the length of all of it.
+fn own_sound(t: &mut Track, read: &mut dyn FnMut(f64, f64) -> io::Result<Vec<f32>>, len: f64, gain: f32, from: f64, bitrate: u32) -> io::Result<()> {
     let bitrate = if bitrate > 0 { bitrate } else { crate::audio::AAC_BITRATE };
-    let mut aac = Aac::with(bitrate)?;
+    let fail = |e: windows::core::Error| bad(&e.message());
+    let mut aac = Aac::with(bitrate).map_err(fail)?;
     let mut data = vec![];
     let mut sizes = vec![];
     let mut put = |f: &[u8]| {
@@ -787,20 +826,28 @@ fn own_sound(t: &mut Track, pcm: &[f32], gain: f32, from: f64, bitrate: u32) -> 
     };
     let n = FRAME as usize * 2;
     let mut block = vec![0i16; n];
+    // About 30 s at a time.
+    const MANY: usize = 1400;
+    let count = ((len * RATE as f64) as usize * 2).div_ceil(n);
+    let mut pcm = vec![];
     // Two more blocks: the encoder gives its last frames only after new input.
-    for i in 0..pcm.len().div_ceil(n) + 2 {
+    for i in 0..count + 2 {
+        if i % MANY == 0 {
+            let at = |i: usize| (i as f64 * FRAME as f64 / RATE as f64).min(len);
+            pcm = if i < count { read(at(i), at(i + MANY))? } else { vec![] };
+        }
         block.fill(0);
-        for (o, x) in block.iter_mut().zip(pcm.get(i * n..).unwrap_or(&[])) {
+        for (o, x) in block.iter_mut().zip(pcm.get(i % MANY * n..).unwrap_or(&[])) {
             *o = (louder(*x, gain) * 32767.0) as i16;
         }
-        aac.encode(&block, &mut put)?;
+        aac.encode(&block, &mut put).map_err(fail)?;
     }
     let mut at = 0;
     t.samples = sizes.iter().enumerate().map(|(i, s)| {
         at += *s as u64;
         Sample { at: at - *s as u64, size: *s, dts: i as u64 * FRAME as u64, len: FRAME as u32, shift: 0, key: true }
     }).collect();
-    t.samples.truncate(pcm.len().div_ceil(n) + 1);
+    t.samples.truncate(count + 1);
     t.scale = RATE as u32;
     t.zero = crate::audio::AAC_DELAY - (from * RATE as f64) as i64;
     t.stsd.clear();
@@ -1157,7 +1204,7 @@ pub mod tests {
         clip(&b, 50, 101, &["OpenClip", PARTS[0], PARTS[2]]);
         near(&a, &[0.5, 1.5], 0.002);
         for (from, bitrate) in [(0.0, 0), (0.2, 0), (0.21, 0), (0.2, 128_000), (0.21, 128_000)] {
-            cut(&a, &out, from, 9.0, &Sound { bitrate, ..Sound::SAME }, &|_| 0.0, &mut |p, s| unsafe { crate::media::pcm(p, 0.0, s) }.map_err(|e| bad(&e.message()))).unwrap();
+            cut(&a, &out, from, 9.0, &Sound { bitrate, ..Sound::SAME }, &|_| 0.0, &|p, x, y| unsafe { crate::media::pcm(p, x, y) }.map_err(|e| bad(&e.message()))).unwrap();
             near(&out, &[0.5 - from, 1.5 - from], 0.002);
         }
         for f in ["a.mp4", "b.mp4", "cut.mp4"] {
@@ -1187,7 +1234,7 @@ pub mod tests {
             std::fs::write(&test, d).unwrap();
             parts(&test);
             let ok = is_h264(&test);
-            let _ = cut(&test, &out, 0.4, 1.2, &Sound::SAME, &|_| 0.0, &mut |_, _| Err(bad("no sound here")));
+            let _ = cut(&test, &out, 0.4, 1.2, &Sound::SAME, &|_| 0.0, &|_, _, _| Err(bad("no sound here")));
             ok
         };
         assert!(run(&mp4) && run(&mkv));

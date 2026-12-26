@@ -129,6 +129,10 @@ pub unsafe fn each_frame(path: &Path, n: usize, width: u32, sink: &mut dyn FnMut
     let size = rd.GetCurrentMediaType(v)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
     let (w, h) = ((size >> 32) as u32, size as u32);
     let total = duration(&rd);
+    // The mean below needs two points next to each other.
+    if w < 2 || h < 2 {
+        return Err(no_video());
+    }
     let (ow, oh) = (width, (width * h / w).max(1));
     for i in 0..n {
         let at = (total as f64 * (i as f64 + 0.5) / n as f64) as i64;
@@ -332,16 +336,20 @@ pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Resu
 
 /// Returns the time of a keyframe in the new file.
 pub unsafe fn make_cut(path: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> Result<f64> {
-    let own = |p: &Path, a: f64, b: f64| crate::cut::cut(p, out, a, b, how, &|t| first_picture(p).map_or(0.0, |w| w - t), &mut |p, len| pcm(p, 0.0, len).map_err(|e| std::io::Error::other(e.message())));
+    let own = |p: &Path, a: f64, b: f64| {
+        let list = std::cell::OnceCell::new();
+        let sound = |q: &Path, x: f64, y: f64| {
+            let list: &[u32] = if q == p { list.get_or_init(|| tracks_to_play(p, &|| true).unwrap_or_default()) } else { &[] };
+            complete(q, list, x, y).map_err(|e| std::io::Error::other(e.message()))
+        };
+        crate::cut::cut(p, out, a, b, how, &|t| first_picture(p).map_or(0.0, |w| w - t), &sound)
+    };
     if let Ok(t) = own(path, a, b) {
         return Ok(t);
     }
     // Not a normal mp4 or mkv file: Windows writes the mp4 file. It starts at the keyframe before `a`.
     let step = path.with_extension("openclip-step.mp4");
-    let r = trim_to(path, &step, a, b).and_then(|_| {
-        let early = (seconds(&step)? - (b - a)).max(0.0);
-        Ok(own(&step, early, 1e9)?)
-    });
+    let r = trim_to(path, &step, a, b).and_then(|key| Ok(own(&step, (a - key).max(0.0), 1e9)?));
     let _ = std::fs::remove_file(&step);
     r
 }
@@ -412,6 +420,16 @@ unsafe fn pcm_of(path: &Path, i: u32, a: f64, b: f64) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+/// The sum of the streams in `list`. Empty: the first sound of the file.
+unsafe fn complete(path: &Path, list: &[u32], a: f64, b: f64) -> Result<Vec<f32>> {
+    let Some((first, more)) = list.split_first() else { return pcm(path, a, b) };
+    let mut sum = pcm_of(path, *first, a, b)?;
+    for i in more {
+        sum.iter_mut().zip(pcm_of(path, *i, a, b)?).for_each(|(o, x)| *o += x);
+    }
+    Ok(sum)
+}
+
 /// The time at which Windows shows the first picture. For files with an edit list this is not the time in the file.
 unsafe fn first_picture(path: &Path) -> Result<f64> {
     let name = wide(&path.display().to_string());
@@ -444,7 +462,8 @@ pub unsafe fn seconds(path: &Path) -> Result<f64> {
     Ok(duration(&MFCreateSourceReaderFromURL(PCWSTR(t.as_ptr()), None)?) as f64 / 1e7)
 }
 
-unsafe fn trim_to(path: &Path, out: &Path, a: f64, b: f64) -> Result<()> {
+/// Returns the time of the keyframe at which the new file starts.
+unsafe fn trim_to(path: &Path, out: &Path, a: f64, b: f64) -> Result<f64> {
     let (src, dst) = (wide(&path.display().to_string()), wide(&out.display().to_string()));
     let rd = MFCreateSourceReaderFromURL(PCWSTR(src.as_ptr()), None)?;
     let wr = MFCreateSinkWriterFromURL(PCWSTR(dst.as_ptr()), None, None)?;
@@ -513,7 +532,8 @@ unsafe fn trim_to(path: &Path, out: &Path, a: f64, b: f64) -> Result<()> {
             wr.WriteSample(map[idx as usize], &s)?;
         }
     }
-    wr.Finalize()
+    wr.Finalize()?;
+    zero.map(|t| t as f64 / 1e7).ok_or(no_video())
 }
 
 pub fn no_video() -> windows::core::Error {
@@ -1660,8 +1680,9 @@ mod tests {
             let out = PathBuf::from(std::env::var("OPENCLIP_TEST_OUT").unwrap());
             for (n, f) in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';').enumerate() {
                 let path = Path::new(f);
-                let len = seconds(path).unwrap();
-                let (a, b) = (len * 0.37, len * 0.71);
+                // Windows does not know the length of a file in pieces. Such a test file has 6 s.
+                let len = seconds(path).ok().filter(|l| *l > 0.0).unwrap_or(6.0);
+                let (a, b) = (len * 0.37, if n % 2 == 1 { len } else { len * 0.71 });
                 for gain in [1.0, 2.0] {
                     let how = Sound { gain, ..Sound::SAME };
                     let new = out.join(format!("{n} gain {gain}.mp4"));
