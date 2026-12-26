@@ -6,8 +6,8 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// The bytes of one frame.
 #[derive(Clone)]
@@ -121,24 +121,62 @@ type Part = (u64, Vec<Arc<[u8]>>);
 
 /// Writes to the file. Its own thread, so a slow disk never stops the recording: the frames stay in RAM until then.
 struct Writer {
-    todo: Sender<Part>,
+    todo: Arc<Queue>,
     done: Receiver<(u64, Arc<Block>)>,
+}
+
+#[derive(Default)]
+struct Queue {
+    /// The parts, and true for the end.
+    parts: Mutex<(VecDeque<Part>, bool)>,
+    news: Condvar,
+}
+
+impl Queue {
+    /// A disk that is too slow must not fill the RAM: the parts before frame `oldest` are not in the replay any more.
+    fn add(&self, part: Part, oldest: u64) {
+        let mut p = self.parts.lock().unwrap();
+        p.0.retain(|x| x.0 >= oldest);
+        p.0.push_back(part);
+        self.news.notify_one();
+    }
+
+    fn next(&self) -> Option<Part> {
+        let mut p = self.news.wait_while(self.parts.lock().unwrap(), |p| p.0.is_empty() && !p.1).unwrap();
+        if p.1 { None } else { p.0.pop_front() }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.todo.parts.lock().unwrap().1 = true;
+        self.todo.news.notify_one();
+    }
 }
 
 impl Writer {
     fn new(store: Arc<Store>) -> Writer {
-        let (todo, parts) = channel::<Part>();
+        let todo = Arc::new(Queue::default());
+        let parts = todo.clone();
         let (tell, done) = channel();
         std::thread::spawn(move || {
-            let mut v = vec![];
-            for (first, frames) in parts {
+            let (mut v, mut bad) = (vec![], false);
+            while let Some((first, frames)) = parts.next() {
                 v.clear();
                 frames.iter().for_each(|f| v.extend_from_slice(f));
                 drop(frames);
                 // After an error (disk full) these frames stay in RAM. The next ones try again.
                 match store.write(&v) {
-                    Ok(b) => drop(tell.send((first, b))),
-                    Err(e) => eprintln!("replay file: {e}"),
+                    Ok(b) => {
+                        bad = false;
+                        drop(tell.send((first, b)));
+                    }
+                    // One line for all errors in a row.
+                    Err(e) => {
+                        if !std::mem::replace(&mut bad, true) {
+                            crate::log::fault(format!("The replay cannot be written to the disk, so it stays in RAM: {e}"));
+                        }
+                    }
                 }
             }
         });
@@ -192,7 +230,7 @@ impl Ring {
         }
         if let Some(first) = self.keys.back().copied() {
             let ram = |f: &Frame| if let Data::Ram(d) = &f.data { d.clone() } else { unreachable!("new frames are in RAM") };
-            let _ = w.todo.send((first, self.frames.iter().skip(self.at(first)).map(ram).collect()));
+            w.todo.add((first, self.frames.iter().skip(self.at(first)).map(ram).collect()), self.keys[0]);
         }
     }
 
@@ -253,6 +291,19 @@ mod tests {
         }
         println!("{} MB of video, at most {} MB in RAM", b.bytes / 1_000_000, most / 1_000_000);
         assert!(most * 5 < b.bytes);
+    }
+
+    /// Parts that wait for a slow disk go away together with the replay.
+    #[test]
+    fn slow_disk() {
+        let q = Queue::default();
+        for i in 0..50u64 {
+            q.add((i * 120, vec![]), (i * 120).saturating_sub(600));
+        }
+        assert_eq!(q.parts.lock().unwrap().0.iter().map(|p| p.0).collect::<Vec<_>>(), [5280, 5400, 5520, 5640, 5760, 5880]);
+        assert_eq!(q.next().map(|p| p.0), Some(5280));
+        q.parts.lock().unwrap().1 = true;
+        assert!(q.next().is_none());
     }
 
     /// The ring on the disk gives the same bytes as the one in RAM, also for a clip that is saved while
