@@ -148,6 +148,7 @@ fn run(s: Setup, rx: Receiver<Msg>, waiting: Arc<AtomicU64>, shared: Arc<Shared>
         Ok(w) => w,
         Err(e) => {
             println!("recording not possible: {e}");
+            crate::log::fault(format!("Recording not possible: {e}"));
             shared.film.store(false, Ordering::Relaxed);
             return tell(&shared, FAILED);
         }
@@ -157,6 +158,7 @@ fn run(s: Setup, rx: Receiver<Msg>, waiting: Arc<AtomicU64>, shared: Arc<Shared>
         Ok(full) => full,
         Err(e) => {
             println!("recording stopped: {e}");
+            crate::log::fault(format!("The recording stopped: {e}"));
             // Some drives take no file over 4 GB. With enough space the recording goes on in a new file.
             let on = w.next.saturating_sub(w.first) > 30 * w.s.fps as u64 && crate::media::free_space(&folder).map_or(false, |f| f > RESERVE * 2);
             if !on {
@@ -171,12 +173,15 @@ fn run(s: Setup, rx: Receiver<Msg>, waiting: Arc<AtomicU64>, shared: Arc<Shared>
     match finish(file, &data, &list, &folder, &name, false) {
         Ok(p) => {
             println!("recorded {} (index {} ms)", p.display(), t.elapsed().as_millis());
+            let size = std::fs::metadata(&p).map_or(0, |m| m.len());
+            crate::log::note(format!("Recording saved: {:.1} MB, index {} ms", size as f64 / 1e6, t.elapsed().as_millis()));
             *LAST.lock().unwrap() = Some(p);
             remember(&folder, false);
             tell(&shared, if full { FULL } else { SAVED });
         }
         Err(e) => {
             println!("recording not saved: {e}");
+            crate::log::fault(format!("The recording has no file yet: {e}"));
             if e.kind() == ErrorKind::InvalidData {
                 tell(&shared, FAILED);
             } else {
@@ -224,10 +229,12 @@ fn take(w: &mut Writer, rx: Receiver<Msg>, waiting: &AtomicU64, shared: &Shared)
             let now = crate::media::free_space(&w.s.folder).map_or(false, |f| f < RESERVE) || waiting.load(Ordering::Relaxed) > WAITING;
             if now && !full {
                 full = true;
+                crate::log::fault(format!("The recording ends: the disk is full or too slow, {} MB wait", waiting.load(Ordering::Relaxed) / 1_000_000));
                 shared.film.store(false, Ordering::Relaxed);
             }
             if w.next.saturating_sub(w.first) > LONGEST * w.s.fps as u64 && !long {
                 long = true;
+                crate::log::note("The recording has its longest length and ends");
                 shared.film.store(false, Ordering::Relaxed);
             }
         }
@@ -925,6 +932,9 @@ pub fn rescue_later(folder: PathBuf, name: Naming, shared: Arc<Shared>) {
             for f in &all {
                 let (saved, more) = rescue(f, &name);
                 again |= more && (known.contains(f) || f.is_dir());
+                if !saved.is_empty() {
+                    crate::log::note(format!("Recordings completed that a crash or a full disk left: {}", saved.len()));
+                }
                 if let Some(p) = saved.last() {
                     *LAST.lock().unwrap() = Some(p.clone());
                     tell(&shared, SAVED);
@@ -962,6 +972,7 @@ fn rescue(folder: &Path, name: &Naming) -> (Vec<PathBuf>, bool) {
             Ok(p) => saved.push(p),
             Err(e) => {
                 println!("{}: {e}", p.display());
+                crate::log::fault(format!("A recording from before cannot be completed: {e}"));
                 again |= e.kind() != ErrorKind::InvalidData;
             }
         }

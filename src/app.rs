@@ -115,6 +115,9 @@ struct App {
     /// What Discord shows now, and the games whose picture is not known.
     playing: Option<crate::discord::Playing>,
     no_cover: Vec<String>,
+    /// For the log: the game that it has, and the frames and late frames of the last minute.
+    noted: Option<String>,
+    counted: (std::time::Instant, u64, u64),
 }
 
 static mut APP: *mut App = std::ptr::null_mut();
@@ -243,6 +246,7 @@ impl App {
         let size = |n: &str| crate::screens::list().iter().find(|s| s.name == n).map(|s| (s.at.2, s.at.3));
         let new_game = game != 0 && game != self.sized_for;
         let other = self.sized != size(&want);
+        crate::log::note(format!("Goes to screen {}", want.trim_start_matches(|c: char| !c.is_ascii_digit())));
         self.screen_now = want;
         let again = other && (new_game || self.chosen.is_some()) && !self.paused;
         // A recording must not end in the middle. It goes on with the size that it has.
@@ -358,6 +362,11 @@ impl App {
     /// Which game is in front? Every two seconds, for the length of the buffer.
     unsafe fn look(&mut self) {
         self.watch.look(self.settings.longest() as usize / 2);
+        let game = self.watch.playing.as_ref().map(|g| g.name.clone());
+        if game != self.noted {
+            crate::log::note(game.as_ref().map_or("The game is closed".to_string(), |g| format!("Game: {g}")));
+            self.noted = game;
+        }
         *self.shared.film_game.lock().unwrap() = self.watch.game(1);
         self.aim(false);
         self.tell_discord();
@@ -382,6 +391,7 @@ impl App {
     /// Start a recording, or stop it. The replay goes on in both cases.
     unsafe fn film(&mut self) {
         let on = !self.filming();
+        crate::log::note(if on { "The user starts a recording" } else { "The user stops the recording" });
         if on {
             if self.paused {
                 self.pause();
@@ -435,12 +445,24 @@ impl App {
             return;
         }
         let s = &self.shared;
+        if self.counted.0.elapsed().as_secs() >= 60 {
+            let now = s.stats.lock().map_or((0, 0), |s| (s.frames, s.late));
+            let (_, frames, late) = std::mem::replace(&mut self.counted, (std::time::Instant::now(), now.0, now.1));
+            // A new recorder counts from zero. One late frame in a minute says nothing.
+            if now.0 > frames && now.1 >= late && (now.1 - late) * 200 > now.0 - frames {
+                crate::log::note(format!("The PC was too slow for {} of the last {} frames", now.1 - late, now.0 - frames));
+            }
+        }
         // A thread that is gone has no beat, so this finds it too.
         let (state, fails, beat) = (s.state.load(Ordering::Relaxed), s.fails.load(Ordering::Relaxed), s.beat.load(Ordering::Relaxed));
         match self.guard.look(state, fails, beat) {
             Some(recorder::Alarm::Stopped) => popup("stopped", None),
-            Some(recorder::Alarm::Again) => popup("again", None),
+            Some(recorder::Alarm::Again) => {
+                crate::log::note("The recorder works again");
+                popup("again", None)
+            }
             Some(recorder::Alarm::Hangs) => {
+                crate::log::fault(format!("The recorder hangs and gets a new thread, last step \"{}\"", crate::log::last_step().trim()));
                 popup("stopped", None);
                 // Do not wait for a thread that hangs. It ends by itself when its call comes back.
                 self.shared.quit.store(true, Ordering::Relaxed);
@@ -457,6 +479,7 @@ impl App {
     /// Stop the recorder and free its buffer, or start it again.
     unsafe fn pause(&mut self) {
         self.paused = !self.paused;
+        crate::log::note(if self.paused { "The user pauses the replay" } else { "The replay goes on" });
         if self.paused {
             self.shared.film.store(false, Ordering::Relaxed);
             self.stop_recorder();
@@ -478,6 +501,9 @@ impl App {
     unsafe fn register_keys(&mut self, which: u32) {
         for (i, k) in self.settings.keys().iter().enumerate().filter(|k| which >> k.0 & 1 == 1) {
             let ok = k.is_mouse() || RegisterHotKey(self.hwnd, i as i32 + 1, HOT_KEY_MODIFIERS(k.mods) | MOD_NOREPEAT, k.vk).is_ok();
+            if !ok {
+                crate::log::note(format!("Another program has the key {}", k.name()));
+            }
             self.keys_bad = self.keys_bad & !(1 << i) | (!ok as u32) << i;
         }
     }
@@ -600,6 +626,15 @@ impl App {
             return;
         }
         let old = std::mem::replace(&mut self.settings, new);
+        if old.log && !self.settings.log {
+            crate::log::note("The user turned the log off");
+        }
+        crate::log::set(self.settings.log);
+        if self.settings.log && !old.log {
+            crate::log::begin("The user turned the log on", &self.settings);
+        } else {
+            crate::log::changes(&old, &self.settings);
+        }
         let names = |s: &Settings| s.keys().iter().map(|k| (k.vk, k.mods)).collect::<Vec<_>>();
         if old.screen != self.settings.screen {
             self.find_screen();
@@ -698,6 +733,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_APP_SAVE => app.save(0),
         // A screen is new, gone or turned.
         WM_DISPLAYCHANGE => {
+            let all: Vec<String> = crate::screens::list().iter().map(|s| format!("{}: {} x {}, {} Hz", s.number(), s.at.2, s.at.3, s.hz)).collect();
+            crate::log::note(format!("The screens changed. {}", all.join("; ")));
             app.find_screen();
             app.aim(false);
         }
@@ -734,10 +771,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             app.tray(NIM_MODIFY);
         }
+        WM_POWERBROADCAST => {
+            match wp.0 as u32 {
+                PBT_APMSUSPEND => crate::log::note("The PC goes to sleep"),
+                PBT_APMRESUMEAUTOMATIC => crate::log::note("The PC is awake again"),
+                _ => {}
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         // Windows shuts down. A recording that is too long for the rest of the time is completed at the next start.
-        WM_ENDSESSION if wp.0 != 0 => app.stop_recorder(),
+        WM_ENDSESSION if wp.0 != 0 => {
+            crate::log::note("Windows ends");
+            app.stop_recorder()
+        }
         WM_DESTROY => {
             app.stop_recorder();
+            crate::log::note("OpenClip ends");
             app.tray(NIM_DELETE);
             PostQuitMessage(0);
         }
@@ -762,8 +811,10 @@ fn start_again() {
     }
 }
 
-unsafe extern "system" fn crashed(_: *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+unsafe extern "system" fn crashed(e: *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    // First the new start: after a crash the log can fail too.
     start_again();
+    crate::log::crash_in(e);
     1 // End the process without the window of Windows.
 }
 
@@ -781,6 +832,7 @@ pub fn run(again: bool, paused: bool) {
     std::panic::set_hook(Box::new(|e| {
         eprintln!("{e}");
         start_again();
+        crate::log::crash(&e.to_string());
         std::process::exit(1);
     }));
     unsafe {
@@ -833,9 +885,12 @@ pub fn run(again: bool, paused: bool) {
             discord: None,
             playing: None,
             no_cover: vec![],
+            noted: None,
+            counted: (std::time::Instant::now(), 0, 0),
         });
         APP = Box::into_raw(app);
         let app = &mut *APP;
+        crate::log::begin(if again { "OpenClip starts again after a crash" } else if paused { "OpenClip starts and stays paused" } else { "OpenClip starts" }, &app.settings);
         app.watch.set_own(&app.settings.games);
         app.find_screen();
         let main = || crate::screens::list().into_iter().find(|s| (s.at.0, s.at.1) == (0, 0)).map(|s| s.name);

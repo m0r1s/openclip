@@ -14,6 +14,7 @@ mod games;
 mod gfx;
 mod h264;
 mod icons;
+mod log;
 mod media;
 mod motion;
 mod mp4;
@@ -146,7 +147,8 @@ pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock:
 /// Test mode: print the time of each start step.
 pub static STAMPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn stamp(label: &str) {
+pub fn stamp(label: &'static str) {
+    log::step(label);
     if STAMPS.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(t) = START.get() {
             println!("start step {:>6.1} ms  {label}", t.elapsed().as_secs_f64() * 1000.0);
@@ -157,6 +159,19 @@ pub fn stamp(label: &str) {
 fn main() {
     let _ = START.set(std::time::Instant::now());
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let first = args.first().map_or("", |a| a);
+    // Tests and the check of an update do not write to the log of the user.
+    if !args.iter().any(|a| ["--test", "--is", "--shots"].contains(&a.as_str())) {
+        log::open(match first {
+            "--ui" => "window",
+            "--toast" => "popup",
+            "--tray" => "menu",
+            "--update" => "update",
+            "--cover" => "discord",
+            "--tidy" => "storage",
+            _ => "recorder",
+        });
+    }
     if args.iter().any(|a| a == "--test") {
         STAMPS.store(true, std::sync::atomic::Ordering::Relaxed);
         test_mode(&args);

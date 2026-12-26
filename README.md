@@ -26,7 +26,7 @@
   </picture>
 </p>
 
-The whole program is one file of about 1 MB. There is no installer and no account, and no clip gets uploaded. The last few seconds of your screen sit in memory until you press the key, and none of it is written to the disk before that, unless you choose the disk in the settings.
+The whole program is one file of 1.4 MB. There is no installer and no account, and no clip gets uploaded. The last few seconds of your screen sit in memory until you press the key, and none of it is written to the disk before that, unless you choose the disk in the settings.
 
 ## Getting started
 
@@ -91,7 +91,7 @@ If your clips fill the disk, set a "Storage limit". After each new clip, the old
 
 | | |
 |---|---|
-| Program | 1 MB |
+| Program | 1.4 MB |
 | RAM on a still screen, with an almost empty buffer | 3 MB |
 | Replay in memory (30 seconds, 1080p60, default quality) | 46 MB at most |
 | CPU with full-screen motion and sound at 1080p60 | 2.3 % of one core |
@@ -138,6 +138,14 @@ OpenClip records the sound of your PC, and some antivirus programs report that a
 <summary>What does it keep, and where?</summary><br>
 
 The last seconds of the recorded screen and the desktop sound, in memory. They are gone when you pause or quit. If you choose "On the disk" for the replay, the video goes to a temporary file that Windows deletes when OpenClip ends. A saved clip shows everything that was on the screen, including private messages.
+</details>
+
+<details>
+<summary>What is in the log?</summary><br>
+
+OpenClip writes what it does and what goes wrong to `openclip-log.txt`, next to the program. For example: a clip was saved, a sound device went away, the recorder stopped and why. At the top are the things that explain a fault: Windows version, processor, RAM, graphics card and driver, screens and settings.
+
+The names of your games and sound devices are in it. The names of your clips, your folders and your Windows user name are not. The file stays on your PC and never gets larger than about 1 MB. You can turn it off in the settings with "Log", and "Open folder" next to it shows the file.
 </details>
 
 <details>
@@ -188,7 +196,7 @@ The program is `target\release\openclip.exe`.
 
 ## Helping out
 
-What helps most right now is a report from another PC. Open an issue, say which graphics card you have, and whether the picture, sound and mouse pointer in the clip are right.
+What helps most right now is a [report from another PC](https://github.com/m0r1s/openclip/issues/new?template=pc-report.yml), also when everything works. For a fault, there is a [form too](https://github.com/m0r1s/openclip/issues/new?template=bug.yml).
 
 If you want to change the code, run `cargo test --release` before you open a pull request. If a change makes OpenClip bigger or slower, it needs a good reason and a measurement.
 

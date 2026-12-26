@@ -324,7 +324,10 @@ fn run_loop(cfg: Config, shared: Arc<Shared>) {
                 shared.state.store(STATE_STARTING, Ordering::Relaxed);
                 continue;
             }
-            Err(e) => eprintln!("recorder stopped: {e}"),
+            Err(e) => {
+                eprintln!("recorder stopped: {e}");
+                crate::log::fault(format!("The recorder stopped, last step \"{}\": {e}", crate::log::last_step().trim()));
+            }
         }
         shared.fails.fetch_add(1, Ordering::Relaxed);
         if cfg.test {
@@ -399,10 +402,14 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     for n in &enc.notes {
         println!("  {n}");
     }
+    crate::log::note(format!(
+        "Records {} with {} x {}, {:.0} Hz. Clips: {w} x {h}, {fps} fps. Encoder: {}. Conversion: {}. {}",
+        cap.target.trim_start_matches("\\\\.\\"), cap.src_w, cap.src_h, cap.hz, enc.name, cap.method(), enc.notes.join(". ")
+    ));
 
     let frames = cfg.clip_seconds as u64 * fps as u64;
     // Without a file the replay stays in RAM.
-    let store = if cfg.disk { ring::Store::new().map_err(|e| eprintln!("replay file: {e}")).ok() } else { None };
+    let store = if cfg.disk { ring::Store::new().map_err(|e| crate::log::fault(format!("The replay cannot be on the disk, so it is in RAM: {e}"))).ok() } else { None };
     let disk = store.is_some();
     let mut ring = store.map_or_else(|| ring::Ring::new(frames), |s| ring::Ring::on_disk(frames, s));
     {
@@ -446,6 +453,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             // After an error the sound starts again. The part between is silent, and all stays in sync.
             while let Err(e) = audio::run(sh2.clone(), start, desktop.as_deref(), mic.as_deref()) {
                 eprintln!("audio stopped: {e}");
+                crate::log::fault(format!("The sound stopped: {e}"));
                 for _ in 0..20 {
                     if !sh2.quit.load(Ordering::Relaxed) {
                         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -510,11 +518,16 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let (mut gone, mut pass) = (0, Instant::now());
     let mut stats_at = Instant::now();
     let mut again = false;
+    crate::log::step("recording");
     while !shared.quit.load(Ordering::Relaxed) {
         shared.beat.fetch_add(1, Ordering::Relaxed);
         let took = std::mem::replace(&mut pass, Instant::now()).elapsed().as_millis().min(300);
         let was = n;
+        let before = gone;
         gone = if cap.is_lost() { gone + took } else { 0 };
+        if before > 0 && gone == 0 {
+            crate::log::note(format!("The picture of the screen is back. The last wait was {before} ms"));
+        }
         if gone >= 5000 {
             // On the lock screen there is nothing to record. But when the user is there, a new start can help:
             // after a reset of the graphics driver the old device never works again.
@@ -589,6 +602,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         }
         if n - was > 30 * fps as u64 && film.is_some() {
             // The PC was asleep. The recording ends before that, and not with hours of a still picture.
+            crate::log::note("The PC was asleep, so the recording ended");
             shared.film.store(false, Ordering::Relaxed);
             ending.extend(film.take().map(|x| x.stop()));
         }
@@ -606,6 +620,9 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             // With repeat frames, an image is only necessary when it is new. Then no copy is necessary.
             cap.direct = fill.is_some() && !cfg.no_direct;
             println!("repeat frames: {}", if fill.is_some() { "on" } else { "off" });
+            if fill.is_none() && !cfg.no_fill {
+                crate::log::note("This encoder cannot repeat frames, so a still screen needs more work");
+            }
         }
         // A keyframe is due every `gop` frames. On a still screen it is made one time, from the last picture.
         let key_due = encoded == 0 || n.saturating_sub(key_at) >= gop as u64;
@@ -758,9 +775,16 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                         sound.len(),
                         t.elapsed().as_millis()
                         );
+                        crate::log::note(format!(
+                            "Clip saved: {:.1} s, {:.1} MB, {} sound tracks, {} ms",
+                            (frames[frames.len() - 1].index - frames[0].index + 1) as f64 / fps as f64, bytes as f64 / 1e6, sound.len(), whole.elapsed().as_millis()
+                        ));
                         done = Some(path);
                     }
-                    Err(e) => println!("save failed: {e}"),
+                    Err(e) => {
+                        println!("save failed: {e}");
+                        crate::log::fault(format!("Clip not saved, {} frames: {e}", frames.len()));
+                    }
                 }
                 let ok = done.is_some();
                 if let Some(path) = done {

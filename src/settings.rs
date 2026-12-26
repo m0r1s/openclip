@@ -187,6 +187,8 @@ pub struct Settings {
     pub discord_mb: u32,
     /// Ask GitHub for a new version, once per day.
     pub updates: bool,
+    /// Write what happens to `openclip-log.txt`. See log.rs.
+    pub log: bool,
     /// The new version that a popup told about.
     pub told: String,
     /// Games that the user added: the program and the name.
@@ -226,6 +228,7 @@ impl Default for Settings {
             column: true,
             discord_mb: 20,
             updates: true,
+            log: true,
             told: String::new(),
             games: vec![],
         }
@@ -293,6 +296,7 @@ impl Settings {
                 ("popup", _) => s.popup = flag,
                 ("sound", _) => s.sound = flag,
                 ("updates", _) => s.updates = flag,
+                ("log", _) => s.log = flag,
                 ("told", _) => s.told = v.into(),
                 // "|" is not possible in a path.
                 ("game", _) => s.games.extend(v.split_once('|').filter(|g| !g.0.is_empty() && !g.1.is_empty()).map(|g| (g.0.into(), g.1.into()))),
@@ -320,7 +324,7 @@ impl Settings {
 
     pub fn save(&self) -> std::io::Result<()> {
         let text = format!(
-            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
+            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -343,6 +347,7 @@ impl Settings {
             self.column as u32,
             self.discord_mb,
             self.updates as u32,
+            self.log as u32,
             self.told,
             self.screen,
             self.sound_device,
@@ -368,7 +373,7 @@ impl Settings {
         let mut a = self.clone();
         (a.record_vk, a.record_mods, a.limit_gb) = (new.record_vk, new.record_mods, new.limit_gb);
         (a.popup, a.sound, a.volume, a.mic_volume) = (new.popup, new.sound, new.volume, new.mic_volume);
-        (a.updates, a.told, a.sort, a.column) = (new.updates, new.told.clone(), new.sort, new.column);
+        (a.updates, a.told, a.sort, a.column, a.log) = (new.updates, new.told.clone(), new.sort, new.column, new.log);
         (a.name, a.date, a.folders, a.corner) = (new.name.clone(), new.date, new.folders, new.corner);
         (a.discord, a.screen, a.games) = (new.discord, new.screen.clone(), new.games.clone());
         // The buffer depends only on the longest clip.

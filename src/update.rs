@@ -151,7 +151,10 @@ unsafe fn ask(url: &str, step: Option<&dyn Fn(f32)>, packed: bool) -> Result<(St
 pub fn look() -> State {
     match unsafe { get(&format!("{PLACE}/latest"), None) } {
         Ok((url, _)) => newer(&url, VERSION).map_or(State::Newest, State::New),
-        Err(_) => State::Failed,
+        Err(e) => {
+            crate::log::note(format!("No answer from GitHub about updates: {e}"));
+            State::Failed
+        }
     }
 }
 
@@ -193,12 +196,26 @@ fn swap(exe: &Path, new: &Path, old: &Path) -> std::io::Result<()> {
 /// Load the version, check it and put it in the place of this program. True when it is there.
 pub fn install(version: &str, step: &dyn Fn(f32)) -> bool {
     let Some([exe, new, old]) = files() else { return false };
-    let Ok((_, data)) = (unsafe { get(&format!("{PLACE}/download/v{version}/openclip.exe"), Some(step)) }) else { return false };
-    let ok = data.starts_with(b"MZ") && std::fs::write(&new, data).is_ok() && runs(&new, version) && swap(&exe, &new, &old).is_ok();
-    if !ok {
-        let _ = std::fs::remove_file(&new);
+    let all = || -> std::result::Result<(), String> {
+        let (_, data) = unsafe { get(&format!("{PLACE}/download/v{version}/openclip.exe"), Some(step)) }.map_err(|e| format!("download: {e}"))?;
+        if !data.starts_with(b"MZ") {
+            return Err("the download is no program".into());
+        }
+        std::fs::write(&new, data).map_err(|e| format!("write the file: {e}"))?;
+        if !runs(&new, version) {
+            return Err("the new program does not start here".into());
+        }
+        swap(&exe, &new, &old).map_err(|e| format!("change the files: {e}"))
+    };
+    let done = all();
+    match &done {
+        Ok(_) => crate::log::note(format!("Updated from {VERSION} to {version}")),
+        Err(e) => {
+            let _ = std::fs::remove_file(&new);
+            crate::log::fault(format!("Update to {version} not possible, {e}"));
+        }
     }
-    ok
+    done.is_ok()
 }
 
 /// Remove the old file of an update. That works only after its last process is gone.

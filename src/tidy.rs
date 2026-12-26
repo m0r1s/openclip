@@ -52,13 +52,13 @@ pub fn run() {
     let favorites: Vec<PathBuf> = match std::fs::read_to_string(Settings::favorites_path()) {
         Ok(t) => t.lines().map(PathBuf::from).collect(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-        Err(e) => return println!("no favorites, so nothing is deleted: {e}"),
+        Err(e) => return crate::log::fault(format!("The list of favorites cannot be read, so nothing is deleted: {e}")),
     };
     let l = list(&media::scan(&s.folder), s.limit_gb, &|p| favorites.iter().any(|f| f == p));
     if !l.is_empty() {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-            println!("{} clips went to the recycle bin", media::recycle(&l, true).len());
+            crate::log::note(format!("Storage limit of {} GB: {} of {} clips went to the recycle bin", s.limit_gb, media::recycle(&l, true).len(), l.len()));
         }
     }
 }

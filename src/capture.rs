@@ -739,7 +739,8 @@ impl Capture {
                     }
                     Some(false)
                 }
-                Err(_) => {
+                Err(e) => {
+                    crate::log::note(format!("Windows gives no picture of the screen now: {e}"));
                     self.dupl = None;
                     self.desk = None;
                     self.lost_count += 1;
@@ -753,7 +754,8 @@ impl Capture {
     pub fn convert(&mut self, target: &ID3D11Texture2D) -> Result<()> {
         unsafe {
             if self.shader.is_some() {
-                if self.convert_with_shader(target).is_ok() {
+                let r = self.convert_with_shader(target);
+                if r.is_ok() {
                     if !self.keep {
                         // First the GPU command that reads the image, then the release.
                         self.release();
@@ -761,6 +763,7 @@ impl Capture {
                     return Ok(());
                 }
                 // This GPU cannot draw into NV12. Use the video processor from now on.
+                crate::log::note(format!("The shader does not work on this graphics card, the video processor takes over: {}", r.unwrap_err()));
                 self.shader = None;
                 self.keep = false;
                 // The pointer needs another format there.

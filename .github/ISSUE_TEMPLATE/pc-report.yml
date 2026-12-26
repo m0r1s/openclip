@@ -1,0 +1,55 @@
+name: Report from your PC
+description: Tell me how OpenClip runs on your PC, also when everything works.
+title: "PC report: "
+body:
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card
+      description: For a laptop with two, name both.
+      placeholder: AMD Radeon RX 7800 XT
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Windows
+      options:
+        - Windows 11
+        - Windows 10
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: OpenClip version
+      description: You find it in the settings.
+      placeholder: 0.2.0
+    validations:
+      required: true
+  - type: checkboxes
+    id: right
+    attributes:
+      label: What is right in the clip?
+      description: Save a clip, watch it, and tick what is right.
+      options:
+        - label: Picture
+        - label: Sound, and at the right time
+        - label: Mouse pointer
+        - label: No stutter
+  - type: input
+    id: screen
+    attributes:
+      label: Screen
+      description: Size, Hz, and whether HDR is on.
+      placeholder: 2560 x 1440, 144 Hz, no HDR
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: In the settings, click "Open folder" next to "Log" and drag `openclip-log.txt` into this box. It has the names of your games and sound devices, but not your clips or your user name. Version 0.2.0 and older have no log.
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: The game you played, what was wrong, or what you noticed.

@@ -1,0 +1,372 @@
+//! The log: what OpenClip does, what goes wrong, and the facts about the PC that explain a fault.
+//! It is the text file `openclip-log.txt` next to the program. Nothing sends it.
+//! Only events go in, never a line for each frame. Clip names, folders and the name of the user stay out.
+
+use crate::settings::Settings;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use windows::core::{w, Interface, PCWSTR};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
+use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+/// A larger file loses its older half.
+const MOST: usize = 1 << 20;
+/// Windows counts the RAM like this.
+const GB: f64 = (1u64 << 30) as f64;
+
+/// Off in tests, and until `open` read the settings.
+static ON: AtomicBool = AtomicBool::new(false);
+static WHO: OnceLock<&str> = OnceLock::new();
+/// The last line of this process, and how often it came.
+static LAST: Mutex<(String, u32)> = Mutex::new((String::new(), 0));
+/// The facts about the PC. Only the recorder has them, and only it makes the file smaller.
+static HEAD: Mutex<String> = Mutex::new(String::new());
+/// The last step of the start. An error of Windows does not tell where it happened.
+static STEP: Mutex<&str> = Mutex::new("");
+
+pub fn path() -> PathBuf {
+    Settings::path().with_file_name("openclip-log.txt")
+}
+
+pub fn set(on: bool) {
+    ON.store(on, Ordering::Relaxed);
+}
+
+/// At the start of each process. `who` is its name in the log.
+pub fn open(who: &'static str) {
+    let _ = WHO.set(who);
+    set(Settings::load().log);
+    // The recorder sets its own ones after this: it also starts again.
+    std::panic::set_hook(Box::new(|e| crash(&e.to_string())));
+    unsafe { SetUnhandledExceptionFilter(Some(broken)) };
+}
+
+/// Something happened.
+pub fn note(text: impl AsRef<str>) {
+    put(text.as_ref(), false)
+}
+
+/// Something went wrong. This line is on the disk itself when the call ends.
+pub fn fault(text: impl AsRef<str>) {
+    put(text.as_ref(), true)
+}
+
+pub fn step(name: &'static str) {
+    *STEP.lock().unwrap() = name;
+}
+
+pub fn last_step() -> &'static str {
+    *STEP.lock().unwrap()
+}
+
+/// Does this line go into the file? A fault that comes again every two seconds must not fill it.
+fn again(last: &mut (String, u32), text: &str) -> Option<String> {
+    if last.0 == text {
+        last.1 += 1;
+        let tens = 10u32.pow(last.1.ilog10());
+        return (last.1 >= 10 && last.1 == tens).then(|| format!("The same, {} times now", last.1));
+    }
+    let was = std::mem::replace(last, (text.to_string(), 1));
+    Some(if was.1 > 1 { format!("(The line before came {} times)\r\n{text}", was.1) } else { text.to_string() })
+}
+
+fn put(text: &str, bad: bool) {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The lock also keeps the lines of the threads in order.
+    let mut last = LAST.lock().unwrap();
+    if let Some(t) = again(&mut last, &text) {
+        let lines: String = t.lines().map(|l| line(l, bad)).collect();
+        let head = HEAD.lock().unwrap();
+        append(&path(), &lines, bad, &head);
+    }
+}
+
+fn line(text: &str, bad: bool) -> String {
+    let t = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}  {:<8}  {}{}\r\n",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
+        WHO.get().unwrap_or(&""),
+        if bad { "FAULT: " } else { "" },
+        private(text)
+    )
+}
+
+/// Other processes write to the same file. Windows puts each of these writes at the end.
+/// An error has no place to go: the folder cannot be written.
+fn append(path: &Path, text: &str, sure: bool, head: &str) {
+    let Ok(mut f) = std::fs::File::options().append(true).create(true).open(path) else { return };
+    let _ = f.write_all(text.as_bytes());
+    if sure {
+        let _ = f.sync_data();
+    }
+    let long = !head.is_empty() && f.metadata().map_or(false, |m| m.len() > MOST as u64);
+    drop(f);
+    if long {
+        if let Ok(all) = std::fs::read(path) {
+            let _ = crate::settings::write_whole(path, &newer(&all, head));
+        }
+    }
+}
+
+/// The facts about the PC, then the newer half.
+fn newer(all: &[u8], head: &str) -> String {
+    let from = all.len().saturating_sub(MOST / 2);
+    let from = all[from..].iter().position(|b| *b == b'\n').map_or(from, |i| from + i + 1);
+    format!("{head}(Older lines are gone, so the file stays small)\r\n\r\n{}", String::from_utf8_lossy(&all[from..]))
+}
+
+/// Users put this file on a public page. The name of their Windows account does not belong there.
+fn private(text: &str) -> String {
+    static ME: OnceLock<(String, String)> = OnceLock::new();
+    let (home, name) = ME.get_or_init(|| {
+        let of = |k: &str| std::env::var(k).unwrap_or_default();
+        (of("USERPROFILE"), of("USERNAME"))
+    });
+    hide(&hide(text, home, "%USERPROFILE%"), name, "<user>")
+}
+
+/// Replaces `what` where it is a whole word. Upper and lower case are the same.
+fn hide(text: &str, what: &str, with: &str) -> String {
+    let (t, w): (Vec<char>, Vec<char>) = (text.chars().collect(), what.chars().collect());
+    if w.len() < 2 {
+        return text.to_string();
+    }
+    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    let (mut out, mut i) = (String::new(), 0);
+    while i < t.len() {
+        let end = i + w.len();
+        let here = end <= t.len() && t[i..end].iter().zip(&w).all(|(a, b)| same(*a, *b));
+        let whole = (i == 0 || !t[i - 1].is_alphanumeric()) && t.get(end).map_or(true, |c| !c.is_alphanumeric());
+        if here && whole {
+            out.push_str(with);
+            i = end;
+        } else {
+            out.push(t[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- a crash
+
+/// The process ends now. Another thread can hold a lock for ever, so this takes none.
+pub fn crash(text: &str) {
+    if ON.load(Ordering::Relaxed) {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        append(&path(), &line(&format!("Crash: {text}"), true), true, "");
+    }
+}
+
+/// A crash outside of our code, for example in the graphics driver: the code, and the file that it happened in.
+pub unsafe fn crash_in(e: *const EXCEPTION_POINTERS) {
+    let Some(r) = e.as_ref().and_then(|e| e.ExceptionRecord.as_ref()) else { return crash("unknown") };
+    let mut m = HMODULE::default();
+    let from = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    let mut name = [0u16; 512];
+    let n = match GetModuleHandleExW(from, PCWSTR(r.ExceptionAddress as *const u16), &mut m) {
+        Ok(_) => GetModuleFileNameW(m, &mut name) as usize,
+        Err(_) => 0,
+    };
+    let name = String::from_utf16_lossy(&name[..n]);
+    let name = name.rsplit('\\').next().filter(|n| !n.is_empty()).unwrap_or("an unknown place");
+    crash(&format!("{:#010x} in {name} at {:#x}", r.ExceptionCode.0, (r.ExceptionAddress as usize).wrapping_sub(m.0 as usize)));
+}
+
+unsafe extern "system" fn broken(e: *const EXCEPTION_POINTERS) -> i32 {
+    crash_in(e);
+    0 // Windows goes on as without this.
+}
+
+// ---------------------------------------------------------------- the facts
+
+/// The recorder starts, or the user turned the log on: the facts about the PC and the settings.
+/// In a thread, because the start of the recording must not wait for it.
+pub fn begin(why: &str, s: &Settings) {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut first = format!("OpenClip {}\r\n", crate::update::VERSION);
+    let (why, s) = (why.to_string(), s.clone());
+    std::thread::spawn(move || {
+        for l in unsafe { pc() } {
+            first.push_str(&format!("  {}\r\n", private(&l)));
+        }
+        for (k, v) in facts(&s) {
+            first.push_str(&format!("  {k}: {v}\r\n"));
+        }
+        if let Some(b) = crate::media::free_space(&s.folder) {
+            first.push_str(&format!("  Free space for clips: {:.0} GB\r\n", b as f64 / 1e9));
+        }
+        *HEAD.lock().unwrap() = first.clone();
+        let _order = LAST.lock().unwrap();
+        append(&path(), &format!("\r\n{}{first}\r\n", line(&why, false)), false, &first);
+    });
+}
+
+/// The settings that can explain a fault. No folder, and no own text for the clip names.
+fn facts(s: &Settings) -> Vec<(&'static str, String)> {
+    let on = |b: bool| if b { "on" } else { "off" }.to_string();
+    let own = |t: &str| if t.is_empty() { "automatic" } else { "chosen by the user" };
+    vec![
+        ("Keys", s.keys().iter().map(|k| format!("{} {} s", k.name(), k.seconds)).collect::<Vec<_>>().join(", ")),
+        ("Recording key", s.record().map_or("none".into(), |k| k.name())),
+        ("Video", format!("{}, {} fps, quality {}", if s.height == 0 { "size of the screen".into() } else { format!("{} lines", s.height) }, s.fps, s.quality)),
+        ("Recorded screen", own(&s.screen).into()),
+        ("Replay", if s.disk { "on the disk" } else { "in RAM" }.into()),
+        ("Desktop sound", if s.desktop_audio { format!("on, device {}", own(&s.sound_device)) } else { on(false) }),
+        ("Microphone", if s.mic { format!("on, device {}, {} %", own(&s.mic_device), s.mic_volume) } else { on(false) }),
+        ("Storage limit", if s.limit_gb == 0 { on(false) } else { format!("{} GB", s.limit_gb) }),
+        ("Popup, sound, folders for games", [s.popup, s.sound, s.folders].map(on).join(", ")),
+        ("Discord status, updates", [s.discord, s.updates].map(on).join(", ")),
+    ]
+}
+
+/// What the user changed in the settings.
+pub fn changes(old: &Settings, new: &Settings) {
+    for ((k, a), (_, b)) in facts(old).into_iter().zip(facts(new)) {
+        if a != b {
+            note(format!("Setting changed. {k}: {b} (before: {a})"));
+        }
+    }
+}
+
+unsafe fn registry(key: PCWSTR, name: PCWSTR) -> Option<String> {
+    let mut b = [0u16; 256];
+    let mut n = std::mem::size_of_val(&b) as u32;
+    let mut kind = REG_VALUE_TYPE::default();
+    RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_SZ | RRF_RT_REG_DWORD, Some(&mut kind), Some(b.as_mut_ptr() as *mut _), Some(&mut n)).ok().ok()?;
+    Some(if kind == REG_DWORD { (b[0] as u32 | (b[1] as u32) << 16).to_string() } else { utf16(&b) })
+}
+
+fn utf16(b: &[u16]) -> String {
+    String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]).trim().to_string()
+}
+
+unsafe fn pc() -> Vec<String> {
+    let mut out = vec![];
+    let win = |n: PCWSTR| registry(w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), n).unwrap_or("?".into());
+    let build = win(w!("CurrentBuild"));
+    // Windows 11 still calls itself "Windows 10" there.
+    let name = if build.parse::<u32>().map_or(false, |b| b >= 22000) { 11 } else { 10 };
+    out.push(format!("Windows {name}, version {}, build {build}.{}", win(w!("DisplayVersion")), win(w!("UBR"))));
+    let cpu = registry(w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"), w!("ProcessorNameString"));
+    out.push(format!("Processor: {}, {} threads", cpu.unwrap_or("?".into()), std::thread::available_parallelism().map_or(0, |n| n.get())));
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    if GlobalMemoryStatusEx(&mut m).is_ok() {
+        out.push(format!("RAM: {:.1} GB, {:.1} GB free", m.ullTotalPhys as f64 / GB, m.ullAvailPhys as f64 / GB));
+    }
+    let screens = crate::screens::list();
+    let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else { return out };
+    for a in (0..).map_while(|i| f.EnumAdapters1(i).ok()) {
+        let Ok(d) = a.GetDesc1() else { continue };
+        // The slow card inside of Windows is there on each PC.
+        if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            continue;
+        }
+        let driver = a.CheckInterfaceSupport(&IDXGIDevice::IID).map_or("?".into(), |v| {
+            [48, 32, 16, 0].map(|s| (v >> s & 0xffff).to_string()).join(".")
+        });
+        out.push(format!("Graphics card: {}, driver {driver}, {:.1} GB", utf16(&d.Description), d.DedicatedVideoMemory as f64 / GB));
+        for o in (0..).map_while(|i| a.EnumOutputs(i).ok()) {
+            let Ok(d) = o.GetDesc() else { continue };
+            let name = utf16(&d.DeviceName);
+            let r = d.DesktopCoordinates;
+            let hz = screens.iter().find(|s| s.name == name).map_or("?".into(), |s| s.hz.to_string());
+            let hdr = o.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()).map_or("?", |d| if d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 { "on" } else { "off" });
+            let number = name.trim_start_matches(|c: char| !c.is_ascii_digit());
+            let turned = if d.Rotation.0 > 1 { ", turned" } else { "" };
+            out.push(format!("  Screen {number}: {} x {}, {hz} Hz, HDR {hdr}{turned}", r.right - r.left, r.bottom - r.top));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_same_line_again() {
+        let mut last = Default::default();
+        let mut got = vec![];
+        for _ in 0..250 {
+            got.extend(again(&mut last, "a"));
+        }
+        assert_eq!(got, ["a", "The same, 10 times now", "The same, 100 times now"]);
+        assert_eq!(again(&mut last, "b").unwrap(), "(The line before came 250 times)\r\nb");
+        assert_eq!(again(&mut last, "c").unwrap(), "c");
+    }
+
+    #[test]
+    fn no_user_name() {
+        let h = |t: &str| hide(&hide(t, "C:\\Users\\Zoë", "%USERPROFILE%"), "Zoë", "<user>");
+        assert_eq!(h("not found: c:\\users\\zoË\\Videos\\x"), "not found: %USERPROFILE%\\Videos\\x");
+        assert_eq!(h("Headset (ZOË's AirPods)"), "Headset (<user>'s AirPods)");
+        // Part of another word, and nothing to hide.
+        assert_eq!(h("Zoëy C:\\Users\\Zoëy"), "Zoëy C:\\Users\\Zoëy");
+        assert_eq!(hide("abc", "", "x"), "abc");
+        assert_eq!(hide("", "ab", "x"), "");
+    }
+
+    #[test]
+    fn stays_small() {
+        let p = std::env::temp_dir().join(format!("openclip-log-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let mut most = 0;
+        for i in 0..30_000 {
+            append(&p, &format!("line {i} {}\r\n", "x".repeat(50)), false, "the pc\r\n");
+            most = most.max(std::fs::metadata(&p).unwrap().len());
+        }
+        let t = std::fs::read_to_string(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert!(most < MOST as u64 + 1000 && t.len() > MOST / 4, "{most} {}", t.len());
+        assert!(t.starts_with("the pc\r\n(Older lines") && t.ends_with("x\r\n") && t.contains("line 29999 "));
+        // No line is cut, and none is missing in the part that is left.
+        let nr: Vec<u32> = t.lines().filter_map(|l| l.strip_prefix("line ")?.split(' ').next()?.parse().ok()).collect();
+        assert!(nr.windows(2).all(|w| w[0] + 1 == w[1]));
+        assert_eq!(t.lines().filter(|l| l.starts_with("line ")).count() + 3, t.lines().count());
+    }
+
+    /// Several processes write at one time. Here these are threads with their own files.
+    #[test]
+    fn writers_at_one_time() {
+        let p = std::env::temp_dir().join(format!("openclip-log-many-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        std::thread::scope(|s| {
+            for n in 0..4 {
+                let p = &p;
+                s.spawn(move || (0..200).for_each(|i| append(p, &format!("{n} {i} end\r\n"), false, "")));
+            }
+        });
+        let t = std::fs::read_to_string(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(t.lines().filter(|l| l.ends_with(" end") && l.split(' ').count() == 3).count(), 800);
+    }
+
+    #[test]
+    fn settings_have_no_folder() {
+        let s = Settings { folder: "D:\\secret".into(), name: "secret {game}".into(), screen: "secret".into(), mic: true, mic_device: "secret".into(), ..Default::default() };
+        let t: String = facts(&s).into_iter().map(|f| format!("{}: {}\n", f.0, f.1)).collect();
+        assert!(!t.contains("secret") && t.contains("F8 30 s"), "{t}");
+    }
+
+    #[test]
+    #[ignore]
+    fn this_pc() {
+        let t = std::time::Instant::now();
+        let l = unsafe { pc() };
+        println!("{}\n{:.1} ms", l.join("\n"), t.elapsed().as_secs_f64() * 1e3);
+    }
+}

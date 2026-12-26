@@ -293,6 +293,11 @@ fn open_device(flow: EDataFlow, want: &str) -> Result<Opened> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let r = open_device_inner(flow, want);
+        let what = if flow == eRender { "Desktop sound" } else { "Microphone" };
+        match &r {
+            Ok(o) => crate::log::note(format!("{what}: {}", devices(flow == eCapture).into_iter().find(|d| d.0 == o.2).map_or("unknown device".into(), |d| d.1))),
+            Err(e) => crate::log::note(format!("{what}: no device works now: {e}")),
+        }
         CoUninitialize();
         r
     }
@@ -545,6 +550,7 @@ impl Pump {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             if let Err(e) = Pump::run(pid, &waiting, &quit, &state) {
                 println!("voice chat track: {e}");
+                crate::log::note(format!("Voice chat has no track of its own: {e}"));
             }
             state.store(2, Ordering::Relaxed);
             CoUninitialize();
@@ -908,6 +914,7 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
                 mark(2);
                 if s.poll(&mut lanes[*lane], probe.as_mut().filter(|_| *lane == 0).map(|p| &mut p[2]), &to_pos, now_100ns, &sh).is_err() {
                     // The device is gone (unplugged, asleep). The mixer continues with silence.
+                    crate::log::note(if s.flow == eRender { "Desktop sound: the device is gone" } else { "Microphone: the device is gone" });
                     s.client = None;
                     s.check_at = 0;
                 }
@@ -928,6 +935,7 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
                     let sum: Vec<i16> = game.iter().zip(&voice).map(|(a, b)| a.saturating_add(*b)).collect();
                     if let Some(l) = lag(&device, &sum) {
                         println!("voice chat gets its own track, time stamps {l} samples late");
+                        crate::log::note(format!("Voice chat gets its own track, time stamps {l} samples late"));
                         // The test sound does not count.
                         println!("before the change: late {}, jumps {}", sh.late.swap(0, Ordering::Relaxed), sh.resyncs.swap(0, Ordering::Relaxed));
                         // From now on the pump has the sound of the game.

@@ -277,6 +277,8 @@ enum Act {
     Autostart,
     /// Ask for a new version once per day.
     Updates,
+    Log,
+    LogFolder,
     /// Ask now.
     Look,
     /// Load the new version and start again.
@@ -849,12 +851,20 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, hwnd: isize, wanted: Arc<Atom
                             last.set(x);
                             tell(Done::Step(x));
                         }
-                    }).ok();
-                    Done::Shared(p, new)
+                    });
+                    match &new {
+                        Ok(_) => crate::log::note(format!("Copy for Discord made: {:.1} s, up to {mb} MB", b - a)),
+                        Err(e) => crate::log::fault(format!("No copy for Discord: {e}")),
+                    }
+                    Done::Shared(p, new.ok())
                 }
                 Job::Cut(p, a, b, how, over) => {
-                    let new = media::trim(&p, a, b, &how, over).ok();
-                    Done::Cut(p, new, over)
+                    let new = media::trim(&p, a, b, &how, over);
+                    match &new {
+                        Ok(_) => crate::log::note(format!("Cut saved: {:.1} s, {}", b - a, if over { "over the old clip" } else { "as a new clip" })),
+                        Err(e) => crate::log::fault(format!("Cut not saved: {e}")),
+                    }
+                    Done::Cut(p, new.ok(), over)
                 }
             };
             if !tell(d) {
@@ -3270,7 +3280,7 @@ impl Ui {
             (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::HEADSET, "Sound device"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
             (1, "Clips", &[(icons::TAG, "Clip names"), (icons::CURSOR_TEXT, "Text"), (icons::CALENDAR, "Date"), (icons::EYE, "Example"), (icons::FOLDER, "Folder"), (icons::DEVICE_GAMEPAD_2, "A folder for each game"), (icons::BRAND_DISCORD, "Discord limit"), (icons::CHART_BAR, "Used space"), (icons::DATABASE, "Storage limit")]),
             (1, "Games", &[(icons::DEVICE_GAMEPAD_2, "Games")]),
-            (1, "Program", &[(icons::POWER, "Start with Windows"), (icons::BRAND_DISCORD, "Discord status"), (icons::REFRESH, "Look for updates"), (icons::DOWNLOAD, "Version"), (icons::CHART_BAR, "Technical values")]),
+            (1, "Program", &[(icons::POWER, "Start with Windows"), (icons::BRAND_DISCORD, "Discord status"), (icons::REFRESH, "Look for updates"), (icons::DOWNLOAD, "Version"), (icons::CHART_BAR, "Technical values"), (icons::FILE_TEXT, "Log")]),
         ];
         for (n, (col, head, g)) in groups.into_iter().enumerate() {
             let col = if two { col } else { 0 };
@@ -3460,6 +3470,11 @@ impl Ui {
                     "Sound" => self.switch(c, right, cy, s.sound, Act::Sound),
                     "Start with Windows" => self.switch(c, right, cy, self.autostart, Act::Autostart),
                     "Look for updates" => self.switch(c, right, cy, s.updates, Act::Updates),
+                    "Log" => {
+                        self.switch(c, right, cy, s.log, Act::Log);
+                        let bw = c.g.text_width("Open folder", 13.0, true) + 28.0;
+                        self.button(c, r(right - 56.0 - bw, cy, bw, 32.0), None, "Open folder", Act::LogFolder, false);
+                    }
                     "Version" => {
                         use update::State::*;
                         let now = update::VERSION;
@@ -3556,6 +3571,7 @@ impl Ui {
 
     /// Something did not work. All errors are red.
     fn fail(&mut self, t: &str) {
+        crate::log::note(format!("The window shows: {t}"));
         self.note = Some((t.into(), Instant::now(), true));
     }
 
@@ -4727,6 +4743,15 @@ impl Ui {
             Act::Popup => n.popup = !n.popup,
             Act::Sound => n.sound = !n.sound,
             Act::Updates => n.updates = !n.updates,
+            Act::Log => {
+                n.log = !n.log;
+                crate::log::set(n.log);
+            }
+            Act::LogFolder => {
+                // Before the first line there is no file. The settings are in the same folder.
+                let p = crate::log::path();
+                media::show_in_folder(&if p.exists() { p } else { Settings::path() });
+            }
             Act::Look => self.look_for_update(),
             Act::Update => {
                 // The program starts again after an update. That must not end a clip in the middle.
@@ -5622,7 +5647,7 @@ pub fn shots(out: &Path, clips: &Path) {
         ui.s.games.clear();
         ui.s.folder = folder;
         ui.s.screen = "2".into();
-        snap(&mut ui, "09-settings-min-width.png", MIN.0, 1150.0);
+        snap(&mut ui, "09-settings-min-width.png", MIN.0, 1340.0);
         ui.s.screen = String::new();
         let b = ui.device_at[0];
         ui.menu = Some((b.right() - DEVICE_W, b.bottom() + 4.0, Menu::Devices(false)));

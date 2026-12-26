@@ -1,0 +1,46 @@
+name: Something is wrong
+description: A clip is broken, OpenClip does not record, or the window does something strange.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Also say what you did before, and what you expected.
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card
+      description: For a laptop with two, name both.
+      placeholder: NVIDIA GeForce RTX 4060 Ti
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Windows
+      options:
+        - Windows 11
+        - Windows 10
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: OpenClip version
+      description: You find it in the settings.
+      placeholder: 0.2.0
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: In the settings, click "Open folder" next to "Log" and drag `openclip-log.txt` into this box. It has the names of your games and sound devices, but not your clips or your user name. Version 0.2.0 and older have no log.
+  - type: textarea
+    id: more
+    attributes:
+      label: Pictures or a clip
+      description: This page is public, so check that they show nothing private.
