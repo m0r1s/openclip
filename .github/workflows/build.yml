@@ -18,7 +18,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test
         # dev_adapter measures the speed of a real graphics card. This computer has none.
-        run: cargo test --release --locked -- --skip dev_adapter
+        # The failed tests show up on the page of the run. The full log needs a GitHub account.
+        shell: bash
+        run: |
+          cargo test --release --locked -- --skip dev_adapter 2>&1 | tee test.txt && exit
+          grep -A6 -E "panicked at|^error|SIG|exit code" test.txt | head -60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' | sed 's/^/::error title=Test::/'
+          echo; exit 1
       - name: Build
         run: cargo build --release --locked
       - name: Check that the program needs no other files
