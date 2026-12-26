@@ -764,6 +764,20 @@ fn short_name(game: &str) -> String {
     game.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).map(|w| if w.bytes().all(|b| b.is_ascii_digit()) { w.to_string() } else { w[..w.chars().next().unwrap().len_utf8()].to_lowercase() }).collect()
 }
 
+/// Copies length and game from the last scan. Gives back the clips that are new, or that were not complete then:
+/// these need a new thumbnail. With an index, because a search in a list of 1000 clips stops the window for 50 ms.
+fn keep_known<'a>(new: &'a mut [Clip], old: &[Clip]) -> Vec<&'a mut Clip> {
+    let old: HashMap<&Path, &Clip> = old.iter().map(|c| (c.path.as_path(), c)).collect();
+    let mut other = vec![];
+    for c in new {
+        match old.get(c.path.as_path()) {
+            Some(o) if o.bytes == c.bytes => (c.len, c.game) = (o.len, o.game.clone()),
+            _ => other.push(c),
+        }
+    }
+    other
+}
+
 pub fn open_window(args: &[String]) {
     if let Ok(exe) = crate::app::exe() {
         let _ = std::process::Command::new(exe).args(args).spawn();
@@ -3939,16 +3953,14 @@ impl Ui {
     }
 
     fn rescan(&mut self) {
-        let mut v = media::scan(&self.s.folder);
-        for c in &mut v {
-            match self.clips.iter().find(|o| o.path == c.path) {
-                Some(o) if o.bytes == c.bytes => (c.len, c.game) = (o.len, o.game.clone()),
-                // New, or it was not complete at the last look: load the thumbnail again.
-                _ => {
-                    self.asked.remove(&c.path);
-                    c.game = games::of(&c.path, &self.s.folder);
-                }
-            }
+        self.take_clips(media::scan(&self.s.folder));
+    }
+
+    /// The result of a scan. Clips that were there before keep what the window knows about them.
+    fn take_clips(&mut self, mut v: Vec<Clip>) {
+        for c in keep_known(&mut v, &self.clips) {
+            self.asked.remove(&c.path);
+            c.game = games::of(&c.path, &self.s.folder);
         }
         self.clips = v;
     }
@@ -4003,7 +4015,7 @@ impl Ui {
                     (self.asked_save, self.saved) = (None, Some((true, Instant::now())));
                 }
             }
-            self.rescan();
+            self.take_clips(new);
         }
         if self.asked_save.map_or(false, |t| t.elapsed().as_secs() > 15) {
             (self.asked_save, self.saved) = (None, Some((false, Instant::now())));
@@ -5975,6 +5987,29 @@ mod tests {
         assert!(disk(&here, u64::MAX) == Some(Pill::DiskFull));
         let gone = ('E'..='Z').map(|c| PathBuf::from(format!("{c}:\\"))).find(|p| !p.exists()).unwrap();
         assert!(disk(&gone.join("Clips"), 1) == Some(Pill::NoFolder));
+    }
+
+    #[test]
+    fn known_clips_stay_known() {
+        let clip = |n: usize, bytes, len, game: Option<&str>| Clip {
+            path: format!("C:\\Clips\\Rocket League 2026-12-26 {n:05}.mp4").into(),
+            time: std::time::SystemTime::UNIX_EPOCH,
+            bytes,
+            len,
+            game: game.map(|g| g.into()),
+        };
+        let old: Vec<Clip> = (0..5000).map(|n| clip(n, n as u64, Some(n as f64), Some("Game"))).collect();
+        // 0 is gone, 7 has another size, 5000 is new.
+        let mut new: Vec<Clip> = (1..=5000).rev().map(|n| clip(n, if n == 7 { 1 } else { n as u64 }, None, None)).collect();
+        let t = Instant::now();
+        let other: Vec<PathBuf> = keep_known(&mut new, &old).iter().map(|c| c.path.clone()).collect();
+        println!("5000 clips: {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(other, [clip(5000, 0, None, None).path, clip(7, 0, None, None).path]);
+        for (i, c) in new.iter().enumerate() {
+            let n = 5000 - i;
+            let known = n != 5000 && n != 7;
+            assert_eq!((c.len, c.game.is_some()), (known.then_some(n as f64), known), "{n}");
+        }
     }
 
     /// Time for one picture in each view, in a hidden window. Uses the same folder as `click_through`.
