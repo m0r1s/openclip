@@ -178,7 +178,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let first = args.first().map_or("", |a| a);
     // Tests and the check of an update do not write to the log of the user.
-    if !args.iter().any(|a| ["--test", "--is", "--shots"].contains(&a.as_str())) {
+    if !args.iter().any(|a| ["--test", "--is"].contains(&a.as_str())) {
         log::open(match first {
             "--ui" => "window",
             "--toast" => "popup",
@@ -208,9 +208,6 @@ fn main() {
         tidy::run();
     } else if args.first().map_or(false, |a| a == "--tray") {
         tray::run();
-    } else if args.first().map_or(false, |a| a == "--shots") && args.len() == 3 {
-        // Development: draw all views to PNG files, without a window. `--shots <output> <clips>`
-        ui::shots(&PathBuf::from(&args[1]), &PathBuf::from(&args[2]));
     } else {
         app::run(args.iter().any(|a| a == "--again"), args.iter().any(|a| a == "--paused"));
     }

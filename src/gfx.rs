@@ -3,9 +3,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use windows::core::{w, Interface, Result, PCWSTR};
+use windows::core::{w, Interface, Result};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{GENERIC_WRITE, HWND};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -253,10 +253,11 @@ impl Gfx {
         Ok((px, w as usize))
     }
 
+    #[cfg(test)]
     pub unsafe fn save_png(&self, bmp: &IWICBitmap, path: &std::path::Path) -> Result<()> {
-        let name: Vec<u16> = path.display().to_string().encode_utf16().chain([0]).collect();
+        use windows::{core::HSTRING, Win32::Foundation::GENERIC_WRITE};
         let stream = self.wic.CreateStream()?;
-        stream.InitializeFromFilename(PCWSTR(name.as_ptr()), GENERIC_WRITE.0)?;
+        stream.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)?;
         let enc = self.wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
         enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
         let mut frame = None;
@@ -409,6 +410,7 @@ impl Canvas<'_> {
     }
 
     /// Move the zero point of all drawing.
+    #[cfg(test)]
     pub unsafe fn set_origin(&self, x: f32, y: f32) {
         self.place((x, y, 1.0));
     }

@@ -14,7 +14,7 @@ use crate::gfx::*;
 use crate::media::{self, Binned, Clip, Player};
 use crate::motion::Motion;
 use crate::settings::{self, Settings};
-use crate::{games, icons, screens, toast, tidy, update};
+use crate::{games, icons, screens, tidy, update};
 use std::cell::Cell;
 use std::hash::Hash;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -2570,6 +2570,7 @@ impl Ui {
         Part { id: self.piece_nr, a, b }
     }
 
+    #[cfg(test)]
     fn set_pieces(&mut self, list: &[(f64, f64)]) {
         self.pieces = list.iter().map(|p| self.piece(p.0, p.1)).collect();
     }
@@ -6114,13 +6115,15 @@ unsafe fn create() -> Option<HWND> {
 // ---------------------------------------------------------------- pictures for review
 
 /// Screens and sound devices for the pictures, not the ones of this PC.
+#[cfg(test)]
 fn samples(ui: &mut Ui) {
     ui.screens = [(1, 0, "XG27AQ"), (2, -1920, "DELL P2419H"), (3, 2560, "")].iter().map(|(n, x, m)| screens::Screen { name: format!("\\\\.\\DISPLAY{n}"), id: n.to_string(), model: m.to_string(), at: (*x, if *n == 1 { 0 } else { 200 }, if *n == 1 { 2560 } else { 1920 }, if *n == 1 { 1440 } else { 1080 }), hz: 60 }).collect();
     ui.devices = Some([vec![("a".into(), "Speakers (USB Audio)".into()), ("b".into(), "Headphones (Wireless Headset with a long name)".into())], vec![("m".into(), "Microphone (USB Audio)".into())]]);
 }
 
 /// Draw each view to a PNG file with the same code as the window. No window opens.
-pub fn shots(out: &Path, clips: &Path) {
+#[cfg(test)]
+fn shots(out: &Path, clips: &Path) {
     unsafe {
         start_media();
         let _ = std::fs::create_dir_all(out);
@@ -6401,7 +6404,7 @@ pub fn shots(out: &Path, clips: &Path) {
         s.rt.BeginDraw();
         c.clear(C(0x3d4a55, 1.0));
         c.fill_v(r(0.0, 0.0, pw, ph), 0.0, C(0x8496a3, 1.0), C(0x28323a, 1.0));
-        use toast::{Kind, Toast};
+        use crate::toast::{Kind, Toast};
         let img = ui.imgs.get(&first).cloned();
         for (i, kind) in [Kind::Saved, Kind::Ready, Kind::Failed, Kind::NoGame, Kind::Hotkey, Kind::Stopped, Kind::Again, Kind::Update, Kind::Filming, Kind::Filmed, Kind::FilmFull, Kind::FilmFailed, Kind::FilmKept].into_iter().enumerate() {
             let t = Toast { kind, img: img.clone(), len: Some(30.0), hotkey: "F8".into(), keys: "F8 30 s, F9 2 min".into(), record: Some("Ctrl+F8".into()) };
@@ -6416,6 +6419,7 @@ pub fn shots(out: &Path, clips: &Path) {
 }
 
 /// Six moments of three movements: sort, open a clip, open the menu.
+#[cfg(test)]
 unsafe fn motion_strip(ui: &mut Ui, out: &Path, clip: &Path) {
     let g = &*(&ui.g as *const Gfx);
     let (w, h, k) = (900.0, 560.0, 0.5);
@@ -6907,8 +6911,6 @@ mod tests {
 
     thread_local!(static STEP: Cell<f32> = const { Cell::new(0.0) });
 
-    /// Click through the whole program in a hidden window. Set OPENCLIP_TEST_CLIPS to a folder
-    /// with copies of clips: the test cuts and renames files in it.
     /// The pictures of all views, from the test program: this needs no release build.
     #[test]
     #[ignore]
@@ -7678,6 +7680,8 @@ mod tests {
         }
     }
 
+    /// Click through the whole program in a hidden window. Set OPENCLIP_TEST_CLIPS to a folder
+    /// with copies of clips: the test cuts and renames files in it.
     #[test]
     #[ignore]
     fn click_through() {
