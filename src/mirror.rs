@@ -66,6 +66,8 @@ pub struct Mirror {
     /// When it got this game or this size, and if it gave a picture since then.
     pub since: Instant,
     pub works: bool,
+    /// The newest picture came during `SETTLE`. When no other one follows, it is the right one.
+    early: bool,
     device: IDirect3DDevice,
     /// None: Windows does not know our window yet.
     tape: Option<Tape>,
@@ -87,7 +89,8 @@ pub fn alike(a: (i32, i32), b: (i32, i32)) -> bool {
     (p - q).abs() * 8 < p.max(q)
 }
 
-/// After a change, the next pictures can still show the old game, or nothing.
+/// After a change, the next pictures can still show the old game, or nothing. But when all screens stand still, there is
+/// only one picture, and it comes in this time.
 const SETTLE: Duration = Duration::from_millis(50);
 
 impl Mirror {
@@ -100,7 +103,7 @@ impl Mirror {
         let pane = Pane(CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("OpenClip"), WS_POPUP, x, 0, room.0, room.1, None, None, None, None)?);
         let _ = ShowWindow(pane.0, SW_SHOWNOACTIVATE);
         let device = CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?.cast()?;
-        Ok(Mirror { game: 0, size: (0, 0), room, since: Instant::now(), works: false, device, tape: None, asked: None, thumb: 0, pane })
+        Ok(Mirror { game: 0, size: (0, 0), room, since: Instant::now(), works: false, early: false, device, tape: None, asked: None, thumb: 0, pane })
     }
 
     /// From now on show this game, with this size.
@@ -110,7 +113,7 @@ impl Mirror {
         if self.game != game && self.thumb != 0 {
             let _ = DwmUnregisterThumbnail(std::mem::take(&mut self.thumb));
         }
-        (self.game, self.size, self.since, self.works) = (game, size, Instant::now(), false);
+        (self.game, self.size, self.since, self.works, self.early) = (game, size, Instant::now(), false, false);
         if self.thumb == 0 {
             self.thumb = DwmRegisterThumbnail(self.pane.0, HWND(game as *mut _))?;
         }
@@ -134,7 +137,7 @@ impl Mirror {
         if self.thumb != 0 {
             let _ = DwmUnregisterThumbnail(std::mem::take(&mut self.thumb));
         }
-        (self.game, self.size, self.works) = (0, (0, 0), false);
+        (self.game, self.size, self.works, self.early) = (0, (0, 0), false, false);
     }
 
     /// Fit the game into its place in the picture. Windows does this one time, and does not do it again when the game gets
@@ -184,19 +187,21 @@ impl Mirror {
         self.live();
         let old = self.since.elapsed() < SETTLE;
         let tape = self.tape.as_mut()?;
-        let mut new = None;
+        let mut got = std::mem::take(&mut self.early);
         // Two is all that there can be.
         for _ in 0..2 {
             let Ok(f) = tape.pool.TryGetNextFrame() else { break };
-            if old {
-                let _ = f.Close();
-                continue;
-            }
-            new = f.Surface().and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>()).and_then(|s| s.GetInterface()).ok();
+            got = true;
             if let Some(last) = tape.frame.replace(f) {
                 let _ = last.Close();
             }
         }
+        if old {
+            self.early = got;
+            return None;
+        }
+        let f = tape.frame.as_ref().filter(|_| got)?;
+        let new = f.Surface().and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>()).and_then(|s| s.GetInterface()).ok();
         self.works |= new.is_some();
         new
     }
