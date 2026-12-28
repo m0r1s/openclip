@@ -255,12 +255,20 @@ pub struct Capture {
     exclusive: (bool, Option<Instant>),
     /// The game window, its size, and since when.
     shown: (isize, (i32, i32), Instant),
+    /// How many of `FIT_AGAIN` are done.
+    fits: usize,
+    /// The game and the size in the last line of the log.
+    told: (isize, (i32, i32)),
     /// The mouse pointer that `cur_tex` shows, and its hot spot.
     cursor: (isize, (i32, i32)),
 }
 
 /// After a fault of the mirror, record the screen for this many seconds. Each more fault makes it four times longer.
 const NO_MIRROR: u64 = 30;
+
+/// When a window gets or loses its title bar, Windows can fit the game with the old frame for a moment (seen: 1 % too
+/// small, until the next change). So it does it again, this many ms after the last change.
+const FIT_AGAIN: [u64; 4] = [100, 400, 1000, 3000];
 
 impl Capture {
     /// `height` is the output height. 0 = the height of the screen.
@@ -348,6 +356,8 @@ impl Capture {
                 faults: 0,
                 exclusive: (false, None),
                 shown: (0, (0, 0), Instant::now()),
+                fits: 0,
+                told: (0, (0, 0)),
                 cursor: (0, (0, 0)),
             };
             c.open()?;
@@ -747,6 +757,7 @@ impl Capture {
         if self.exclusive.0 || self.screen_until.is_some_and(|t| now < t) {
             if self.mirrored {
                 crate::log::note("Records the screen and cuts out the game");
+                self.told = (0, (0, 0));
                 (self.mirror, self.mirrored, self.hidden) = (None, false, Some(Hidden::Away));
                 self.view = None;
                 self.retry_at = now;
@@ -775,19 +786,33 @@ impl Capture {
             std::thread::sleep(Duration::from_millis(wait_ms.min(50) as u64));
             return Some(false);
         };
-        if (game, size) != (self.shown.0, self.shown.1) {
-            self.shown = (game, size, now);
+        let new_size = (game, size) != (self.shown.0, self.shown.1);
+        if new_size {
+            (self.shown, self.fits) = ((game, size, now), 0);
         }
         if (m.game, m.size) != (game, size) {
-            self.hidden = Some(Hidden::Moves);
-            if now - self.shown.2 < CALM {
+            // A new window gets a moment to open. After that, a new size counts at once, but while the user pulls at the
+            // edge of the window there is a new one all the time.
+            let from = if m.game == game { m.since } else { self.shown.2 };
+            if now - from >= CALM {
+                self.hidden = Some(Hidden::Moves);
+                if let Err(e) = m.aim(game, size) {
+                    return self.no_mirror(e.to_string());
+                }
+            } else if m.game != game || !mirror::alike(m.size, size) {
+                self.hidden = Some(Hidden::Moves);
                 std::thread::sleep(Duration::from_millis(wait_ms.min(50) as u64));
                 return Some(false);
-            }
-            if let Err(e) = m.aim(game, size) {
-                return self.no_mirror(e.to_string());
+            } else if new_size {
+                let _ = m.fit();
             }
         }
+        if FIT_AGAIN.get(self.fits).is_some_and(|&ms| now - self.shown.2 >= Duration::from_millis(ms)) {
+            self.fits += 1;
+            let _ = m.fit();
+        }
+        // The size of the pictures. For a moment it can be another one than the size of the game.
+        let size = m.size;
         let mut new = m.take();
         while new.is_none() && now.elapsed().as_millis() < wait_ms as u128 {
             std::thread::sleep(Duration::from_millis(4));
@@ -802,7 +827,6 @@ impl Capture {
         let mut changed = new.is_some();
         if let Some(t) = new {
             if self.hidden == Some(Hidden::Moves) {
-                crate::log::note(format!("Records the window of the game alone, {} x {}", size.0, size.1));
                 self.faults = 0;
                 // From now on the "screen" is the picture of the mirror, with the game in it.
                 let room = m.room;
@@ -822,6 +846,10 @@ impl Capture {
             }
             self.hidden = None;
             self.desk = Some(t);
+        }
+        if self.told != (game, size) && self.hidden.is_none() && now - self.shown.2 >= CALM {
+            self.told = (game, size);
+            crate::log::note(format!("Records the window of the game alone, {} x {}", size.0, size.1));
         }
         if self.hidden.is_none() && self.max_streams >= 2 {
             changed |= self.look_at_pointer(game, place);

@@ -67,8 +67,8 @@ fn test_mode(args: &[String]) {
     let mut film = false;
     // The screens to record: `--screen 2`, or `--screen 2,3` to change in the middle.
     let mut screens: Vec<String> = vec![];
-    // Record only this window, as with a game: `--window <number>`.
-    let mut window = 0;
+    // Record only this window, as with a game: `--window <number>`, or `--window <number>,<number>` to change in the middle.
+    let mut windows: Vec<isize> = vec![];
     let mut i = 0;
     let num = |i: &mut usize| -> u32 {
         *i += 1;
@@ -93,7 +93,8 @@ fn test_mode(args: &[String]) {
                 screens = args[i].split(',').map(|n| format!("\\\\.\\DISPLAY{n}")).collect();
             }
             "--window" => {
-                window = num(&mut i) as isize;
+                i += 1;
+                windows = args[i].split(',').map(|n| n.parse().expect("number expected")).collect();
                 cfg.only_game = true;
             }
             "--save" => save = num(&mut i),
@@ -133,15 +134,21 @@ fn test_mode(args: &[String]) {
     let save = if save == 0 { cfg.clip_seconds } else { save };
     let shared = recorder::Shared::new();
     shared.film.store(film, Ordering::Relaxed);
-    shared.window.store(window, Ordering::Relaxed);
+    shared.window.store(windows.first().copied().unwrap_or(0), Ordering::Relaxed);
     let s2 = shared.clone();
     *shared.screen.lock().unwrap() = screens.first().cloned().unwrap_or_default();
     let rec = std::thread::spawn(move || recorder::run(cfg, s2));
-    let part = std::time::Duration::from_secs(seconds as u64) / screens.len().max(1) as u32;
+    let parts = screens.len().max(windows.len()).max(1);
+    let part = std::time::Duration::from_secs(seconds as u64) / parts as u32;
     std::thread::sleep(part);
-    for s in screens.iter().skip(1) {
-        *shared.screen.lock().unwrap() = s.clone();
-        shared.screen_nr.fetch_add(1, Ordering::Relaxed);
+    for i in 1..parts {
+        if let Some(w) = windows.get(i) {
+            shared.window.store(*w, Ordering::Relaxed);
+        }
+        if let Some(s) = screens.get(i) {
+            *shared.screen.lock().unwrap() = s.clone();
+            shared.screen_nr.fetch_add(1, Ordering::Relaxed);
+        }
         std::thread::sleep(part);
     }
     shared.save.store(if probe == 0 { save } else { 0 }, Ordering::Relaxed);

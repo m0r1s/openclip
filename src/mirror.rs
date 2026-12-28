@@ -78,6 +78,12 @@ fn room_for(now: (i32, i32), game: (i32, i32)) -> (i32, i32) {
     if all.0 > game.0 * 7 || all.1 > game.1 * 7 { game } else { all }
 }
 
+/// Until `aim` gives the new size, the game can fit into the old one (`fit`). Is the shape nearly the same? Then nobody sees it.
+pub fn alike(a: (i32, i32), b: (i32, i32)) -> bool {
+    let (p, q) = (a.0 as i64 * b.1 as i64, b.0 as i64 * a.1 as i64);
+    (p - q).abs() * 8 < p.max(q)
+}
+
 /// After a change, the next pictures can still show the old game, or nothing.
 const SETTLE: Duration = Duration::from_millis(50);
 
@@ -96,19 +102,16 @@ impl Mirror {
 
     /// From now on show this game, with this size.
     pub unsafe fn aim(&mut self, game: isize, size: (i32, i32)) -> Result<()> {
-        if self.thumb != 0 {
+        // The same game with another size keeps its connection. A new one is black for some time (measured: 0.4 s) while
+        // Windows shows the animation of a window that opens.
+        if self.game != game && self.thumb != 0 {
             let _ = DwmUnregisterThumbnail(std::mem::take(&mut self.thumb));
         }
         (self.game, self.size, self.since, self.works) = (game, size, Instant::now(), false);
-        self.thumb = DwmRegisterThumbnail(self.pane.0, HWND(game as *mut _))?;
-        DwmUpdateThumbnailProperties(self.thumb, &DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY,
-            rcDestination: RECT { left: 0, top: 0, right: size.0, bottom: size.1 },
-            opacity: 255,
-            fVisible: true.into(),
-            fSourceClientAreaOnly: true.into(),
-            ..Default::default()
-        })?;
+        if self.thumb == 0 {
+            self.thumb = DwmRegisterThumbnail(self.pane.0, HWND(game as *mut _))?;
+        }
+        self.fit()?;
         let room = room_for(self.room, size);
         if room != self.room {
             self.room = room;
@@ -121,6 +124,20 @@ impl Mirror {
             }
         }
         Ok(())
+    }
+
+    /// Fit the game into its place in the picture. Windows does this one time, and does not do it again when the game gets
+    /// another size.
+    pub unsafe fn fit(&self) -> Result<()> {
+        let size = self.size;
+        DwmUpdateThumbnailProperties(self.thumb, &DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: RECT { left: 0, top: 0, right: size.0, bottom: size.1 },
+            opacity: 255,
+            fVisible: true.into(),
+            fSourceClientAreaOnly: true.into(),
+            ..Default::default()
+        })
     }
 
     /// Windows refuses to record a new window for some time (measured: 2 to 620 ms). So this is tried again and again, and
@@ -267,6 +284,13 @@ mod tests {
         assert_eq!(room_for(screen, (1280, 720)), screen);
         assert_eq!(room_for(screen, (2560, 720)), (2560, 1080));
         assert_eq!(room_for((7680, 2160), (640, 480)), (640, 480));
+    }
+
+    #[test]
+    fn alike_shapes() {
+        assert!(alike((1280, 720), (1920, 1080)));
+        assert!(alike((1280, 720), (1220, 718)));
+        assert!(!alike((1920, 1080), (800, 600)));
     }
 
     /// The mirror gives a picture for each size. Windows can need some time for the first one.
