@@ -406,6 +406,12 @@ impl Capture {
         }
     }
 
+    /// The size of the screen, or of the game when only that is recorded.
+    pub fn source(&self) -> (u32, u32) {
+        let c = self.crop();
+        ((c[2] - c[0]) as u32, (c[3] - c[1]) as u32)
+    }
+
     /// The part of the screen in the picture.
     fn crop(&self) -> Area {
         self.view.as_ref().map_or([0, 0, self.src_w as i32, self.src_h as i32], |v| v.crop)
@@ -733,6 +739,7 @@ impl Capture {
         let now = Instant::now();
         if self.exclusive.1.map_or(true, |t| now - t > Duration::from_millis(500)) {
             self.exclusive = (game != 0 && mirror::exclusive(game), Some(now));
+            // Also when the game ended.
             if self.mirror.as_ref().is_some_and(|m| !m.alive()) {
                 self.mirror = None;
             }
@@ -741,6 +748,7 @@ impl Capture {
             if self.mirrored {
                 crate::log::note("Records the screen and cuts out the game");
                 (self.mirror, self.mirrored, self.hidden) = (None, false, Some(Hidden::Away));
+                self.view = None;
                 self.retry_at = now;
             }
             return None;
@@ -750,6 +758,15 @@ impl Capture {
             (self.mirrored, self.dupl, self.keep, self.view) = (true, None, false, None);
             (self.cur_visible, self.cursor.0) = (false, 0);
         }
+        // Before there is a game: Windows needs some time for the start.
+        if self.mirror.is_none() {
+            match Mirror::new(&self.device, (self.src_w as i32, self.src_h as i32)) {
+                Ok(m) => self.mirror = Some(m),
+                Err(e) => return self.no_mirror(e.to_string()),
+            }
+        }
+        let m = self.mirror.as_mut().unwrap();
+        m.live();
         let place = if game == 0 { None } else { place_of(windows::Win32::Foundation::HWND(game as *mut _)) };
         let size = place.map_or((0, 0), |p| (p[2] - p[0], p[3] - p[1]));
         // No game, or its start window.
@@ -761,27 +778,24 @@ impl Capture {
         if (game, size) != (self.shown.0, self.shown.1) {
             self.shown = (game, size, now);
         }
-        if self.mirror.as_ref().map_or(true, |m| (m.game, m.size) != (game, size)) {
+        if (m.game, m.size) != (game, size) {
             self.hidden = Some(Hidden::Moves);
             if now - self.shown.2 < CALM {
                 std::thread::sleep(Duration::from_millis(wait_ms.min(50) as u64));
                 return Some(false);
             }
-            self.mirror = None;
-            match Mirror::new(&self.device, game, size) {
-                Ok(m) => self.mirror = Some(m),
-                Err(e) => return self.no_mirror(e.to_string()),
+            if let Err(e) = m.aim(game, size) {
+                return self.no_mirror(e.to_string());
             }
         }
-        let m = self.mirror.as_mut().unwrap();
         let mut new = m.take();
         while new.is_none() && now.elapsed().as_millis() < wait_ms as u128 {
             std::thread::sleep(Duration::from_millis(4));
             new = m.take();
         }
         if !m.works {
-            if m.since.elapsed() > Duration::from_secs(2) {
-                return self.no_mirror("no picture in 2 s".into());
+            if m.since.elapsed() > Duration::from_secs(4) {
+                return self.no_mirror("no picture in 4 s".into());
             }
             return Some(false);
         }
@@ -790,14 +804,17 @@ impl Capture {
             if self.hidden == Some(Hidden::Moves) {
                 crate::log::note(format!("Records the window of the game alone, {} x {}", size.0, size.1));
                 self.faults = 0;
-                // From now on the "screen" is this window.
+                // From now on the "screen" is the picture of the mirror, with the game in it.
+                let room = m.room;
+                let part = View { crop: [0, 0, size.0, size.1], covers: Vec::new() };
+                self.view = (room != size).then_some(part);
                 (self.turn, self.held, self.held_view) = (0, None, None);
                 self.in_views.clear();
                 if let Some(sh) = self.shader.as_mut() {
                     sh.inputs.clear();
                 }
-                if (self.src_w, self.src_h) != (size.0 as u32, size.1 as u32) {
-                    (self.src_w, self.src_h) = (size.0 as u32, size.1 as u32);
+                if (self.src_w, self.src_h) != (room.0 as u32, room.1 as u32) {
+                    (self.src_w, self.src_h) = (room.0 as u32, room.1 as u32);
                     if let Err(e) = self.prepare() {
                         return self.no_mirror(e.to_string());
                     }

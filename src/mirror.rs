@@ -5,7 +5,7 @@
 //! live thumbnail of the game in it, and OpenClip records that one. Nothing is loaded into the game.
 
 use crate::only::Area;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{factory, w, Interface, Result, PCWSTR};
 use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -38,33 +38,70 @@ impl Drop for Pane {
     }
 }
 
-pub struct Mirror {
-    pub game: isize,
-    pub size: (i32, i32),
-    /// When it was made, and if it gave a picture since then.
-    pub since: Instant,
-    pub works: bool,
+/// The recording of our window. The newest picture stays open until the next one is there. There are two in all, so Windows
+/// makes only one new picture for each one that we take, and not 240 per second.
+struct Tape {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
-    /// The newest picture stays open until the next one is there. There are two in all, so Windows makes only one new
-    /// picture for each one that we take, and not 240 per second.
     frame: Option<Direct3D11CaptureFrame>,
-    thumb: isize,
-    _pane: Pane,
 }
 
+impl Drop for Tape {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+pub struct Mirror {
+    /// 0 = none yet.
+    pub game: isize,
+    pub size: (i32, i32),
+    /// The size of the pictures. The game is in the left upper corner. Windows does not free the old pictures after a
+    /// change of this size, so it changes nearly never.
+    pub room: (i32, i32),
+    /// When it got this game or this size, and if it gave a picture since then.
+    pub since: Instant,
+    pub works: bool,
+    device: IDirect3DDevice,
+    /// None: Windows does not know our window yet.
+    tape: Option<Tape>,
+    asked: Option<Instant>,
+    /// 0 = none.
+    thumb: isize,
+    pane: Pane,
+}
+
+/// The size of the pictures for a game with this size. The graphics card cannot make a very small part of them large.
+fn room_for(now: (i32, i32), game: (i32, i32)) -> (i32, i32) {
+    let all = (now.0.max(game.0), now.1.max(game.1));
+    if all.0 > game.0 * 7 || all.1 > game.1 * 7 { game } else { all }
+}
+
+/// After a change, the next pictures can still show the old game, or nothing.
+const SETTLE: Duration = Duration::from_millis(50);
+
 impl Mirror {
-    pub unsafe fn new(device: &ID3D11Device, game: isize, size: (i32, i32)) -> Result<Mirror> {
+    /// One is enough for the life of the recorder. It has no game at first. `room` = the size of the screen.
+    pub unsafe fn new(device: &ID3D11Device, room: (i32, i32)) -> Result<Mirror> {
         // The second time, the class is there already.
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(on_message), lpszClassName: CLASS, ..Default::default() });
         // At the right of all screens. Windows does not record a window with an owner or with the style of a tool window.
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 100;
-        let pane = Pane(CreateWindowExW(WS_EX_LEFT, CLASS, None, WS_POPUP, x, 0, size.0, size.1, None, None, None, None)?);
-        // Not in the taskbar and not in Alt+Tab.
-        DwmSetWindowAttribute(pane.0, DWMWA_CLOAK, &BOOL(1) as *const _ as *const _, 4)?;
+        let pane = Pane(CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("OpenClip"), WS_POPUP, x, 0, room.0, room.1, None, None, None, None)?);
         let _ = ShowWindow(pane.0, SW_SHOWNOACTIVATE);
-        let thumb = DwmRegisterThumbnail(pane.0, HWND(game as *mut _))?;
-        DwmUpdateThumbnailProperties(thumb, &DWM_THUMBNAIL_PROPERTIES {
+        let device = CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?.cast()?;
+        Ok(Mirror { game: 0, size: (0, 0), room, since: Instant::now(), works: false, device, tape: None, asked: None, thumb: 0, pane })
+    }
+
+    /// From now on show this game, with this size.
+    pub unsafe fn aim(&mut self, game: isize, size: (i32, i32)) -> Result<()> {
+        if self.thumb != 0 {
+            let _ = DwmUnregisterThumbnail(std::mem::take(&mut self.thumb));
+        }
+        (self.game, self.size, self.since, self.works) = (game, size, Instant::now(), false);
+        self.thumb = DwmRegisterThumbnail(self.pane.0, HWND(game as *mut _))?;
+        DwmUpdateThumbnailProperties(self.thumb, &DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY,
             rcDestination: RECT { left: 0, top: 0, right: size.0, bottom: size.1 },
             opacity: 255,
@@ -72,31 +109,64 @@ impl Mirror {
             fSourceClientAreaOnly: true.into(),
             ..Default::default()
         })?;
-        let item: GraphicsCaptureItem = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForWindow(pane.0)?;
-        let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?.cast()?;
+        let room = room_for(self.room, size);
+        if room != self.room {
+            self.room = room;
+            SetWindowPos(self.pane.0, None, 0, 0, room.0, room.1, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)?;
+            if let Some(t) = self.tape.as_mut() {
+                if let Some(f) = t.frame.take() {
+                    let _ = f.Close();
+                }
+                t.pool.Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, SizeInt32 { Width: room.0, Height: room.1 })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Windows refuses to record a new window for some time (measured: 2 to 620 ms). So this is tried again and again, and
+    /// the recorder never waits for it.
+    unsafe fn start(&self) -> Result<Tape> {
+        let item: GraphicsCaptureItem = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForWindow(self.pane.0)?;
+        // Not in the taskbar and not in Alt+Tab. Windows goes on with a window that is cloaked later.
+        DwmSetWindowAttribute(self.pane.0, DWMWA_CLOAK, &BOOL(1) as *const _ as *const _, 4)?;
         // The size of the item is 0 for such a window, so it gets the right one from us.
-        let area = SizeInt32 { Width: size.0, Height: size.1 };
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, area)?;
+        let area = SizeInt32 { Width: self.room.0, Height: self.room.1 };
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, area)?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(false);
         session.StartCapture()?;
-        Ok(Mirror { game, size, since: Instant::now(), works: false, pool, session, frame: None, thumb, _pane: pane })
+        Ok(Tape { pool, session, frame: None })
     }
 
-    /// The newest picture, if there is a new one. It stays valid until the next one.
-    pub unsafe fn take(&mut self) -> Option<ID3D11Texture2D> {
-        // A window that does not answer stops programs that send a message to all windows.
+    /// Call this in each pass, also without a game: a window that does not answer stops programs that send a message to
+    /// all windows.
+    pub unsafe fn live(&mut self) {
         let mut m = MSG::default();
         while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
             DispatchMessageW(&m);
         }
+        if self.tape.is_none() && self.asked.map_or(true, |t| t.elapsed() > Duration::from_millis(30)) {
+            self.asked = Some(Instant::now());
+            self.tape = self.start().ok();
+        }
+    }
+
+    /// The newest picture, if there is a new one. It stays valid until the next one.
+    pub unsafe fn take(&mut self) -> Option<ID3D11Texture2D> {
+        self.live();
+        let old = self.since.elapsed() < SETTLE;
+        let tape = self.tape.as_mut()?;
         let mut new = None;
         // Two is all that there can be.
         for _ in 0..2 {
-            let Ok(f) = self.pool.TryGetNextFrame() else { break };
+            let Ok(f) = tape.pool.TryGetNextFrame() else { break };
+            if old {
+                let _ = f.Close();
+                continue;
+            }
             new = f.Surface().and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>()).and_then(|s| s.GetInterface()).ok();
-            if let Some(old) = self.frame.replace(f) {
-                let _ = old.Close();
+            if let Some(last) = tape.frame.replace(f) {
+                let _ = last.Close();
             }
         }
         self.works |= new.is_some();
@@ -105,14 +175,7 @@ impl Mirror {
 
     /// False: the desktop of Windows started again, and the thumbnail is gone.
     pub unsafe fn alive(&self) -> bool {
-        DwmQueryThumbnailSourceSize(self.thumb).is_ok()
-    }
-}
-
-impl Drop for Mirror {
-    fn drop(&mut self) {
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        self.thumb == 0 || DwmQueryThumbnailSourceSize(self.thumb).is_ok()
     }
 }
 
@@ -197,6 +260,56 @@ pub unsafe fn shape(cursor: isize) -> Option<Shape> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_for_games() {
+        let screen = (1920, 1080);
+        assert_eq!(room_for(screen, (1280, 720)), screen);
+        assert_eq!(room_for(screen, (2560, 720)), (2560, 1080));
+        assert_eq!(room_for((7680, 2160), (640, 480)), (640, 480));
+    }
+
+    /// The mirror gives a picture for each size. Windows can need some time for the first one.
+    /// The "game" is a window of this test at the right of all screens.
+    #[test]
+    #[ignore]
+    fn each_size_works() {
+        use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*};
+        unsafe {
+            let mut d = None;
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d), None, None).unwrap();
+            let d = d.unwrap();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(on_message), lpszClassName: CLASS, hbrBackground: CreateSolidBrush(windows::Win32::Foundation::COLORREF(0xff00)), ..Default::default() });
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 3000;
+            let game = Pane(CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, CLASS, None, WS_POPUP, x, 0, 800, 600, None, None, None, None).unwrap());
+            let _ = ShowWindow(game.0, SW_SHOWNOACTIVATE);
+            let card: windows::Win32::Graphics::Dxgi::IDXGIAdapter3 = d.cast::<IDXGIDevice>().unwrap().GetAdapter().unwrap().cast().unwrap();
+            let context = d.GetImmediateContext().unwrap();
+            let memory = || {
+                context.Flush();
+                let mut i = Default::default();
+                card.QueryVideoMemoryInfo(0, windows::Win32::Graphics::Dxgi::DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut i).unwrap();
+                i.CurrentUsage as i64 >> 20
+            };
+            let mut used = vec![];
+            let mut m = Mirror::new(&d, (1920, 1080)).unwrap();
+            let (mut none, mut ms) = (0, vec![]);
+            for i in 0..60 {
+                let size = [(800, 600), (1920, 1080), (333, 777), (3840, 2160)][i % 4];
+                m.aim(game.0 .0 as isize, size).unwrap();
+                while m.take().is_none() && m.since.elapsed().as_millis() < 2000 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if i % 12 == 11 { used.push(memory()); }
+                if m.works { ms.push(m.since.elapsed().as_millis()) } else { none += 1 }
+            }
+            let first = ms[0];
+            ms.sort();
+            println!("60 sizes, {none} without a picture, first {first} ms, then {:?} ms, at most {:?}", ms.get(ms.len() / 2), ms.iter().rev().nth(1));
+            println!("video memory after each 12 sizes: {used:?} MB");
+            assert_eq!(none, 0);
+        }
+    }
 
     /// The pointers of Windows have a picture, with and without colours.
     #[test]

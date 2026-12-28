@@ -861,7 +861,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             if s.conversion.is_empty() {
                 s.conversion = cap.method();
             }
-            s.source = (cap.src_w, cap.src_h, cap.hz);
+            s.source = (cap.source().0, cap.source().1, cap.hz);
             s.ms = ((qpc() - start) as i128 * 1000 / freq as i128) as u64;
             (s.frames, s.late, s.images, s.encoded, s.bytes) = (n, late_frames, new_images, encoded, bytes_total);
             (s.ring, s.ram, s.lost) = (ring.bytes, ring.ram, cap.lost_count);
