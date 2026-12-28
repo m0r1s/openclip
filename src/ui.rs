@@ -2666,7 +2666,7 @@ impl Ui {
     }
 
     fn pan(&mut self, lo: f64, w: f64) {
-        let lo = lo.clamp(0.0, 1.0 - w);
+        let lo = lo.min(1.0 - w).max(0.0);
         self.look = if w > 0.999 { (0.0, 1.0) } else { (lo, lo + w) };
     }
 
@@ -3102,7 +3102,7 @@ impl Ui {
         }
         let (pos, ms) = self.position();
         let px = fx(self.mo.px("mark", (pos / len) as f32 * 1e6, ms) / 1e6);
-        let px = if zoomed { px } else { px.clamp(t.x + 1.0, t.right() - 1.0) };
+        let px = if zoomed { px } else { px.min(t.right() - 1.0).max(t.x + 1.0) };
         if pull.is_none() && px > t.x - 1.0 && px < t.right() + 1.0 {
             c.fill(r(px - 2.0, t.y - 5.0, 4.0, t.h + 10.0), 2.0, C(0, 0.55));
             c.fill(r(px - 1.0, t.y - 6.0, 2.0, t.h + 11.0), 1.0, WHITE);
@@ -3128,7 +3128,7 @@ impl Ui {
             let s = format!("{:.2} s", p.b - p.a);
             let w = c.g.text_width(&s, 12.5, true) + 18.0;
             let x = fx(((if end { p.b } else { p.a }) / len) as f32);
-            let q = r((x - w / 2.0).clamp(t.x, t.right() - w), t.y - 38.0, w, 26.0);
+            let q = r((x - w / 2.0).min(t.right() - w).max(t.x), t.y - 38.0, w, 26.0);
             c.fill(q, 7.0, C(0x1b1b1b, 1.0));
             c.ring(q.grow(-0.5), 6.5, wa(0.2), 1.0);
             c.text(&s, r(q.x, q.y - 0.5, q.w, q.h), 12.5, true, Al::C, WHITE);
@@ -3138,7 +3138,7 @@ impl Ui {
         if l > 0.0 {
             let s = format!("{:.0} %", self.gain * 100.0);
             let w = c.g.text_width("200 %", 12.5, true) + 18.0;
-            let q = r((self.mouse.0 - w / 2.0).clamp(t.x, t.right() - w), t.y - 36.0, w, 26.0);
+            let q = r((self.mouse.0 - w / 2.0).min(t.right() - w).max(t.x), t.y - 36.0, w, 26.0);
             c.group(l, 5.0 * (1.0 - l), 1.0, q, || {
                 c.fill(q, 7.0, C(0x1b1b1b, 1.0));
                 c.ring(q.grow(-0.5), 6.5, wa(0.2), 1.0);
@@ -3926,6 +3926,10 @@ impl Ui {
     }
 
     unsafe fn paint(&mut self) {
+        // Nobody sees a minimized window, and it has no room for anything. When it is back, `WM_SIZE` asks for a picture.
+        if IsIconic(self.hwnd).as_bool() {
+            return;
+        }
         let mut rc = RECT::default();
         let _ = GetClientRect(self.hwnd, &mut rc);
         let (pw, ph) = ((rc.right).max(1) as u32, (rc.bottom).max(1) as u32);
@@ -3987,7 +3991,7 @@ impl Ui {
     }
 
     unsafe fn step(&mut self) {
-        let mut busy = self.mo.busy;
+        let mut busy = self.mo.busy && !IsIconic(self.hwnd).as_bool();
         let end = self.ends().1;
         let jump = self.player.as_ref().filter(|p| end > 0.0 && p.playing() && !p.seeking()).and_then(|p| self.after_hole(p.pos()));
         if let Some(p) = &mut self.player {
@@ -6451,6 +6455,41 @@ unsafe fn motion_strip(ui: &mut Ui, out: &Path, clip: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimized window is some 150 pixels wide, and Windows can still ask for a picture.
+    #[test]
+    fn tiny_window() {
+        unsafe {
+            start_media();
+            let dir = std::env::temp_dir().join("openclip-no-clips");
+            let mut ui = Ui::new(HWND::default(), Settings { folder: dir, ..Default::default() }).unwrap();
+            for i in 0..3 {
+                let path = PathBuf::from(format!("C:\\none\\clip {i}.mp4"));
+                ui.clips.push(Clip { path, time: SystemTime::now(), bytes: 5_000_000, len: Some(40.0), game: None });
+            }
+            let clip = Some(ui.clips[1].path.clone());
+            for (w, h) in [(1.0, 1.0), (107.0, 19.0), (150.0, 28.0), (160.0, 28.0), (237.0, 39.0), (300.0, 900.0), (1920.0, 20.0)] {
+                for page in [Page::Library, Page::Viewer, Page::Editor, Page::Settings, Page::Values] {
+                    for (still, look, down) in [(true, (0.0, 1.0), None), (false, (0.0, 1.0), Some(Act::TrimB)), (false, (0.4, 0.6), Some(Act::End(0, true))), (false, (0.4, 0.6), Some(Act::Gain))] {
+                        ui.mo.still = still;
+                        ui.view = View { page, clip: clip.clone().filter(|_| matches!(page, Page::Viewer | Page::Editor)) };
+                        ui.set_pieces(&[(1.0, 5.0), (5.0, 10.0), (20.0, 30.0)]);
+                        (ui.look, ui.drag_pos, ui.wave) = (look, Some(15.0), vec![0.5; 240]);
+                        ui.down = down.map(|a| (a, r(0.0, 0.0, w, h), 0.0, 0.0));
+                        ui.mouse = (w / 2.0, h / 2.0);
+                        (ui.w, ui.h) = (w, h);
+                        let g = &*(&ui.g as *const Gfx);
+                        let (_b, s) = g.offscreen(w as u32, h as u32, 1.0).unwrap();
+                        for _ in 0..2 {
+                            s.rt.BeginDraw();
+                            ui.draw(&s.canvas(g));
+                            s.rt.EndDraw(None, None).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// At every window size, nothing that can be clicked is outside or on top of something else.
     #[test]
