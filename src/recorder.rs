@@ -44,6 +44,8 @@ pub struct Config {
     pub mic_device: String,
     /// Keep the replay in a temporary file, not in RAM.
     pub disk: bool,
+    /// Record only the game, not the other windows. See only.rs.
+    pub only_game: bool,
     /// Test mode: stop the program at the first error.
     pub test: bool,
     /// Measurement only. 1 = capture without encoder, 2 = no capture and no encoder, 3 = the graphics card without the
@@ -119,6 +121,10 @@ pub struct Shared {
     /// The screen to record: its name, and a number that goes up with each change.
     pub screen: std::sync::Mutex<String>,
     pub screen_nr: AtomicU32,
+    /// The window of the game, 0 = no game runs. Only for `Config::only_game`.
+    pub window: AtomicIsize,
+    /// For how many ms the game is not visible. `u32::MAX`: the buffer has no picture of a game.
+    pub unseen: AtomicU32,
     pub stats: std::sync::Mutex<Stats>,
     /// Loudness of the microphone in percent.
     pub mic_volume: Arc<AtomicU32>,
@@ -146,6 +152,8 @@ impl Shared {
             name: std::sync::Mutex::new(Naming { pattern: crate::settings::NAME.into(), date: 0, folders: false }),
             screen: Default::default(),
             screen_nr: AtomicU32::new(0),
+            window: AtomicIsize::new(0),
+            unseen: AtomicU32::new(u32::MAX),
             stats: Default::default(),
             mic_volume: Arc::new(AtomicU32::new(100)),
             film: AtomicBool::new(false),
@@ -393,15 +401,15 @@ pub fn saved(shared: &Shared, clip: Option<PathBuf>) {
     }
 }
 
-/// Did the user ask for a clip? Then save it. `n` = the number of the next frame.
-fn save_clip(cfg: &Config, shared: &Arc<Shared>, ring: &ring::Ring, n: u64, size: (u32, u32), fill: Option<&h264::StreamInfo>, sound: Option<&Arc<audio::AudioShared>>) {
+/// Did the user ask for a clip? Then save it. `n` = the number of the next frame, `from` = the first one with a picture.
+fn save_clip(cfg: &Config, shared: &Arc<Shared>, ring: &ring::Ring, from: u64, n: u64, size: (u32, u32), fill: Option<&h264::StreamInfo>, sound: Option<&Arc<audio::AudioShared>>) {
     let want = shared.save.swap(0, Ordering::Relaxed).min(cfg.clip_seconds);
     if want == 0 {
         return;
     }
     let ((w, h), fps) = (size, cfg.fps);
     // The writer thread shares the frame data. The recorder does not wait for the disk.
-    let clip_start = n.saturating_sub(want as u64 * fps as u64);
+    let clip_start = n.saturating_sub(want as u64 * fps as u64).max(from);
     let frames = ring.snapshot(clip_start);
     let fill2 = fill.cloned();
     let clip_end = n;
@@ -471,6 +479,10 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let screen = shared.screen.lock().unwrap().clone();
     let mut cap = capture::Capture::new(cfg.fps, cfg.height, !cfg.no_shader, &screen)?;
         crate::stamp("capture ready");
+    shared.unseen.store(u32::MAX, Ordering::Relaxed);
+    if cfg.only_game {
+        cap.only(shared.window.load(Ordering::Relaxed));
+    }
     if cfg.probe == 3 || cfg.probe == 4 {
         // Measurement only: the Direct3D device without the screen duplication (3), or with it but without calls (4).
         if cfg.probe == 3 {
@@ -622,6 +634,10 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let (mut gone, mut pass) = (0, Instant::now());
     let mut stats_at = Instant::now();
     let mut again = false;
+    // The last frame number with the game, and if the log has the reason why it is not visible.
+    let (mut seen, mut noted) = (None, false);
+    // The first frame with a game. Before it the picture is black, so no clip starts earlier.
+    let mut first: Option<u64> = None;
     crate::log::step("recording");
     while !shared.quit.load(Ordering::Relaxed) {
         shared.beat.fetch_add(1, Ordering::Relaxed);
@@ -649,6 +665,9 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         if cap.elsewhere {
             again = true;
             break;
+        }
+        if cfg.only_game {
+            cap.only(shared.window.load(Ordering::Relaxed));
         }
         let changed;
         let t0;
@@ -704,6 +723,20 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             }
             mark(1);
         }
+        let mut begins = false;
+        if cfg.only_game {
+            if cap.hidden.is_none() && (changed || first.is_some()) {
+                begins = first.is_none();
+                first.get_or_insert(n);
+                (seen, noted) = (Some(n), false);
+            }
+            let ms = seen.map_or(u32::MAX, |s| (n.saturating_sub(s) * 1000 / fps as u64).min(u32::MAX as u64 - 1) as u32);
+            shared.unseen.store(ms, Ordering::Relaxed);
+            if let (Some(crate::only::Hidden::Covered(h)), false, true) = (cap.hidden, noted, ms >= 5000) {
+                noted = true;
+                crate::log::note(format!("Another window hides the game, so the picture stands still: {}", unsafe { crate::only::class_of(h) }));
+            }
+        }
         if n - was > 30 * fps as u64 && film.is_some() {
             // The PC was asleep. The recording ends before that, and not with hours of a still picture.
             crate::log::note("The PC was asleep, so the recording ended");
@@ -729,7 +762,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             }
         }
         // A keyframe is due every `gop` frames. On a still screen it is made one time, from the last picture.
-        let key_due = encoded == 0 || n.saturating_sub(key_at) >= gop as u64;
+        let key_due = encoded == 0 || begins || n.saturating_sub(key_at) >= gop as u64;
         let mut produced = true;
         {
             let ring = &mut ring;
@@ -840,10 +873,10 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             }
         }
 
-        save_clip(cfg, shared, &ring, n, (w, h), fill.as_ref(), audio.as_ref().map(|a| &a.0));
+        save_clip(cfg, shared, &ring, first.unwrap_or(0), n, (w, h), fill.as_ref(), audio.as_ref().map(|a| &a.0));
     }
     // The user can ask for a clip at the same moment as for the end.
-    save_clip(cfg, shared, &ring, n, (w, h), fill.as_ref(), audio.as_ref().map(|a| &a.0));
+    save_clip(cfg, shared, &ring, first.unwrap_or(0), n, (w, h), fill.as_ref(), audio.as_ref().map(|a| &a.0));
 
     let secs = (qpc() - start) as f64 / freq as f64;
     let ms = |v: i64| v as f64 * 1000.0 / freq as f64;
@@ -934,7 +967,7 @@ mod tests {
         for disk in [false, true] {
             let cfg = Config {
                 fps: 60, clip_seconds: 5, rc: RateControl::Quality(70), quality: Some(70), height: 0, folder: folder.clone(), desktop_audio: true, mic: false,
-                sound_device: String::new(), mic_device: String::new(), disk, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false,
+                sound_device: String::new(), mic_device: String::new(), disk, only_game: false, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false,
             };
             let shared = Shared::new();
             *shared.name.lock().unwrap() = Naming { pattern: "same".into(), date: 0, folders: false };

@@ -83,6 +83,8 @@ You can set up to four keys, each with its own clip length. "Custom" takes any l
 
 With more than one screen, click the one you want to record, or leave it on "Automatic". Then OpenClip records the screen with your game, also while you look at a chat on another one for a short time. Without a game it follows the window you work in.
 
+Turn on "Only the game" to keep the desktop and other windows out of your clips. If you go to another window, the picture stands still until you are back in the game. A small window over the game, like a message from Windows, becomes a black box. Overlays that clicks go through stay visible, such as a frame counter. Without a game there is no clip. The sound does not change: with desktop sound on, you still hear all programs.
+
 If your clips fill the disk, set a "Storage limit". After each new clip, the oldest ones go to the recycle bin until the rest fits. Favorites and everything from the last 24 hours always stay. Files in the recycle bin still need space until you empty it.
 
 <img src="docs/readme/settings.webp" alt="The settings page">
@@ -137,7 +139,7 @@ OpenClip records the sound of your PC, and some antivirus programs report that a
 <details>
 <summary>What does it keep, and where?</summary><br>
 
-The last seconds of the recorded screen and the desktop sound, in memory. They are gone when you pause or quit. If you choose "On the disk" for the replay, the video goes to a temporary file that Windows deletes when OpenClip ends. A saved clip shows everything that was on the screen, including private messages.
+The last seconds of the recorded screen and the desktop sound, in memory. They are gone when you pause or quit. If you choose "On the disk" for the replay, the video goes to a temporary file that Windows deletes when OpenClip ends. A saved clip shows everything that was on the screen, including private messages. With "Only the game" in the settings, it shows only the game.
 </details>
 
 <details>
@@ -145,7 +147,7 @@ The last seconds of the recorded screen and the desktop sound, in memory. They a
 
 OpenClip writes what it does and what goes wrong to `openclip-log.txt`, next to the program. For example: a clip was saved, a sound device went away, the recorder stopped and why. At the top are the things that explain a fault: Windows version, processor, RAM, graphics card and driver, screens and settings.
 
-The names of your games and sound devices are in it. The names of your clips, your folders and your Windows user name are not. The file stays on your PC and never gets larger than about 1 MB. You can turn it off in the settings with "Log", and "Open folder" next to it shows the file.
+The names of your games and sound devices are in it. With "Only the game", also the type of a window that hides the game for more than 5 seconds. The names of your clips, your folders and your Windows user name are not. The file stays on your PC and never gets larger than about 1 MB. You can turn it off in the settings with "Log", and "Open folder" next to it shows the file.
 </details>
 
 <details>

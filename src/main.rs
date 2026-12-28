@@ -18,6 +18,7 @@ mod log;
 mod media;
 mod motion;
 mod mp4;
+mod only;
 mod recorder;
 mod ring;
 mod screens;
@@ -50,6 +51,7 @@ fn test_mode(args: &[String]) {
         sound_device: String::new(),
         mic_device: String::new(),
         disk: false,
+        only_game: false,
         test: true,
         probe: 0,
         trim: false,
@@ -64,6 +66,8 @@ fn test_mode(args: &[String]) {
     let mut film = false;
     // The screens to record: `--screen 2`, or `--screen 2,3` to change in the middle.
     let mut screens: Vec<String> = vec![];
+    // Record only this window, as with a game: `--window <number>`.
+    let mut window = 0;
     let mut i = 0;
     let num = |i: &mut usize| -> u32 {
         *i += 1;
@@ -86,6 +90,10 @@ fn test_mode(args: &[String]) {
             "--screen" => {
                 i += 1;
                 screens = args[i].split(',').map(|n| format!("\\\\.\\DISPLAY{n}")).collect();
+            }
+            "--window" => {
+                window = num(&mut i) as isize;
+                cfg.only_game = true;
             }
             "--save" => save = num(&mut i),
             "--seconds" => cfg.clip_seconds = num(&mut i),
@@ -124,6 +132,7 @@ fn test_mode(args: &[String]) {
     let save = if save == 0 { cfg.clip_seconds } else { save };
     let shared = recorder::Shared::new();
     shared.film.store(film, Ordering::Relaxed);
+    shared.window.store(window, Ordering::Relaxed);
     let s2 = shared.clone();
     *shared.screen.lock().unwrap() = screens.first().cloned().unwrap_or_default();
     let rec = std::thread::spawn(move || recorder::run(cfg, s2));

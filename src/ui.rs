@@ -262,6 +262,7 @@ enum Act {
     /// The screen to record: its id.
     Screen(String),
     ScreenAuto,
+    OnlyGame,
     /// The menu with the sound devices, true = microphones. Then the choice: the id, empty = the default one.
     DeviceMenu(bool),
     Device(bool, String),
@@ -3312,7 +3313,7 @@ impl Ui {
         let groups: [(usize, &str, &[(&'static str, &str)]); 9] = [
             (0, "Clip lengths", &[(icons::KEYBOARD, "Keys")]),
             (0, "Recording", &[(icons::KEYBOARD, "Start and stop")]),
-            (0, "Screen", &[("", "Screens"), (icons::SPARKLES, "Automatic")]),
+            (0, "Screen", &[("", "Screens"), (icons::SPARKLES, "Automatic"), (icons::DEVICE_GAMEPAD_2, "Only the game")]),
             (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Quality"), (icons::STACK_2, "Replay")]),
             (0, "After a save", &[(icons::BELL, "Popup"), (icons::LAYOUT_SIDEBAR, "Popup position"), (icons::MUSIC, "Sound")]),
             (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::HEADSET, "Sound device"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
@@ -3460,6 +3461,11 @@ impl Ui {
                             String::new()
                         };
                         c.text(&t, r(x + 130.0, ry - 0.5, right - 56.0 - x - 130.0, ROW), 13.0, false, Al::R, SUB);
+                    }
+                    "Only the game" => {
+                        self.switch(c, right, cy, s.only_game, Act::OnlyGame);
+                        let k = self.mo.on("onlygame", s.only_game, 36.0);
+                        c.group(k, 0.0, 1.0, r(x, ry, w, ROW), || c.text("On each screen", r(x + 150.0, ry - 0.5, right - 56.0 - x - 150.0, ROW), 13.0, false, Al::R, SUB));
                     }
                     "Replay" => self.seg(c, right, cy, &[(0, "In RAM"), (1, "On the disk")], s.disk as u32, &Act::Disk),
                     "Date" => {
@@ -4131,6 +4137,10 @@ impl Ui {
             6 => self.fail("Recording not possible"),
             7 => self.fail("Recording not ready yet, it is safe"),
             2 => (self.asked_save, self.saved) = (Some(Instant::now()), None),
+            8 => {
+                (self.asked_save, self.saved) = (None, None);
+                self.say("No game to clip. \"Only the game\" is on");
+            }
             _ => {}
         }
         self.refresh();
@@ -4857,6 +4867,7 @@ impl Ui {
                 // From automatic to the screen that is recorded now.
                 n.screen = if n.screen.is_empty() { self.screen_now().map_or(String::new(), |s| s.id.clone()) } else { String::new() };
             }
+            Act::OnlyGame => n.only_game = !n.only_game,
             Act::DeviceMenu(mic) => {
                 self.look_at_devices();
                 let b = self.device_at[mic as usize];
@@ -5924,7 +5935,7 @@ pub fn shots(out: &Path, clips: &Path) {
         c.fill_v(r(0.0, 0.0, pw, ph), 0.0, C(0x8496a3, 1.0), C(0x28323a, 1.0));
         use toast::{Kind, Toast};
         let img = ui.imgs.get(&first).cloned();
-        for (i, kind) in [Kind::Saved, Kind::Ready, Kind::Failed, Kind::Hotkey, Kind::Stopped, Kind::Again, Kind::Update, Kind::Filming, Kind::Filmed, Kind::FilmFull, Kind::FilmFailed, Kind::FilmKept].into_iter().enumerate() {
+        for (i, kind) in [Kind::Saved, Kind::Ready, Kind::Failed, Kind::NoGame, Kind::Hotkey, Kind::Stopped, Kind::Again, Kind::Update, Kind::Filming, Kind::Filmed, Kind::FilmFull, Kind::FilmFailed, Kind::FilmKept].into_iter().enumerate() {
             let t = Toast { kind, img: img.clone(), len: Some(30.0), hotkey: "F8".into(), keys: "F8 30 s, F9 2 min".into(), record: Some("Ctrl+F8".into()) };
             let (x, y) = (16.0 + (i % 2) as f32 * 300.0, 4.0 + (i / 2) as f32 * 100.0);
             c.set_origin(x, y);
@@ -6978,7 +6989,9 @@ mod tests {
             click(h, |a| *a == Act::Corner(3));
             click(h, |a| *a == Act::Date(1));
             click(h, |a| *a == Act::Folders);
+            click(h, |a| *a == Act::OnlyGame);
             let f = Settings::load();
+            assert!(f.only_game);
             assert_eq!((f.disk, f.corner, f.date, f.folders, f.discord), (true, 3, 1, true, false));
             // A mouse button as a key. It must not go back in the views.
             click(h, |a| *a == Act::Hotkey(1));

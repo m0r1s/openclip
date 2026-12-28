@@ -27,7 +27,8 @@ pub const WM_APP_SAVE: u32 = WM_APP + 5;
 /// The window pauses the recorder, or lets it go on.
 pub const WM_APP_PAUSE: u32 = WM_APP + 6;
 /// To the window: 0 = clip not saved, 1 = saved, 2 = a save starts, 3 = another state, 4 = there is a new version,
-/// 5 = a recording was saved, 6 = it was not possible, 7 = its file is not ready yet.
+/// 5 = a recording was saved, 6 = it was not possible, 7 = its file is not ready yet,
+/// 8 = no clip, because only the game is recorded and there was none.
 pub const WM_APP_EVENT: u32 = WM_APP + 7;
 /// The tray menu asks for one of the `CMD_` numbers.
 pub const WM_APP_COMMAND: u32 = WM_APP + 8;
@@ -213,6 +214,7 @@ impl App {
             sound_device: s.sound_device.clone(),
             mic_device: s.mic_device.clone(),
             disk: s.disk,
+            only_game: s.only_game,
             test: false,
             probe: 0,
             trim: true,
@@ -239,8 +241,12 @@ impl App {
     /// `sure`: see `Follow::look`.
     unsafe fn aim(&mut self, sure: bool) {
         let game = self.watch.playing.as_ref().map_or(0, |g| g.window);
+        self.shared.window.store(game, Ordering::Relaxed);
         let auto = self.follow.look(self.watch.front(), game, sure);
-        let want = self.chosen.clone().unwrap_or(auto);
+        // With only the game, its screen is the right one, also while the user looks at another.
+        let chosen = self.chosen.clone().filter(|_| !self.settings.only_game);
+        let by_user = chosen.is_some();
+        let want = if self.settings.only_game { crate::screens::shows(game).unwrap_or_default() } else { chosen.unwrap_or(auto) };
         if want.is_empty() || want == self.screen_now {
             return;
         }
@@ -249,7 +255,7 @@ impl App {
         let other = self.sized != size(&want);
         crate::log::note(format!("Goes to screen {}", want.trim_start_matches(|c: char| !c.is_ascii_digit())));
         self.screen_now = want;
-        let again = other && (new_game || self.chosen.is_some()) && !self.paused;
+        let again = other && (new_game || by_user) && !self.paused;
         // A recording must not end in the middle. It goes on with the size that it has.
         self.later |= again && self.filming();
         if again && !self.filming() {
@@ -351,6 +357,7 @@ impl App {
         self.shared.notify.store(self.hwnd.0 as isize, Ordering::Relaxed);
         *self.shared.name.lock().unwrap() = self.naming();
         *self.shared.screen.lock().unwrap() = self.screen_now.clone();
+        self.shared.window.store(self.watch.playing.as_ref().map_or(0, |g| g.window), Ordering::Relaxed);
         self.shared.mic_volume.store(self.settings.mic_volume, Ordering::Relaxed);
         // The main screen has its left upper corner at 0, 0.
         let now = &self.screen_now;
@@ -368,9 +375,23 @@ impl App {
             crate::log::note(game.as_ref().map_or("The game is closed".to_string(), |g| format!("Game: {g}")));
             self.noted = game;
         }
-        *self.shared.film_game.lock().unwrap() = self.watch.game(1);
+        *self.shared.film_game.lock().unwrap() = self.game(1);
         self.aim(false);
         self.tell_discord();
+    }
+
+    /// The game of the last looks. With only the game in the picture, it counts also when the user was in a chat.
+    fn game(&self, looks: usize) -> Option<String> {
+        self.watch.game(looks).or_else(|| self.watch.playing.as_ref().filter(|_| self.settings.only_game).map(|g| g.name.clone()))
+    }
+
+    /// Only the game is recorded, and there is no game. The user must know why no clip comes.
+    fn no_game(&self) {
+        crate::log::note("No clip: only the game is recorded, and there was no game");
+        unsafe { tell(8) };
+        if self.settings.popup || self.settings.sound {
+            popup("nogame", None);
+        }
     }
 
     /// Save a clip with the length of key `i`.
@@ -384,9 +405,12 @@ impl App {
             crate::log::note("No clip: the recorder does not work at the moment");
             return recorder::saved(&self.shared, None);
         }
+        if self.settings.only_game && self.shared.unseen.load(Ordering::Relaxed) >= k.seconds * 1000 {
+            return self.no_game();
+        }
         tell(2);
         self.look();
-        *self.shared.game.lock().unwrap() = self.watch.game(k.seconds as usize / 2);
+        *self.shared.game.lock().unwrap() = self.game(k.seconds as usize / 2);
         self.shared.save.fetch_max(k.seconds, Ordering::Relaxed);
     }
 
@@ -397,6 +421,12 @@ impl App {
     /// Start a recording, or stop it. The replay goes on in both cases.
     unsafe fn film(&mut self) {
         let on = !self.filming();
+        if on && self.settings.only_game {
+            self.watch.see();
+            if self.watch.playing.is_none() {
+                return self.no_game();
+            }
+        }
         crate::log::note(if on { "The user starts a recording" } else { "The user stops the recording" });
         if on {
             if self.paused {

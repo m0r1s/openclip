@@ -159,6 +159,8 @@ pub struct Settings {
     pub mic_device: String,
     /// The id of the screen to record. Empty = automatic.
     pub screen: String,
+    /// Record only the game, not the other windows.
+    pub only_game: bool,
     /// Keep the replay in a temporary file, not in RAM.
     pub disk: bool,
     /// Loudness of the microphone in new clips, 0 to 200 percent.
@@ -216,6 +218,7 @@ impl Default for Settings {
             sound_device: String::new(),
             mic_device: String::new(),
             screen: String::new(),
+            only_game: false,
             disk: false,
             mic_volume: 100,
             popup: true,
@@ -344,6 +347,7 @@ impl Settings {
                 ("sound_device", _) => s.sound_device = v.into(),
                 ("mic_device", _) => s.mic_device = v.into(),
                 ("screen", _) => s.screen = v.into(),
+                ("only_game", _) => s.only_game = flag,
                 ("disk", _) => s.disk = flag,
                 ("corner", Some(n)) => s.corner = n.min(3),
                 ("date", Some(n)) => s.date = n.min(3),
@@ -383,7 +387,7 @@ impl Settings {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let text = format!(
-            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
+            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\nonly_game={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -411,6 +415,7 @@ impl Settings {
             self.screen,
             self.sound_device,
             self.mic_device,
+            self.only_game as u32,
             self.disk as u32,
             self.corner,
             self.date,
@@ -512,7 +517,7 @@ mod tests {
             assert!(new != old, "the test changes nothing");
             old.restarts(&new)
         };
-        let yes: [&dyn Fn(&mut Settings); 10] = [
+        let yes: [&dyn Fn(&mut Settings); 11] = [
             &|s| s.fps = 30,
             &|s| s.height = 720,
             &|s| s.quality = 50,
@@ -522,6 +527,8 @@ mod tests {
             &|s| s.sound_device = "x".into(),
             &|s| s.mic_device = "x".into(),
             &|s| s.disk = !s.disk,
+            // Else the buffer could still have pictures of other windows.
+            &|s| s.only_game = !s.only_game,
             &|s| s.clip_seconds = 600,
         ];
         let no: [&dyn Fn(&mut Settings); 21] = [

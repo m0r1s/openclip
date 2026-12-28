@@ -90,6 +90,12 @@ pub unsafe fn of(h: HWND) -> String {
     text(&info(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY)).szDevice)
 }
 
+/// The name of the screen that shows this window. None: it is closed or minimized.
+pub unsafe fn shows(h: isize) -> Option<String> {
+    let h = HWND(h as *mut _);
+    (!h.is_invalid() && IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()).then(|| of(h))
+}
+
 /// The screen with this name without the taskbar, and its monitor. Else the main screen.
 pub unsafe fn work_area(name: &str) -> (RECT, HMONITOR) {
     let main = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
@@ -131,7 +137,7 @@ impl Follow {
     /// `sure` = the user is in this window for a second. Else the next look must see the same screen again.
     pub unsafe fn look(&mut self, front: isize, game: isize, sure: bool) -> String {
         let h = |v: isize| HWND(v as *mut _);
-        let g = (game != 0 && IsWindow(h(game)).as_bool() && IsWindowVisible(h(game)).as_bool() && !IsIconic(h(game)).as_bool()).then(|| of(h(game)));
+        let g = shows(game);
         let f = (front != 0 && counts(h(front)) && !IsIconic(h(front)).as_bool()).then(|| of(h(front)));
         self.choose(f, g, front == game, sure, Instant::now())
     }
