@@ -38,7 +38,10 @@ impl Drop for Pane {
     }
 }
 
-/// The recording of our window. The newest picture stays open until the next one is there. There are two in all, so Windows
+/// The recording of our window. Windows loses one picture of video memory at each start of such a recording, and frees it
+/// only when the program ends (measured: 8 MB, however it is closed). So there must be few of them: see `rest`.
+///
+/// The newest picture stays open until the next one is there. There are two in all, so Windows
 /// makes only one new picture for each one that we take, and not 240 per second.
 struct Tape {
     pool: Direct3D11CaptureFramePool,
@@ -124,6 +127,14 @@ impl Mirror {
             }
         }
         Ok(())
+    }
+
+    /// The screen is recorded for a time. Our window stays, but it shows nothing, so there are no pictures. After it, `aim`.
+    pub unsafe fn rest(&mut self) {
+        if self.thumb != 0 {
+            let _ = DwmUnregisterThumbnail(std::mem::take(&mut self.thumb));
+        }
+        (self.game, self.size, self.works) = (0, (0, 0), false);
     }
 
     /// Fit the game into its place in the picture. Windows does this one time, and does not do it again when the game gets

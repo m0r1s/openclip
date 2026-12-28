@@ -758,9 +758,15 @@ impl Capture {
             if self.mirrored {
                 crate::log::note("Records the screen and cuts out the game");
                 self.told = (0, (0, 0));
-                (self.mirror, self.mirrored, self.hidden) = (None, false, Some(Hidden::Away));
+                (self.mirrored, self.hidden) = (false, Some(Hidden::Away));
                 self.view = None;
                 self.retry_at = now;
+                if let Some(m) = self.mirror.as_mut() {
+                    m.rest();
+                }
+            }
+            if let Some(m) = self.mirror.as_mut() {
+                m.live();
             }
             return None;
         }
