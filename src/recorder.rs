@@ -638,6 +638,8 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let (mut seen, mut noted) = (None, false);
     // The first frame with a game. Before it the picture is black, so no clip starts earlier.
     let mut first: Option<u64> = None;
+    // The frame number at which the user started a recording that waits for its first picture.
+    let mut asked: Option<u64> = None;
     crate::log::step("recording");
     while !shared.quit.load(Ordering::Relaxed) {
         shared.beat.fetch_add(1, Ordering::Relaxed);
@@ -829,7 +831,11 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         }
 
         let want = shared.film.load(Ordering::Relaxed);
-        if want && film.is_none() && fill_checked && ring.len() > 0 {
+        let since = if want && film.is_none() { *asked.get_or_insert(n) } else { asked = None; n };
+        // A recording starts at the last keyframe. From before the first game, that one is black. But a game that shows
+        // nothing for 3 s does not stop the recording.
+        let shows = !cfg.only_game || first.is_some_and(|f| ring.newest_key() >= Some(f)) || n - since >= 3 * fps as u64;
+        if want && film.is_none() && fill_checked && ring.len() > 0 && shows {
             let s = film::Setup {
                 folder: cfg.folder.clone(),
                 size: (w, h),

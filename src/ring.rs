@@ -268,6 +268,11 @@ impl Ring {
         self.frames.iter().filter(|f| f.index >= key).cloned().collect()
     }
 
+    /// The frame number of the newest keyframe.
+    pub fn newest_key(&self) -> Option<u64> {
+        self.keys.back().copied()
+    }
+
     pub fn len(&self) -> usize {
         self.frames.len()
     }

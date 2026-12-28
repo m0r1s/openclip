@@ -38,8 +38,9 @@ impl Drop for Pane {
     }
 }
 
-/// The recording of our window. Windows loses one picture of video memory at each start of such a recording, and frees it
-/// only when the program ends (measured: 8 MB, however it is closed). So there must be few of them: see `rest`.
+/// The recording of our window. A new start needs up to some seconds, so there are few of them: see `rest`. After each
+/// start, the counter of Windows for the video memory of this program shows 8 MB more until the program ends, but the
+/// memory in use on the card stays the same (measured over two hours).
 ///
 /// The newest picture stays open until the next one is there. There are two in all, so Windows
 /// makes only one new picture for each one that we take, and not 240 per second.
@@ -138,6 +139,11 @@ impl Mirror {
             let _ = DwmUnregisterThumbnail(std::mem::take(&mut self.thumb));
         }
         (self.game, self.size, self.works, self.early) = (0, (0, 0), false, false);
+    }
+
+    /// The game was away, for example minimized, and is back with the same size. The second picture after that can be black.
+    pub fn back(&mut self) {
+        (self.since, self.early) = (Instant::now(), false);
     }
 
     /// Fit the game into its place in the picture. Windows does this one time, and does not do it again when the game gets

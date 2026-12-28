@@ -817,6 +817,10 @@ impl Capture {
             self.fits += 1;
             let _ = m.fit();
         }
+        if self.hidden == Some(Hidden::Away) {
+            self.hidden = Some(Hidden::Moves);
+            m.back();
+        }
         // The size of the pictures. For a moment it can be another one than the size of the game.
         let size = m.size;
         let mut new = m.take();
