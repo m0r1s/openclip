@@ -1,5 +1,6 @@
-//! "Only the game": which part of the screen shows the game, and which windows lie over it.
+//! "Only the game", the second way: which part of the screen shows the game, and which windows lie over it.
 //!
+//! This is only for games with the screen for themselves, and for a PC where the first way (mirror.rs) does not work.
 //! Windows gives the picture of the whole screen. So each picture needs the answer to two questions: where is the
 //! game, and what is on top of it? The capture then takes only the part with the game, and paints the other windows
 //! black. When too much is hidden, the last picture of the game stays.
@@ -42,7 +43,7 @@ pub enum Hidden {
 
 /// Windows shows a window that goes away for some more pictures: it fades out. So its place stays black for this time.
 /// A game window that comes back grows from the taskbar. It must also stand still for this time.
-const CALM: Duration = Duration::from_millis(300);
+pub const CALM: Duration = Duration::from_millis(300);
 
 /// Windows have an edge of 7 pixels that nobody sees. A hidden taskbar leaves a line of 2 pixels.
 const EDGE: i32 = 8;

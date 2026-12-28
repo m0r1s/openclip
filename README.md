@@ -83,7 +83,7 @@ You can set up to four keys, each with its own clip length. "Custom" takes any l
 
 With more than one screen, click the one you want to record, or leave it on "Automatic". Then OpenClip records the screen with your game, also while you look at a chat on another one for a short time. Without a game it follows the window you work in.
 
-Turn on "Only the game" to keep the desktop and other windows out of your clips. If you go to another window, the picture stands still until you are back in the game. A small window over the game, like a message from Windows, becomes a black box. Overlays that clicks go through stay visible, such as a frame counter. Without a game there is no clip. The sound does not change: with desktop sound on, you still hear all programs.
+Turn on "Only the game" to keep the desktop and other windows out of your clips. If you go to another window, the picture stands still until you are back in the game. Messages and other windows over the game are not in the clip. An overlay that draws inside the picture of the game stays visible, such as some frame counters. Without a game there is no clip. The sound does not change: with desktop sound on, you still hear all programs.
 
 If your clips fill the disk, set a "Storage limit". After each new clip, the oldest ones go to the recycle bin until the rest fits. Favorites and everything from the last 24 hours always stay. Files in the recycle bin still need space until you empty it.
 

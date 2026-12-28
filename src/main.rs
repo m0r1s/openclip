@@ -18,6 +18,7 @@ mod log;
 mod media;
 mod motion;
 mod mp4;
+mod mirror;
 mod only;
 mod recorder;
 mod ring;

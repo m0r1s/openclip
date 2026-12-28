@@ -3,7 +3,9 @@
 //! mouse pointer. The video processor of the driver does it only when a GPU cannot do it with the shader:
 //! with a visible pointer it costs a game about four times more.
 
-use crate::only::{both, Area, Eye, Hidden, View};
+use crate::mirror::{self, Mirror};
+use crate::only::{both, place_of, Area, Eye, Hidden, View, CALM};
+use std::time::{Duration, Instant};
 use windows::core::{Interface, Result};
 use windows::Win32::Foundation::{HMODULE, RECT, TRUE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
@@ -242,7 +244,23 @@ pub struct Capture {
     view: Option<View>,
     /// Why the game is not visible now. Then the last picture of it stays.
     pub hidden: Option<Hidden>,
+    /// The picture of the game window alone (see mirror.rs). When that does not work, the screen is recorded and cut.
+    mirror: Option<Mirror>,
+    /// The pictures come from there now, and the screen duplication is closed.
+    mirrored: bool,
+    /// Only the screen until this time.
+    screen_until: Option<Instant>,
+    faults: u32,
+    /// The game has the screen for itself, and when that was looked at.
+    exclusive: (bool, Option<Instant>),
+    /// The game window, its size, and since when.
+    shown: (isize, (i32, i32), Instant),
+    /// The mouse pointer that `cur_tex` shows, and its hot spot.
+    cursor: (isize, (i32, i32)),
 }
+
+/// After a fault of the mirror, record the screen for this many seconds. Each more fault makes it four times longer.
+const NO_MIRROR: u64 = 30;
 
 impl Capture {
     /// `height` is the output height. 0 = the height of the screen.
@@ -324,6 +342,13 @@ impl Capture {
                 eye: Eye::default(),
                 view: None,
                 hidden: None,
+                mirror: None,
+                mirrored: false,
+                screen_until: None,
+                faults: 0,
+                exclusive: (false, None),
+                shown: (0, (0, 0), Instant::now()),
+                cursor: (0, (0, 0)),
             };
             c.open()?;
         crate::stamp("screen duplication open");
@@ -336,7 +361,10 @@ impl Capture {
 
     /// From now on record this screen. The size of the picture stays: a screen with another shape gets black bars.
     pub fn aim(&mut self, target: &str) {
-        if self.target != target {
+        if self.mirrored {
+            // The game window counts, and not the screen.
+            self.target = target.into();
+        } else if self.target != target {
             self.release();
             self.target = target.into();
             self.cur_visible = false;
@@ -697,7 +725,121 @@ impl Capture {
 
     /// The screen is gone: lock screen, administrator prompt, new screen mode or a driver reset.
     pub fn is_lost(&self) -> bool {
-        self.dupl.is_none()
+        self.dupl.is_none() && !self.mirrored
+    }
+
+    /// The newest picture of the game window alone. None: record the screen.
+    unsafe fn grab_mirror(&mut self, game: isize, wait_ms: u32) -> Option<bool> {
+        let now = Instant::now();
+        if self.exclusive.1.map_or(true, |t| now - t > Duration::from_millis(500)) {
+            self.exclusive = (game != 0 && mirror::exclusive(game), Some(now));
+            if self.mirror.as_ref().is_some_and(|m| !m.alive()) {
+                self.mirror = None;
+            }
+        }
+        if self.exclusive.0 || self.screen_until.is_some_and(|t| now < t) {
+            if self.mirrored {
+                crate::log::note("Records the screen and cuts out the game");
+                (self.mirror, self.mirrored, self.hidden) = (None, false, Some(Hidden::Away));
+                self.retry_at = now;
+            }
+            return None;
+        }
+        if !self.mirrored {
+            self.release();
+            (self.mirrored, self.dupl, self.keep, self.view) = (true, None, false, None);
+            (self.cur_visible, self.cursor.0) = (false, 0);
+        }
+        let place = if game == 0 { None } else { place_of(windows::Win32::Foundation::HWND(game as *mut _)) };
+        let size = place.map_or((0, 0), |p| (p[2] - p[0], p[3] - p[1]));
+        // No game, or its start window.
+        let Some(place) = place.filter(|_| size.0 >= 200 && size.1 >= 150) else {
+            self.hidden = Some(Hidden::Away);
+            std::thread::sleep(Duration::from_millis(wait_ms.min(50) as u64));
+            return Some(false);
+        };
+        if (game, size) != (self.shown.0, self.shown.1) {
+            self.shown = (game, size, now);
+        }
+        if self.mirror.as_ref().map_or(true, |m| (m.game, m.size) != (game, size)) {
+            self.hidden = Some(Hidden::Moves);
+            if now - self.shown.2 < CALM {
+                std::thread::sleep(Duration::from_millis(wait_ms.min(50) as u64));
+                return Some(false);
+            }
+            self.mirror = None;
+            match Mirror::new(&self.device, game, size) {
+                Ok(m) => self.mirror = Some(m),
+                Err(e) => return self.no_mirror(e.to_string()),
+            }
+        }
+        let m = self.mirror.as_mut().unwrap();
+        let mut new = m.take();
+        while new.is_none() && now.elapsed().as_millis() < wait_ms as u128 {
+            std::thread::sleep(Duration::from_millis(4));
+            new = m.take();
+        }
+        if !m.works {
+            if m.since.elapsed() > Duration::from_secs(2) {
+                return self.no_mirror("no picture in 2 s".into());
+            }
+            return Some(false);
+        }
+        let mut changed = new.is_some();
+        if let Some(t) = new {
+            if self.hidden == Some(Hidden::Moves) {
+                crate::log::note(format!("Records the window of the game alone, {} x {}", size.0, size.1));
+                self.faults = 0;
+                // From now on the "screen" is this window.
+                (self.turn, self.held, self.held_view) = (0, None, None);
+                self.in_views.clear();
+                if let Some(sh) = self.shader.as_mut() {
+                    sh.inputs.clear();
+                }
+                if (self.src_w, self.src_h) != (size.0 as u32, size.1 as u32) {
+                    (self.src_w, self.src_h) = (size.0 as u32, size.1 as u32);
+                    if let Err(e) = self.prepare() {
+                        return self.no_mirror(e.to_string());
+                    }
+                }
+            }
+            self.hidden = None;
+            self.desk = Some(t);
+        }
+        if self.hidden.is_none() && self.max_streams >= 2 {
+            changed |= self.look_at_pointer(game, place);
+        }
+        Some(changed)
+    }
+
+    fn no_mirror(&mut self, why: String) -> Option<bool> {
+        crate::log::note(format!("The window of the game cannot be recorded alone: {why}"));
+        self.screen_until = Some(Instant::now() + Duration::from_secs(NO_MIRROR * 4u64.pow(self.faults.min(4))));
+        self.faults += 1;
+        self.mirror = None;
+        // The next call opens the screen.
+        Some(false)
+    }
+
+    /// The mirror has no mouse pointer, so get it from Windows. True: it is another one, or at another place.
+    unsafe fn look_at_pointer(&mut self, game: isize, place: Area) -> bool {
+        let was = (self.cur_visible, self.cur_x, self.cur_y);
+        self.cur_visible = false;
+        if let Some((cursor, x, y)) = mirror::pointer(game, place) {
+            let new = cursor != self.cursor.0;
+            if new {
+                self.cursor = (cursor, (0, 0));
+                let Some(s) = mirror::shape(cursor) else { return was.0 };
+                pointer_pixels(&s.bytes, s.w, s.h, s.pitch, s.mono, s.masked, &mut self.pixels);
+                if self.upload_pointer(s.w as i32, s.h as i32).is_err() {
+                    return was.0;
+                }
+                self.cursor.1 = s.hot;
+            }
+            (self.cur_visible, self.cur_x, self.cur_y) = (true, x - self.cursor.1 .0, y - self.cursor.1 .1);
+            return new || was != (true, self.cur_x, self.cur_y);
+        }
+        was.0
     }
 
     /// Get the newest desktop image, if there is a new one. Waits up to `wait_ms` for one.
@@ -715,6 +857,9 @@ impl Capture {
     /// None: only a black image before the first real one.
     fn grab_once(&mut self, wait_ms: u32) -> Option<bool> {
         unsafe {
+            if let Some(changed) = self.only.and_then(|game| self.grab_mirror(game, wait_ms)) {
+                return Some(changed);
+            }
             if self.dupl.is_none() {
                 // Capture was lost (UAC prompt, lock screen, mode change). Try again twice a second.
                 let now = std::time::Instant::now();
@@ -878,7 +1023,7 @@ impl Capture {
 
     unsafe fn convert_with_shader(&mut self, target: &ID3D11Texture2D) -> Result<()> {
         // The input: the desktop image of Windows (direct mode) or our copy.
-        let desk = self.desk.clone().filter(|_| self.direct && self.frame_held);
+        let desk = self.desk.clone().filter(|_| self.mirrored || self.direct && self.frame_held);
         let source = match desk {
             Some(d) => d,
             None => {
@@ -1038,7 +1183,7 @@ impl Capture {
             };
             // The input: the desktop image of Windows (direct mode) or our copy.
             let mut input = None;
-            if self.direct && self.frame_held {
+            if self.mirrored || self.direct && self.frame_held {
                 if let Some(desk) = self.desk.clone() {
                     let key = desk.as_raw() as usize;
                     input = match self.in_views.iter().find(|v| v.0 == key) {
