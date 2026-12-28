@@ -111,12 +111,13 @@ It gets there by leaving the picture on the graphics card until it is encoded, a
 | <kbd>Ctrl</kbd> + <kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> | Library, editor, settings |
 | <kbd>Ctrl</kbd> + <kbd>F</kbd> | Search |
 | <kbd>Space</kbd> | Play and pause |
-| <kbd>←</kbd> <kbd>→</kbd> | Jump 5 seconds in the player, 1 second in the editor |
+| <kbd>←</kbd> <kbd>→</kbd> | Jump 5 seconds in the player, 1 second in the editor (with <kbd>Shift</kbd>: one picture) |
 | <kbd>↑</kbd> <kbd>↓</kbd> | Next or previous clip in the player, loudness in the editor |
 | <kbd>E</kbd> | Open the clip in the editor |
 | <kbd>F</kbd> | Full screen |
 | <kbd>S</kbd> | Split the clip at the playhead in the editor |
-| <kbd>Del</kbd> after a split | Remove the part at the playhead, or put it back |
+| <kbd>Del</kbd> after a split | Remove the part at the playhead |
+| Mouse wheel on the timeline | Zoom in and out (with <kbd>Shift</kbd>: move along the clip) |
 | <kbd>Ctrl</kbd> + <kbd>S</kbd> | Save the cut |
 | <kbd>Ctrl</kbd> + click | Select clips |
 | <kbd>Del</kbd> | Delete (it asks first) |

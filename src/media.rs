@@ -680,7 +680,7 @@ pub unsafe fn loud(path: &Path, a: f64, b: f64) -> Result<bool> {
 /// The streams that together are the complete sound. Empty: there are fewer than two, or the clip is from OpenClip.
 /// Windows plays only the last track. In clips of other programs that can be the microphone alone.
 unsafe fn tracks_to_play(path: &Path, go_on: &dyn Fn() -> bool) -> Result<Vec<u32>> {
-    if crate::cut::parts(path).contains(&true) {
+    if crate::cut::parts(path).0.contains(&true) {
         return Ok(vec![]);
     }
     let (list, len) = sounds(path)?;
@@ -1168,6 +1168,8 @@ pub struct Player {
     over: Cell<Option<std::time::Instant>>,
     /// The next jump. The player makes one jump at a time, so each one gives a picture.
     next: Cell<Option<f64>>,
+    /// The jump that runs now is only a way around, see `seek`. Its picture is not shown.
+    around: Cell<bool>,
     /// 1000 = the sound of the file.
     gain: Arc<AtomicU32>,
     parts: Arc<Parts>,
@@ -1191,7 +1193,7 @@ impl Player {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             me.run(&file, h, msg, Louder { gain: g, parts: p, tracks: t, ty: Default::default(), held: Default::default() });
         });
-        Player { start, bmp: None, frame: None, to: Cell::new(None), over: Cell::new(None), next: Cell::new(None), gain, parts, tracks, path: path.to_path_buf(), loading: Cell::new(false) }
+        Player { start, bmp: None, frame: None, to: Cell::new(None), over: Cell::new(None), next: Cell::new(None), around: Cell::new(false), gain, parts, tracks, path: path.to_path_buf(), loading: Cell::new(false) }
     }
     fn engine(&self) -> Option<&Engine> {
         self.start.engine.get()
@@ -1227,6 +1229,20 @@ impl Player {
         if self.to.get().is_some() {
             self.next.set(Some(t));
         } else {
+            // Windows leaves out a jump of less than some 10 ms, so the picture would stay. Go away and come back.
+            let near = (t - e.e.GetCurrentTime()).abs();
+            if near < 0.015 && self.frame.is_some() && !self.playing() {
+                if near < 0.0005 {
+                    return;
+                }
+                let far = if t > 0.3 { t - 0.2 } else { t + 0.2 };
+                self.to.set(Some(far));
+                self.next.set(Some(t));
+                self.over.set(None);
+                self.around.set(true);
+                let _ = e.e.SetCurrentTime(far);
+                return;
+            }
             self.to.set(Some(t));
             self.over.set(None);
             self.tracks.go(t);
@@ -1287,11 +1303,14 @@ impl Player {
         if e.e.IsSeeking().as_bool() {
             return came;
         }
-        let new = came | (new && e.copy(&mut self.bmp, &mut self.frame).is_ok());
+        let around = self.around.get();
+        let done = new;
+        let new = came | (new && !around && e.copy(&mut self.bmp, &mut self.frame).is_ok());
         // Where a clip has sound but no picture, the jump ends without a new picture.
         let late = self.to.get().is_some() && self.over.get().map_or_else(|| { self.over.set(Some(std::time::Instant::now())); false }, |o| o.elapsed().as_millis() > 250);
-        if new || late || self.to.get().is_none() {
+        if new || (around && done) || late || self.to.get().is_none() {
             self.to.set(None);
+            self.around.set(false);
             if let Some(t) = self.next.take() {
                 self.seek(t);
             }
@@ -1601,7 +1620,7 @@ mod tests {
             // Else the new one gets another name.
             let _ = std::fs::remove_file(&clip);
             crate::cut::tests::clip_with_parts(&clip);
-            assert_eq!(crate::cut::parts(&clip), [true; 3]);
+            assert_eq!(crate::cut::parts(&clip).0, [true; 3]);
             let mut p = Player::open(&clip, HWND::default(), 0);
             let t = std::time::Instant::now();
             p.load_parts();
@@ -1670,7 +1689,7 @@ mod tests {
                     let t = std::time::Instant::now();
                     assert_eq!(make_cut(&clip, &out, some_parts, &how).unwrap().len(), some_parts.len());
                     let ms = t.elapsed().as_millis();
-                    assert_eq!(crate::cut::parts(&out), left);
+                    assert_eq!(crate::cut::parts(&out).0, left);
                     let mix = some(&pcm(&out, 0.0, 4.4).unwrap());
                     let each: Vec<_> = (0..3).filter(|i| left[*i]).map(|i| {
                         let one = dir.join("one.part");
@@ -1910,6 +1929,46 @@ mod tests {
                 let a = t.elapsed().as_millis();
                 let k = frames(path, 12, 160).map_or(0, |v| v.len());
                 println!("   {} levels in {a} ms, {k} pictures in {} ms", l.len(), t.elapsed().as_millis() - a);
+            }
+        }
+    }
+
+    /// Small jumps: which time does the player give, and is the picture a new one?
+    #[test]
+    #[ignore]
+    fn small_steps() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
+            let f = std::env::var("OPENCLIP_TEST_FILES").unwrap();
+            let mut p = Player::open(Path::new(&f), HWND::default(), 0);
+            let mut was = vec![];
+            let go = |p: &mut Player, was: &mut Vec<u8>, what: &str| {
+                let t = std::time::Instant::now();
+                let mut line = String::new();
+                while (p.frame.is_none() || p.seeking()) && t.elapsed().as_secs() < 3 {
+                    let new = p.update();
+                    if let Some(e) = p.engine().filter(|_| line.len() < 300) {
+                        line += &format!(" {}:{:.4}{}{}", t.elapsed().as_millis(), e.e.GetCurrentTime(), if e.e.IsSeeking().as_bool() { "s" } else { "" }, if new { "N" } else { "" });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                let px = &p.frame.as_ref().unwrap().px;
+                println!("{what}: {} ms, at {:.4}, other picture {} |{line}", t.elapsed().as_millis(), p.pos(), *px != *was);
+                *was = px.to_vec();
+            };
+            go(&mut p, &mut was, "open");
+            p.seek(4.9958);
+            go(&mut p, &mut was, "4.9958");
+            for i in 1..=3 {
+                p.seek((299.0 + i as f64 + 0.15) / 60.0);
+                go(&mut p, &mut was, &format!("+{i}"));
+            }
+            // One picture of 120 in a second, and less.
+            for i in 1..=4 {
+                p.seek(5.0 + i as f64 / 120.0);
+                go(&mut p, &mut was, &format!("120: {i}"));
+                assert!((p.pos() - 5.0 - i as f64 / 120.0).abs() < 0.001);
             }
         }
     }

@@ -725,10 +725,15 @@ impl Overlap {
     }
 }
 
-/// Which separate sounds the clip has.
-pub fn parts(src: &Path) -> [bool; 3] {
+/// Which separate sounds the clip has, and how long one picture is in seconds (0 = not known).
+pub fn parts(src: &Path) -> ([bool; 3], f64) {
     let list = File::open(src).and_then(|mut f| index(&mut f)).map_or(vec![], |x| x.1);
-    [0, 1, 2].map(|i| list.iter().any(|t| t.part == Some(i)))
+    let step = list.iter().find(|t| t.video).map_or(0.0, |t| {
+        let mut v: Vec<u64> = t.samples.windows(2).map(|s| s[1].dts.saturating_sub(s[0].dts) as u64).collect();
+        v.sort();
+        v.get(v.len() / 2).map_or(0.0, |d| *d as f64 / t.scale.max(1) as f64)
+    });
+    ([0, 1, 2].map(|i| list.iter().any(|t| t.part == Some(i))), step)
 }
 
 /// Write one separate sound of a clip from `a` to `b` seconds to its own file. Returns the place of `a` in that file.

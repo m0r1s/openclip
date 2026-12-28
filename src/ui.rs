@@ -133,8 +133,13 @@ impl Snip {
     }
 }
 
-/// `Ui::cut`, `Ui::marks` and `Ui::holes`.
-type Shape = ((f64, f64), Vec<f64>, Vec<(f64, f64)>);
+/// A part of the clip that stays, in seconds. The `id` stays the same while the user pulls its ends.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Part {
+    id: u32,
+    a: f64,
+    b: f64,
+}
 
 struct Undo {
     files: Vec<Binned>,
@@ -259,12 +264,19 @@ enum Act {
     Full,
     Play,
     Seek,
+    /// The start of the first part and the end of the last one.
     TrimA,
     TrimB,
+    /// The start (false) or the end (true) of a part between them.
+    End(usize, bool),
+    /// The line under a timeline that is zoomed in.
+    Pan,
     /// Split the clip at the playhead.
     Split,
-    /// The part at the playhead goes away, or comes back.
+    /// The part at the playhead goes away.
     PartGone,
+    /// What is missing at the playhead comes back.
+    PartBack,
     /// The last change of the timeline goes back.
     StepBack,
     SaveMenu,
@@ -439,8 +451,8 @@ enum Done {
     Thumb(PathBuf, Option<Img>, Option<f64>),
     Strip(PathBuf, usize, Img),
     Levels(PathBuf, Vec<f32>),
-    /// Which separate sounds the clip has.
-    Parts(PathBuf, [bool; 3]),
+    /// Which separate sounds the clip has, and the length of one picture.
+    Parts(PathBuf, ([bool; 3], f64)),
     /// How much of the file for Discord is done, then the file.
     Step(f32),
     /// True: the copy has no sound, because Windows cannot decode it.
@@ -641,19 +653,27 @@ struct Ui {
     wave: Vec<f32>,
     wave_was: Vec<f32>,
     wave_nr: u32,
-    cut: (f64, f64),
-    /// Where the user split the clip.
-    marks: Vec<f64>,
-    /// The parts in the middle that go away.
-    holes: Vec<(f64, f64)>,
-    /// Start and end, splits and holes before each change, for Ctrl+Z.
-    steps: Vec<Shape>,
+    /// The parts that stay, in order. Two that touch are a split. Empty: the clip is not open yet.
+    pieces: Vec<Part>,
+    piece_nr: u32,
+    /// `pieces` before each change, for Ctrl+Z.
+    steps: Vec<Vec<Part>>,
+    /// The part that went away or came back just now: from, to, away.
+    fade: Option<(f64, f64, bool, Instant)>,
+    /// The part of the timeline that is visible, from 0 to 1, and where it is just now on its way there.
+    look: (f64, f64),
+    seen: (f64, f64),
+    /// While the user pulls an end: from the mouse to the end in pixels, and where the playhead was.
+    grab: (f32, f64),
+    pan_from: f64,
     /// Loudness of the new clip. 1.0 = no change.
     gain: f32,
     /// Game, voice and microphone: the level, and false when it is off.
     parts: [(f32, bool); 3],
     /// Which of them the open clip has.
     has: [bool; 3],
+    /// The length of one picture in seconds.
+    one: f64,
     /// The loudness and the mouse at the start of a drag.
     gain_from: (f32, f32),
     /// The place of the timeline, for the level line.
@@ -870,6 +890,9 @@ fn thumbs(queue: Arc<Queue>, done: Sender<Done>, hwnd: isize) {
     }
 }
 
+/// The shortest part. An encoder needs some pictures.
+const LEAST: f64 = 0.2;
+
 /// The length of all parts together.
 fn long(parts: &[(f64, f64)]) -> f64 {
     parts.iter().map(|p| p.1 - p.0).sum()
@@ -1031,6 +1054,7 @@ impl Ui {
             gain: 1.0,
             parts: [(1.0, true); 3],
             has: [false; 3],
+            one: 0.0,
             gain_from: (1.0, 0.0),
             wave_box: R::default(),
             saving: false,
@@ -1089,10 +1113,14 @@ impl Ui {
             content: 0.0,
             player: None,
             strip: vec![],
-            cut: (0.0, 0.0),
-            marks: vec![],
-            holes: vec![],
+            pieces: vec![],
+            piece_nr: 0,
             steps: vec![],
+            fade: None,
+            look: (0.0, 1.0),
+            seen: (0.0, 1.0),
+            grab: (0.0, 0.0),
+            pan_from: 0.0,
             drag_pos: None,
             full: None,
             moved: Instant::now(),
@@ -1809,7 +1837,7 @@ impl Ui {
     /// The cut is on the disk. Call this while the timeline still shows the old clip.
     unsafe fn cut_off(&mut self) {
         let (t, len) = (self.wave_box, self.length());
-        if self.mo.still || self.full.is_some() || !self.is_cut() || len <= 0.0 || t.w <= 0.0 {
+        if self.mo.still || self.full.is_some() || !self.is_cut() || len <= 0.0 || t.w <= 0.0 || self.seen.1 - self.seen.0 < 0.999 {
             return;
         }
         let (g, k, n) = (&*(&self.g as *const Gfx), self.scale, STRIP as f32);
@@ -2528,26 +2556,31 @@ impl Ui {
 
     fn is_cut(&self) -> bool {
         let l = self.length();
-        l > 0.0 && self.cut.1 > 0.0 && (self.cut.0 > 0.05 || self.cut.1 < l - 0.05 || self.kept().len() > 1)
+        let (a, b) = self.ends();
+        l > 0.0 && b > 0.0 && (a > 0.05 || b < l - 0.05 || self.kept().len() > 1)
     }
 
-    /// The parts of the timeline: from, to, and if it stays.
-    fn segments(&self) -> Vec<(f64, f64, bool)> {
-        let (a, b) = (self.cut.0, if self.cut.1 > 0.0 { self.cut.1 } else { self.length() });
-        let mut at = vec![a];
-        at.extend(self.marks.iter().copied().filter(|m| *m > a + 0.01 && *m < b - 0.01));
-        at.push(b);
-        at.windows(2).map(|w| (w[0], w[1], !self.holes.iter().any(|h| h.0 < (w[0] + w[1]) / 2.0 && h.1 > (w[0] + w[1]) / 2.0))).collect()
+    /// The start of the first part and the end of the last one. (0, 0) before the clip is open.
+    fn ends(&self) -> (f64, f64) {
+        (self.pieces.first().map_or(0.0, |p| p.a), self.pieces.last().map_or(0.0, |p| p.b))
+    }
+
+    fn piece(&mut self, a: f64, b: f64) -> Part {
+        self.piece_nr += 1;
+        Part { id: self.piece_nr, a, b }
+    }
+
+    fn set_pieces(&mut self, list: &[(f64, f64)]) {
+        self.pieces = list.iter().map(|p| self.piece(p.0, p.1)).collect();
     }
 
     /// What the new clip has: from, to. A split alone changes nothing.
     fn kept(&self) -> Vec<(f64, f64)> {
         let mut v: Vec<(f64, f64)> = vec![];
-        for (a, b, stays) in self.segments() {
+        for p in &self.pieces {
             match v.last_mut() {
-                _ if !stays => {}
-                Some(l) if l.1 == a => l.1 = b,
-                _ => v.push((a, b)),
+                Some(l) if p.a - l.1 < 0.001 => l.1 = p.b,
+                _ => v.push((p.a, p.b)),
             }
         }
         v
@@ -2569,31 +2602,78 @@ impl Ui {
     }
 
     /// The part at the playhead.
-    fn segment_here(&self) -> Option<(f64, f64, bool)> {
+    fn piece_here(&self) -> Option<usize> {
         let pos = self.position().0;
-        self.segments().into_iter().rev().find(|s| pos >= s.0 - 0.001 && pos < s.1 + 0.001)
+        self.pieces.iter().rposition(|p| pos >= p.a - 0.001 && pos < p.b + 0.001)
     }
 
-    /// Very short parts help nobody, and an encoder needs some pictures.
-    fn can_split(&self) -> bool {
-        const LEAST: f64 = 0.2;
+    /// The playhead is at a place that is not in the new clip: from, to, and the place of a part there in `pieces`.
+    fn gap_here(&self) -> Option<(f64, f64, usize)> {
         let pos = self.position().0;
-        self.cut.1 > 0.0 && !self.saving && self.segment_here().map_or(false, |s| s.2 && pos >= s.0 + LEAST && pos <= s.1 - LEAST)
+        if self.pieces.is_empty() || self.piece_here().is_some() {
+            return None;
+        }
+        let i = self.pieces.iter().take_while(|p| p.b <= pos).count();
+        let a = if i > 0 { self.pieces[i - 1].b } else { 0.0 };
+        let b = self.pieces.get(i).map_or(self.length(), |p| p.a);
+        (b - a >= 0.05).then_some((a, b, i))
+    }
+
+    /// Go to the next picture, or the one before.
+    unsafe fn next_picture(&mut self, on: bool) {
+        let one = if self.one > 0.0 { self.one } else { 1.0 / 60.0 };
+        if let Some(p) = &self.player {
+            p.play(false);
+            // A little after the start of the picture, so that no rounding gives the one before.
+            let now = (p.pos() / one + 0.01).floor();
+            p.seek(((now + if on { 1.0 } else { -1.0 }).max(0.0) + 0.15) * one);
+            self.jumped = Instant::now();
+            self.animate();
+        }
+    }
+
+    fn can_split(&self) -> bool {
+        let pos = self.position().0;
+        !self.saving && self.down.is_none() && self.piece_here().map_or(false, |i| pos >= self.pieces[i].a + LEAST && pos <= self.pieces[i].b - LEAST)
     }
 
     fn remember(&mut self) {
-        let now = (self.cut, self.marks.clone(), self.holes.clone());
-        if self.steps.last() != Some(&now) {
-            self.steps.push(now);
+        if self.steps.last() != Some(&self.pieces) {
+            self.steps.push(self.pieces.clone());
         }
     }
 
-    /// The marks at the ends never stand at a part that goes away.
-    fn tidy_ends(&mut self) {
-        let v = self.kept();
-        if let (Some(a), Some(b)) = (v.first(), v.last()) {
-            self.cut = (a.0, b.1);
+    /// Which end of which part this is.
+    fn end_of(&self, a: &Act) -> Option<(usize, bool)> {
+        match a {
+            Act::TrimA => Some((0, false)),
+            Act::TrimB => Some((self.pieces.len().max(1) - 1, true)),
+            Act::End(i, end) => Some((*i, *end)),
+            _ => None,
         }
+        .filter(|e| e.0 < self.pieces.len())
+    }
+
+    /// Make the timeline larger (`by` < 1) or smaller around this place on the screen.
+    fn zoom(&mut self, x: f32, by: f64) {
+        let (t, (lo, hi), len) = (self.wave_box, self.look, self.length());
+        if len <= 0.0 || t.w <= 0.0 {
+            return;
+        }
+        let f = ((x - t.x) / t.w).clamp(0.0, 1.0) as f64;
+        let w = ((hi - lo) * by).clamp((1.5 / len).min(1.0), 1.0);
+        self.pan(lo + f * (hi - lo) - f * w, w);
+    }
+
+    fn pan(&mut self, lo: f64, w: f64) {
+        let lo = lo.clamp(0.0, 1.0 - w);
+        self.look = if w > 0.999 { (0.0, 1.0) } else { (lo, lo + w) };
+    }
+
+    /// The time at this place of the timeline.
+    fn time_at(&self, t: R, x: f32) -> f64 {
+        let (lo, hi) = if self.view.page == Page::Editor { self.seen } else { (0.0, 1.0) };
+        (lo + ((x - t.x) / t.w).clamp(0.0, 1.0) as f64 * (hi - lo)).clamp(0.0, 1.0) * self.length()
     }
 
     /// The player is in a part that goes away: the start of the next one.
@@ -2843,11 +2923,46 @@ impl Ui {
         self.wave_box = t;
         c.sunk(r(t.x - 14.0, t.y - 3.0, t.w + 28.0, t.h + 6.0), 9.0);
         self.hits.push((t, Act::Seek));
-        // Each new picture fades over the one of the clip before.
-        let n = STRIP as f32;
-        for (i, (old, new, at)) in self.strip.iter().enumerate() {
-            let x = t.x + t.w * i as f32 / n;
-            let q = r(x, t.y, (t.w / n + 0.5).min(t.right() - x), t.h);
+        // Also a little above it: there is the head of the playhead.
+        self.hits.insert(self.hits.len() - 1, (r(t.x, t.y - 11.0, t.w, 11.0), Act::Seek));
+        // The part of the clip that is visible. The playhead stays in it.
+        let (lo, hi) = self.look;
+        let f = self.position().0 / len;
+        if hi - lo < 1.0 && self.down.is_none() && (playing || self.jumped.elapsed().as_millis() < 300) && (f < lo || f > hi) {
+            self.pan(f - 0.1 * (hi - lo), hi - lo);
+        }
+        // At the border, the timeline goes on under the mouse.
+        if hi - lo < 1.0 && self.down.as_ref().map_or(false, |d| d.0 == Act::Seek || self.end_of(&d.0).is_some()) {
+            let x = self.mouse.0;
+            let way = if x < t.x + 6.0 { -1.0 } else if x > t.right() - 6.0 { 1.0 } else { 0.0 };
+            if way != 0.0 && (way < 0.0 && lo > 0.0 || way > 0.0 && hi < 1.0) {
+                self.pan(lo + way * (hi - lo) * 0.8 * self.mo.step() as f64, hi - lo);
+                self.drag();
+                self.mo.busy = true;
+            }
+        }
+        let ms = if self.is_down(&Act::Pan) { 0.0 } else { 30.0 };
+        let lo = self.mo.px("looka", (self.look.0 * 1e6) as f32, ms) as f64 / 1e6;
+        let hi = self.mo.px("lookb", (self.look.1 * 1e6) as f32, ms) as f64 / 1e6;
+        self.seen = (lo, hi.max(lo + 1e-4));
+        let zoom = (1.0 / (self.seen.1 - lo)) as f32;
+        let fx = |f: f32| t.x + t.w * ((f as f64 - lo) as f32 * zoom);
+        let zoomed = zoom > 1.001;
+        if zoomed {
+            c.clip(t, 0.0);
+        }
+        // Each new picture fades over the one of the clip before. Zoomed in, each one is there several times.
+        let more = zoom.round().max(1.0) as usize;
+        let n = (STRIP * more) as f32;
+        for j in 0..STRIP * more {
+            let (x, end) = (fx(j as f32 / n), fx((j + 1) as f32 / n) + 0.5);
+            if end < t.x || x > t.right() {
+                continue;
+            }
+            let i = j / more;
+            // Before the clip is open there are no pictures.
+            let Some((old, new, at)) = self.strip.get(i) else { break };
+            let q = r(x, t.y, if zoomed { end - x } else { (end - x).min(t.right() - x) }, t.h);
             let k = if self.mo.still { 1.0 } else { (at.elapsed().as_secs_f32() / 0.15).min(1.0) };
             if let (Some(im), true) = (old, k < 1.0 || new.is_none()) {
                 c.image(&format!("strip{i}o"), im, q, 0.0);
@@ -2885,71 +3000,139 @@ impl Ui {
             let at = |v: &[f32], i: usize| v.get(i).copied().unwrap_or(0.0);
             let g = self.mo.px("gainv", self.gain * 100.0, if self.is_down(&Act::Gain) { 0.0 } else { 34.0 }) / 100.0;
             let pts: Vec<(f32, f32)> = (0..count)
-                .map(|i| (t.x + t.w * i as f32 / (count - 1) as f32, wave_place(t, g, at(&self.wave_was, i) * (1.0 - k) + at(&self.wave, i) * k)))
+                .map(|i| (fx(i as f32 / (count - 1) as f32), wave_place(t, g, at(&self.wave_was, i) * (1.0 - k) + at(&self.wave, i) * k)))
                 .collect();
             c.fill(t, 0.0, C(0, 0.28 * calm));
             c.line(&pts, C(0, 0.4 * calm), 3.0 + l);
             c.line(&pts, wa((0.7 + 0.3 * l) * calm), 1.3 + 0.7 * l);
         }
-        let end = if self.cut.1 > 0.0 { self.cut.1 } else { len };
-        // The marks follow the mouse at once, and glide at all other times.
-        let ms = if self.down.is_some() { 0.0 } else { 34.0 };
+        if zoomed {
+            c.unclip();
+        }
         if self.dust.as_ref().map_or(false, |a| a.clips.is_empty()) {
             self.draw_dust(c);
         }
-        let (pa, pb, ms) = match &self.snip {
-            Some(s) => (s.ends().0, s.ends().1, 0.0),
-            None => ((self.cut.0 / len) as f32, (end / len) as f32, ms),
+        if zoomed {
+            // The ends of the clip can be just outside.
+            c.clip(r(t.x - 14.0, t.y - 12.0, t.w + 28.0, t.h + 18.0), 0.0);
+        }
+        let list = if self.snip.is_some() || self.pieces.is_empty() { vec![Part { id: 0, a: 0.0, b: len }] } else { self.pieces.clone() };
+        let ends = self.snip.as_ref().map(|s| s.ends());
+        // An end follows the mouse at once, and glides at all other times.
+        let ms = if self.down.is_some() || ends.is_some() { 0.0 } else { 34.0 };
+        let at: Vec<(f32, f32)> = list
+            .iter()
+            .map(|p| {
+                let (a, b) = ends.unwrap_or(((p.a / len) as f32, (p.b / len) as f32));
+                let mut go = |end: bool, f: f32| fx(self.mo.px(("end", p.id, end), f * 1e6, ms) / 1e6);
+                (go(false, a), go(true, b))
+            })
+            .collect();
+        // What goes away is dark. When it turns to dust, it gets its light back.
+        let full = 0.78 * self.snip.as_ref().map_or(1.0, |s| (1.0 - s.t / 0.12).max(0.0));
+        let dark = |a: f32, b: f32, k: f32| {
+            let (a, b) = (a.max(t.x), b.min(t.right()));
+            if b > a && k > 0.0 {
+                c.fill(r(a, t.y, b - a, t.h), 0.0, C(0x090909, full * k));
+            }
         };
-        let xa = t.x + t.w * self.share("cuta", pa, ms);
-        let xb = t.x + t.w * self.share("cutb", pb, ms);
-        // The parts that go away are dark. When they turn to dust, they get their light back.
-        let dark = C(0x090909, 0.78 * self.snip.as_ref().map_or(1.0, |s| (1.0 - s.t / 0.12).max(0.0)));
-        c.fill(r(t.x, t.y, xa - t.x, t.h), 0.0, dark);
-        c.fill(r(xb, t.y, t.right() - xb, t.h), 0.0, dark);
-        let (ha, hb) = (r(xa - 12.0, t.y - 3.0, 12.0, t.h + 6.0), r(xb, t.y - 3.0, 12.0, t.h + 6.0));
-        // The parts between the splits. The one at the playhead has the white frame, and one that goes away has none.
-        let list = if self.snip.is_some() { vec![(0.0, len, true)] } else { self.segments() };
-        let here = self.segment_here().map(|s| s.0);
-        let count = list.len();
-        for (i, (a, b, stays)) in list.into_iter().enumerate() {
-            let key = (a * 1000.0).round() as i64;
-            let (first, last) = (i == 0, i + 1 == count);
-            let x0 = if first { xa } else { t.x + t.w * (a / len) as f32 + 1.5 };
-            let x1 = if last { xb } else { t.x + t.w * (b / len) as f32 - 1.5 };
-            let off = self.mo.on(("hole", key), !stays, 40.0);
-            if off > 0.0 {
-                c.fill(r(x0, t.y, x1 - x0, t.h), 0.0, C(0x090909, 0.78 * off));
-            }
-            if !first {
-                c.fill(r(x0 - 3.0, t.y - 3.0, 3.0, t.h + 6.0), 0.0, WELL);
-            }
-            let me = self.mo.to(("here", key), 0.0, (count == 1 || here == Some(a)) as u32 as f32, 34.0);
-            let light = if count == 1 { WHITE } else { wa((0.38 + 0.62 * me) * (1.0 - off) + 0.5 * me * off) };
-            let (l0, l1) = (if first { xa - 4.0 } else { x0 }, if last { xb + 4.0 } else { x1 });
-            c.fill(r(l0, t.y - 3.0, l1 - l0, 2.0), 0.0, light);
-            c.fill(r(l0, t.bottom() + 1.0, l1 - l0, 2.0), 0.0, light);
-            if count > 1 && me > 0.0 {
-                let side = C(light.0, light.1 * me);
-                if !first {
-                    c.fill(r(x0, t.y - 1.0, 2.0, t.h + 2.0), 0.0, side);
+        let fade = self.fade.map(|(a, b, gone, since)| (fx((a / len) as f32), fx((b / len) as f32), gone, if self.mo.still { 1.0 } else { (since.elapsed().as_secs_f32() / 0.16).min(1.0) })).filter(|f| f.3 < 1.0);
+        self.mo.busy |= fade.is_some();
+        if fade.is_none() {
+            self.fade = None;
+        }
+        let mut x = fx(0.0);
+        for (a, b) in at.iter().copied().chain([(fx(1.0), 0.0)]) {
+            match fade {
+                Some((from, to, true, k)) => {
+                    let (from, to) = (from.clamp(x, a.max(x)), to.clamp(x, a.max(x)));
+                    dark(x, from, 1.0);
+                    dark(from, to, k);
+                    dark(to, a, 1.0);
                 }
-                if !last {
-                    c.fill(r(x1 - 2.0, t.y - 1.0, 2.0, t.h + 2.0), 0.0, side);
+                _ => dark(x, a, 1.0),
+            }
+            x = b;
+        }
+        if let Some((from, to, false, k)) = fade {
+            dark(from, to, 1.0 - k);
+        }
+        // Each part has a frame and two ends to pull. The one at the playhead is white.
+        let (count, here) = (list.len(), if self.snip.is_some() { Some(0) } else { self.piece_here() });
+        for (i, p) in list.iter().enumerate() {
+            let (xa, xb) = at[i];
+            let me = self.mo.to(("here", p.id), 0.0, (count == 1 || here == Some(i)) as u32 as f32, 30.0);
+            let wide = xb - xa;
+            // The room on each side. An end lies outside of its part when there is room, else on it.
+            let (left, right) = (if i > 0 { xa - at[i - 1].1 } else { f32::MAX }, if i + 1 < count { at[i + 1].0 - xb } else { f32::MAX });
+            let own = |room: f32| if room == f32::MAX { 12.0 } else { 9f32.min(wide / 3.0).max(3.0) };
+            let (wa_, wb_) = (own(left), own(right));
+            let (oa, ob) = ((left / 2.0).min(wa_), (right / 2.0).min(wb_));
+            let qa = r(xa - oa + if left < 1.0 { 1.0 } else { 0.0 }, t.y - 3.0, wa_, t.h + 6.0);
+            let qb = r(xb + ob - wb_ - if right < 1.0 { 1.0 } else { 0.0 }, t.y - 3.0, wb_, t.h + 6.0);
+            if left < 1.0 {
+                c.fill(r(xa - 1.0, t.y - 3.0, 2.0, t.h + 6.0), 0.0, WELL);
+            }
+            let ends = [(qa, left, if i == 0 { Act::TrimA } else { Act::End(i, false) }), (qb, right, if i + 1 == count { Act::TrimB } else { Act::End(i, true) })];
+            let light = mix(C(0x7c7c7c, 1.0), WHITE, me);
+            // Zoomed in, the frame ends with the picture.
+            let (l0, l1) = (if xa < t.x - 0.5 { t.x } else { qa.x + qa.w / 2.0 }, if xb > t.right() + 0.5 { t.right() } else { qb.x + qb.w / 2.0 });
+            c.fill(r(l0, t.y - 3.0, (l1 - l0).max(0.0), 2.0), 0.0, light);
+            c.fill(r(l0, t.bottom() + 1.0, (l1 - l0).max(0.0), 2.0), 0.0, light);
+            for (q, room, a) in ends {
+                // Some room around it, but never over the end of the next part.
+                let (more, less) = ((room / 2.0 - q.w).clamp(0.0, 4.0), 3f32.min(wide / 6.0));
+                let b = if matches!(a, Act::TrimA | Act::End(_, false)) { r(q.x - more, q.y - 3.0, q.w + more + less, q.h + 6.0) } else { r(q.x - less, q.y - 3.0, q.w + more + less, q.h + 6.0) };
+                let there = b.right() > t.x - 13.0 && b.x < t.right() + 13.0;
+                let k = if there { self.lit(b, &a).min(1.0) } else { 0.0 };
+                c.fill(q, 4f32.min(q.w / 2.0), mix(light, WHITE, k));
+                if q.w > 5.0 {
+                    let g = 5.0 * k;
+                    c.fill(r(q.x + q.w / 2.0 - 1.0, q.y + q.h / 2.0 - 7.0 - g, 2.0, 14.0 + 2.0 * g), 1.0, C(0x4a4a4a, 1.0));
                 }
             }
         }
-        for (q, a) in [(ha, Act::TrimA), (hb, Act::TrimB)] {
-            let k = self.lit(q.grow(3.0), &a).min(1.0);
-            c.fill(q, 4.0, WHITE);
-            let g = 5.0 * k;
-            c.fill(r(q.x + 5.0, q.y + q.h / 2.0 - 7.0 - g, 2.0, 14.0 + 2.0 * g), 1.0, C(0x555555, 1.0));
+        // Where the playhead was before the user took an end. The end holds on to it.
+        let pull = self.down.as_ref().and_then(|d| self.end_of(&d.0));
+        if pull.is_some() {
+            let x = fx((self.grab.1 / len) as f32);
+            if x >= t.x && x <= t.right() {
+                c.fill(r(x - 0.5, t.y - 7.0, 1.0, t.h + 14.0), 0.0, wa(0.6));
+            }
         }
         let (pos, ms) = self.position();
-        let at = t.w * self.share("mark", (pos / len) as f32, ms);
-        let px = (t.x + at).clamp(t.x + 1.0, t.right() - 1.0);
-        c.fill(r(px - 2.0, t.y - 5.0, 4.0, t.h + 10.0), 2.0, C(0, 0.55));
-        c.fill(r(px - 1.0, t.y - 5.0, 2.0, t.h + 10.0), 1.0, WHITE);
+        let px = fx(self.mo.px("mark", (pos / len) as f32 * 1e6, ms) / 1e6);
+        let px = if zoomed { px } else { px.clamp(t.x + 1.0, t.right() - 1.0) };
+        if pull.is_none() && px > t.x - 1.0 && px < t.right() + 1.0 {
+            c.fill(r(px - 2.0, t.y - 5.0, 4.0, t.h + 10.0), 2.0, C(0, 0.55));
+            c.fill(r(px - 1.0, t.y - 6.0, 2.0, t.h + 11.0), 1.0, WHITE);
+            c.fill(r(px - 5.0, t.y - 11.0, 10.0, 7.0), 3.0, WHITE);
+        }
+        if zoomed {
+            c.unclip();
+        }
+        // Zoomed in: which part of the clip this is.
+        let k = self.mo.on("pan", self.look != (0.0, 1.0), 34.0);
+        if k > 0.0 {
+            let b = r(t.x, t.bottom() + 7.0, t.w, 3.0);
+            let was = std::mem::replace(&mut self.ghost, self.look == (0.0, 1.0));
+            let l = self.lit(r(b.x, b.y - 2.0, b.w, 7.0), &Act::Pan).min(1.0);
+            self.ghost = was;
+            c.fill(b, 1.5, wa(0.08 * k));
+            let (x0, x1) = (b.x + b.w * self.seen.0 as f32, b.x + b.w * self.seen.1 as f32);
+            c.fill(r(x0, b.y, (x1 - x0).max(12.0), b.h), 1.5, wa((0.45 + 0.4 * l) * k));
+        }
+        // How long the part is that the user pulls.
+        if let Some((i, end)) = pull {
+            let p = self.pieces[i];
+            let s = format!("{:.2} s", p.b - p.a);
+            let w = c.g.text_width(&s, 12.5, true) + 18.0;
+            let x = fx(((if end { p.b } else { p.a }) / len) as f32);
+            let q = r((x - w / 2.0).clamp(t.x, t.right() - w), t.y - 38.0, w, 26.0);
+            c.fill(q, 7.0, C(0x1b1b1b, 1.0));
+            c.ring(q.grow(-0.5), 6.5, wa(0.2), 1.0);
+            c.text(&s, r(q.x, q.y - 0.5, q.w, q.h), 12.5, true, Al::C, WHITE);
+        }
 
         // The loudness at the mouse.
         if l > 0.0 {
@@ -2993,11 +3176,10 @@ impl Ui {
         let was = std::mem::replace(&mut self.ghost, !can);
         c.group(0.35 + 0.65 * k, 0.0, 1.0, q, || self.icon_button(c, q, icons::SCISSORS, Act::Split));
         self.ghost = was;
-        let stays = self.segment_here().map(|s| s.2);
-        let more = self.segments().iter().filter(|s| s.2).count() > 1;
-        let on = !self.marks.is_empty() && !self.saving && (stays == Some(false) || stays == Some(true) && more);
-        if let (true, Some(x)) = (on, stays) {
-            self.part_stays = x;
+        let (gap, part) = (self.gap_here().is_some(), self.piece_here().is_some() && self.pieces.len() > 1);
+        let on = !self.saving && self.down.as_ref().map_or(true, |d| self.end_of(&d.0).is_none()) && (gap || part);
+        if on {
+            self.part_stays = part;
         }
         let k = self.mo.on("part", on, 34.0);
         if k > 0.0 {
@@ -3005,7 +3187,8 @@ impl Ui {
             let s = if self.part_stays { "Remove part" } else { "Put back" };
             let w = self.mo.px("partw", c.g.text_width(s, 13.0, true) + 26.0, 34.0);
             let b = r(q.right() + 6.0, y + 1.0, w, 32.0);
-            c.group(k, 0.0, 0.9 + 0.1 * k, b, || self.button(c, b, None, s, Act::PartGone, false));
+            let a = if self.part_stays { Act::PartGone } else { Act::PartBack };
+            c.group(k, 0.0, 0.9 + 0.1 * k, b, || self.button(c, b, None, s, a, false));
             self.ghost = was;
         }
 
@@ -3805,7 +3988,7 @@ impl Ui {
 
     unsafe fn step(&mut self) {
         let mut busy = self.mo.busy;
-        let end = self.cut.1;
+        let end = self.ends().1;
         let jump = self.player.as_ref().filter(|p| end > 0.0 && p.playing() && !p.seeking()).and_then(|p| self.after_hole(p.pos()));
         if let Some(p) = &mut self.player {
             if p.moving() {
@@ -3904,8 +4087,7 @@ impl Ui {
             v.clip.as_ref().and_then(|p| self.imgs.get(p)).cloned()
         };
         self.open_nr += 1;
-        self.cut = (0.0, 0.0);
-        (self.marks, self.holes, self.steps) = (vec![], vec![], vec![]);
+        (self.pieces, self.steps, self.fade, self.look) = (vec![], vec![], None, (0.0, 1.0));
         self.gain = 1.0;
         self.parts = [(1.0, true); 3];
         self.drag_pos = None;
@@ -3920,7 +4102,7 @@ impl Ui {
         }
         if !same || v.page != Page::Editor {
             (self.strip, self.wave, self.wave_was) = (vec![(None, None, Instant::now()); STRIP], vec![], vec![]);
-            self.has = [false; 3];
+            (self.has, self.one) = ([false; 3], 0.0);
         }
         if let Some(s) = &self.surf {
             s.forget("video");
@@ -4052,8 +4234,9 @@ impl Ui {
         if !p.ready() {
             return;
         }
-        if self.cut.1 == 0.0 {
-            self.cut = (0.0, p.len());
+        if self.pieces.is_empty() {
+            self.piece_nr += 1;
+            self.pieces = vec![Part { id: self.piece_nr, a: 0.0, b: p.len() }];
             p.gain(self.gain);
             // An opened clip waits for the user. Only the next or previous one goes on when the last one played.
             if self.go_on {
@@ -4119,7 +4302,7 @@ impl Ui {
                 }
                 Done::Parts(p, v) => {
                     if self.view.clip.as_ref() == Some(&p) {
-                        self.has = v;
+                        (self.has, self.one) = v;
                     }
                 }
                 Done::Step(x) => {
@@ -4186,12 +4369,11 @@ impl Ui {
                         }
                         None => {
                             // The changes stay, so the user can try again.
-                            let (cut, gain, parts) = (self.cut, self.gain, self.parts);
-                            let more = (self.marks.clone(), self.holes.clone(), std::mem::take(&mut self.steps));
+                            let (pieces, gain, parts) = (self.pieces.clone(), self.gain, self.parts);
+                            let steps = std::mem::take(&mut self.steps);
                             if here && self.player.is_none() {
                                 self.show(View { page: Page::Editor, clip: Some(old) });
-                                (self.cut, self.gain, self.parts) = (cut, gain, parts);
-                                (self.marks, self.holes, self.steps) = more;
+                                (self.pieces, self.gain, self.parts, self.steps) = (pieces, gain, parts, steps);
                                 self.set_gain(gain);
                                 self.tell_parts();
                             }
@@ -4938,7 +5120,7 @@ impl Ui {
             }
             Act::Show(p) => media::show_in_folder(&p),
             Act::Play => {
-                let cut = self.cut;
+                let cut = self.ends();
                 let jump = self.player.as_ref().and_then(|p| self.after_hole(p.pos()));
                 if let Some(p) = &self.player {
                     if p.playing() {
@@ -4970,43 +5152,40 @@ impl Ui {
                 self.tell_parts();
             }
             Act::Split => {
-                if self.can_split() {
+                if let (true, Some(i)) = (self.can_split(), self.piece_here()) {
                     let pos = self.position().0;
                     self.remember();
-                    self.marks.push(pos);
-                    self.marks.sort_by(f64::total_cmp);
+                    let new = self.piece(pos, self.pieces[i].b);
+                    self.pieces[i].b = pos;
+                    self.pieces.insert(i + 1, new);
                 }
             }
             Act::PartGone => {
-                let list = self.segments();
-                let stay = list.iter().filter(|s| s.2).count();
-                if let (false, Some((a, b, stays))) = (self.saving, self.segment_here()) {
-                    if stays && stay < 2 {
+                if let (false, Some(i)) = (self.saving, self.piece_here()) {
+                    if self.pieces.len() < 2 {
                         self.say("One part must stay");
                     } else {
                         self.remember();
-                        if !stays {
-                            self.holes.retain(|h| h.1 <= (a + b) / 2.0 || h.0 >= (a + b) / 2.0);
-                        } else if a == self.cut.0 {
-                            // The same as the mark at the start. The user can pull it back.
-                            self.cut.0 = b;
-                        } else if b == self.cut.1 {
-                            self.cut.1 = a;
-                        } else {
-                            self.holes.push((a, b));
-                        }
-                        self.tidy_ends();
+                        let p = self.pieces.remove(i);
+                        self.fade = Some((p.a, p.b, true, Instant::now()));
                     }
                 }
             }
+            Act::PartBack => {
+                if let (false, Some((a, b, i))) = (self.saving, self.gap_here()) {
+                    self.remember();
+                    let new = self.piece(a, b);
+                    self.pieces.insert(i, new);
+                    self.fade = Some((a, b, false, Instant::now()));
+                }
+            }
             Act::StepBack => {
-                // A click on a mark at the end is a step too, but it changed nothing.
-                let now = (self.cut, self.marks.clone(), self.holes.clone());
-                while !self.saving {
+                // A click on an end is a step too, but it changed nothing.
+                while !self.saving && self.down.is_none() {
                     match self.steps.pop() {
-                        Some(s) if s == now => {}
+                        Some(s) if s == self.pieces => {}
                         Some(s) => {
-                            (self.cut, self.marks, self.holes) = s;
+                            self.pieces = s;
                             break;
                         }
                         None => return self.act(Act::Undo),
@@ -5023,6 +5202,8 @@ impl Ui {
                 if let (true, false, Some(p)) = (self.is_changed(), self.saving, self.view.clip.clone()) {
                     self.saving = true;
                     let parts = self.parts_to_save();
+                    // The dust needs the whole timeline.
+                    self.look = (0.0, 1.0);
                     if over {
                         // The player holds the file open. Its picture stays.
                         if let Some(q) = self.player.take() {
@@ -5147,7 +5328,7 @@ impl Ui {
                 let t = wide(&self.s.folder.display().to_string());
                 ShellExecuteW(self.hwnd, w!("open"), PCWSTR(t.as_ptr()), None, None, SW_SHOWNORMAL);
             }
-            Act::Nothing | Act::CloseMenu | Act::Span(_) | Act::Quality | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::Gain | Act::PartLevel(_) => {}
+            Act::Nothing | Act::CloseMenu | Act::Span(_) | Act::Quality | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) | Act::Pan | Act::Gain | Act::PartLevel(_) => {}
         }
         self.apply(n);
         self.redraw();
@@ -5158,7 +5339,7 @@ impl Ui {
         // The level line lies on the timeline.
         if h.1 == Act::Seek && self.view.page == Page::Editor && self.wave.len() > 1 && self.menu.is_none() && self.confirm.is_none() {
             let t = self.wave_box;
-            let i = ((x - t.x) / t.w * (self.wave.len() - 1) as f32).round().max(0.0) as usize;
+            let i = (self.time_at(t, x) / self.length().max(0.001) * (self.wave.len() - 1) as f64).round().max(0.0) as usize;
             let near = i.saturating_sub(1)..=(i + 1).min(self.wave.len() - 1);
             // Steep parts of the line: take the whole height of the step.
             let ys = near.map(|i| wave_place(t, self.gain, self.wave[i]));
@@ -5198,24 +5379,39 @@ impl Ui {
             Act::PartLevel(i) => self.set_part(i, ((x - b.x - 9.0) / (b.w - 18.0)).clamp(0.0, 1.0)),
             Act::Gain => {
                 let t = self.wave_box;
+                // A click is no pull, see `WM_LBUTTONUP`.
+                if (self.gain_from.1 - y).abs() < 3.0 && self.gain == self.gain_from.0 {
+                    return;
+                }
                 self.set_gain(self.gain_from.0 + (self.gain_from.1 - y) / ((t.h - 12.0) * 0.5));
             }
-            Act::Seek | Act::TrimA | Act::TrimB => {
+            Act::Pan => {
+                let (t, w) = (self.wave_box, self.look.1 - self.look.0);
+                self.pan(self.pan_from + ((x - self.down.as_ref().unwrap().2) / t.w) as f64, w);
+            }
+            Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) => {
                 let Some(t) = self.hits.iter().find(|h| h.1 == Act::Seek).map(|h| h.0) else { return };
                 let len = self.length();
-                let s = (((x - t.x) / t.w).clamp(0.0, 1.0) as f64) * len;
-                // Parts can be shorter than this already.
-                let least = (self.cut.1 - self.cut.0).min(0.5);
-                let s = match a {
-                    Act::TrimA => {
-                        self.cut.0 = s.min(self.cut.1 - least).max(0.0);
-                        self.cut.0
+                let s = if let Some((i, end)) = self.end_of(&a) {
+                    let mut s = self.time_at(t, x + self.grab.0);
+                    // It holds on to the place where the playhead was.
+                    if (s - self.grab.1).abs() < 6.0 * len * (self.seen.1 - self.seen.0) / t.w as f64 {
+                        s = self.grab.1;
                     }
-                    Act::TrimB => {
-                        self.cut.1 = s.max(self.cut.0 + least).min(len);
-                        self.cut.1 - 0.05
+                    // Up to the next part, and never shorter than `LEAST`.
+                    let p = self.pieces[i];
+                    let least = (p.b - p.a).min(LEAST);
+                    if end {
+                        let most = self.pieces.get(i + 1).map_or(len, |n| n.a);
+                        self.pieces[i].b = s.max(p.a + least).min(most);
+                        self.pieces[i].b - 0.02
+                    } else {
+                        let first = if i > 0 { self.pieces[i - 1].b } else { 0.0 };
+                        self.pieces[i].a = s.min(p.b - least).max(first);
+                        self.pieces[i].a
                     }
-                    _ => s,
+                } else {
+                    self.time_at(t, x)
                 };
                 self.drag_pos = Some(s);
                 self.jumped = Instant::now();
@@ -5304,7 +5500,7 @@ impl Ui {
                 self.focus = list.get(i).cloned();
             }
             VK_TAB => {
-                let list: Vec<Act> = self.hits.iter().map(|h| h.1.clone()).filter(|a| !matches!(a, Act::Nothing | Act::CloseMenu | Act::Seek | Act::TrimA | Act::TrimB)).collect();
+                let list: Vec<Act> = self.hits.iter().map(|h| h.1.clone()).filter(|a| !matches!(a, Act::Nothing | Act::CloseMenu | Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) | Act::Pan)).collect();
                 if !list.is_empty() {
                     let at = self.focus.as_ref().and_then(|f| list.iter().position(|a| a == f));
                     let n = list.len();
@@ -5354,6 +5550,7 @@ impl Ui {
                 n.mic_volume = if k == VK_LEFT { n.mic_volume.saturating_sub(5) } else { (n.mic_volume + 5).min(200) };
                 self.apply(n);
             }
+            VK_LEFT | VK_RIGHT if editor && shift => self.next_picture(k == VK_RIGHT),
             VK_LEFT | VK_RIGHT if editor || viewer => {
                 if let Some(p) = &self.player {
                     self.jumped = Instant::now();
@@ -5377,8 +5574,8 @@ impl Ui {
             }
             VK_B if editor && !ctrl => self.act(Act::Column),
             VK_M if viewer => self.act(Act::Mute),
-            // After a split, this key never takes the whole clip.
-            VK_DELETE if editor && !self.marks.is_empty() => self.act(Act::PartGone),
+            // After a change of the timeline, this key never takes the whole clip.
+            VK_DELETE if editor && !self.steps.is_empty() => self.act(Act::PartGone),
             VK_DELETE if editor || viewer => {
                 if let Some(p) = self.view.clip.clone() {
                     self.act(Act::Delete(p));
@@ -5503,7 +5700,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let a = ui.down.as_ref().map(|d| d.0.clone()).or_else(|| ui.at(ui.mouse.0, ui.mouse.1).map(|h| h.1));
             let id = match a {
                 Some(Act::Gain) => IDC_SIZENS,
-                Some(Act::TrimA | Act::TrimB) => IDC_SIZEWE,
+                Some(Act::TrimA | Act::TrimB | Act::End(..)) => IDC_SIZEWE,
                 _ => IDC_ARROW,
             };
             let over = ui.field.is_some() && ui.ink.at.has(ui.mouse.0, ui.mouse.1);
@@ -5566,12 +5763,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return LRESULT(0);
                 }
                 ui.gain_from = (ui.gain, ui.mouse.1);
-                if matches!(a, Act::TrimA | Act::TrimB) {
+                if let Some((i, end)) = ui.end_of(&a) {
                     ui.remember();
+                    let (p, t, (lo, hi)) = (ui.pieces[i], ui.wave_box, ui.seen);
+                    let x = t.x + t.w * (((if end { p.b } else { p.a }) / ui.length().max(0.001) - lo) / (hi - lo)) as f32;
+                    ui.grab = (x - ui.mouse.0, ui.position().0);
+                }
+                if a == Act::Pan {
+                    // Beside the light part of the line: it comes to the mouse.
+                    let (t, (lo, hi)) = (ui.wave_box, ui.look);
+                    let f = ((ui.mouse.0 - t.x) / t.w) as f64;
+                    if f < lo || f > hi {
+                        ui.pan(f - (hi - lo) / 2.0, hi - lo);
+                    }
+                    ui.pan_from = ui.look.0;
                 }
                 ui.down = Some((a, b, ui.mouse.0, ui.mouse.1));
                 SetCapture(hwnd);
-                if matches!(ui.down.as_ref().unwrap().0, Act::Span(_) | Act::Quality | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::PartLevel(_)) {
+                if matches!(ui.down.as_ref().unwrap().0, Act::Span(_) | Act::Quality | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) | Act::PartLevel(_)) {
                     ui.drag();
                 }
             }
@@ -5589,12 +5798,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         ui.s = Settings::load();
                         ui.apply(n);
                     }
-                    Act::Seek => ui.drag_pos = None,
-                    Act::TrimA | Act::TrimB => {
-                        ui.drag_pos = None;
-                        ui.tidy_ends();
+                    Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) => ui.drag_pos = None,
+                    // A click on the line of the loudness means the place below it.
+                    Act::Gain if ui.gain == ui.gain_from.0 && b.has(x, y) => {
+                        let s = ui.time_at(ui.wave_box, x);
+                        if let Some(p) = &ui.player {
+                            ui.jumped = Instant::now();
+                            p.seek(s);
+                            ui.animate();
+                        }
                     }
-                    Act::Gain | Act::PartLevel(_) | Act::Span(_) => {}
+                    Act::Pan | Act::Gain | Act::PartLevel(_) | Act::Span(_) => {}
                     // Ctrl and Shift start a selection. After that, a click is enough.
                     Act::Open(p) if b.has(x, y) && ui.menu.is_none() && (wp.0 & 0x000c != 0 || !ui.picked.is_empty()) => ui.pick(p, wp.0 & 0x0004 != 0),
                     a if b.has(x, y) => ui.act(a),
@@ -5637,12 +5851,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEWHEEL => {
             ui.menu = None;
             let d = (wp.0 >> 16) as u16 as i16 as f32 * 0.9;
-            if ui.view.page == Page::Editor {
+            if ui.view.page == Page::Editor && ui.wave_box.grow(14.0).has(ui.mouse.0, ui.mouse.1) {
+                // The wheel makes the timeline larger, with Shift it goes along.
+                let d = d as f64 / 108.0;
+                if wp.0 & 0x0004 != 0 {
+                    let w = ui.look.1 - ui.look.0;
+                    ui.pan(ui.look.0 - d * w * 0.15, w);
+                } else {
+                    ui.zoom(ui.mouse.0, 0.8f64.powf(d));
+                }
+            } else if ui.view.page == Page::Editor {
                 ui.pick_to -= d;
             } else {
                 ui.scroll_to -= d;
                 ui.clamp_scroll();
             }
+            ui.redraw();
+        }
+        WM_MOUSEHWHEEL if ui.view.page == Page::Editor => {
+            let w = ui.look.1 - ui.look.0;
+            ui.pan(ui.look.0 + (wp.0 >> 16) as u16 as i16 as f64 / 120.0 * w * 0.15, w);
             ui.redraw();
         }
         WM_KEYDOWN => ui.key(wp.0 as u32),
@@ -5978,7 +6206,7 @@ pub fn shots(out: &Path, clips: &Path) {
         load(&mut ui);
         println!("editor: {} timeline pictures, player picture: {}", ui.strip.iter().filter(|s| s.1.is_some()).count(), ui.player.as_ref().map_or(false, |p| p.frame.is_some()));
         let l = ui.length();
-        ui.cut = (l * 0.22, l * 0.71);
+        ui.set_pieces(&[(l * 0.22, l * 0.71)]);
         ui.drag_pos = Some(l * 0.4);
         snap(&mut ui, "08-editor.png", w, h);
         // The cut is saved: dust on the left and right, then the rest grows.
@@ -6248,16 +6476,16 @@ mod tests {
                 ui.clips.push(Clip { path, time: SystemTime::now(), bytes: 5_000_000_000, len: Some(4000.0), game: None });
             }
             let clip = Some(ui.clips[1].path.clone());
-            let whole = |a: &Act| matches!(a, Act::Play | Act::Open(_) | Act::Nothing | Act::Seek | Act::TrimA | Act::TrimB | Act::Search);
+            let whole = |a: &Act| matches!(a, Act::Play | Act::Open(_) | Act::Nothing | Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) | Act::Search);
             let mut check = |w: f32, h: f32| {
                 let mut bad = vec![];
                 let none = HWND::default();
                 for (page, field) in [(Page::Library, None), (Page::Viewer, None), (Page::Editor, None), (Page::Settings, None), (Page::Settings, Some((none, Field::Length(0)))), (Page::Values, None)] {
                     (ui.field, ui.ink.seconds) = (field, 95);
                     ui.view = View { page, clip: clip.clone().filter(|_| matches!(page, Page::Viewer | Page::Editor)) };
-                    ui.cut = (10.0, 3000.0);
-                    // A part in the middle goes away, and the playhead is in it.
-                    (ui.marks, ui.holes, ui.drag_pos) = (vec![1000.0, 2000.0], vec![(1000.0, 2000.0)], Some(1500.0));
+                    // Two parts that touch, and a hole with the playhead in it.
+                    ui.set_pieces(&[(10.0, 500.0), (500.0, 1000.0), (2000.0, 3000.0)]);
+                    ui.drag_pos = Some(1500.0);
                     ui.gain = 1.5;
                     ui.s.name = "My own long text {game} {date} {time}".into();
                     ui.wave = vec![0.5; 240];
@@ -6742,7 +6970,7 @@ mod tests {
             ui.go(View { page: Page::Editor, clip: Some(first.clone()) });
             ready(&mut ui);
             seek(&mut ui, 9.7);
-            ui.cut = (7.2, 11.2);
+            ui.set_pieces(&[(7.2, 11.2)]);
             snap(&mut ui, "editor.png", WIN, big);
             ui.go(View { page: Page::Settings, clip: None });
             ui.s.mic = true;
@@ -6882,7 +7110,7 @@ mod tests {
             ready(&mut ui);
             ui.drag_pos = None;
             let len = ui.length();
-            ui.cut = (0.0, len);
+            ui.set_pieces(&[(0.0, len)]);
             roll(&mut ui, 9, p);
             // Both ends of the clip.
             for (which, to, move_, pull) in [(Act::TrimA, 7.2, 25, 34), (Act::TrimB, 11.2, 23, 27)] {
@@ -6901,7 +7129,7 @@ mod tests {
             let (p, b, a) = on(&ui, 0.55, 0.5, &|a| *a == Act::Play);
             roll(&mut ui, 24, p);
             click!(b, a, p);
-            play.set(Some(ui.cut.0));
+            play.set(Some(ui.ends().0));
             roll(&mut ui, 54, p);
             let b = ui.save_at;
             let p = (b.x + b.w * 0.45, b.y + b.h * 0.6);
@@ -6961,7 +7189,7 @@ mod tests {
             let first = ui.clips[0].path.clone();
             ui.go(View { page: Page::Editor, clip: Some(first.clone()) });
             let t = Instant::now();
-            while t.elapsed().as_secs() < 5 && (ui.has != [true; 3] || ui.length() < 1.0 || ui.cut.1 == 0.0) {
+            while t.elapsed().as_secs() < 5 && (ui.has != [true; 3] || ui.length() < 1.0 || ui.pieces.is_empty()) {
                 pump(50);
             }
             assert_eq!(ui.has, [true; 3]);
@@ -7001,7 +7229,7 @@ mod tests {
             println!("for Discord after {} ms, {:?}", t.elapsed().as_millis(), steps);
             let copies = std::fs::read_dir(std::env::temp_dir().join("OpenClip")).unwrap().flatten().map(|f| f.path().join("OpenClip sounds.mp4"));
             let small = copies.filter(|f| f.exists()).last().unwrap();
-            assert!(std::fs::metadata(&small).unwrap().len() < 20_000_000 && crate::cut::parts(&small) == [false; 3]);
+            assert!(std::fs::metadata(&small).unwrap().len() < 20_000_000 && crate::cut::parts(&small).0 == [false; 3]);
             pump(2000);
             settle();
             // Save it as a new clip: only two sounds are left.
@@ -7015,7 +7243,7 @@ mod tests {
             let new = ui.view.clip.clone().unwrap();
             assert_ne!(new, first);
             pump(500);
-            assert_eq!((ui.has, crate::cut::parts(&new)), ([true, false, true], [true, false, true]));
+            assert_eq!((ui.has, crate::cut::parts(&new).0), ([true, false, true], [true, false, true]));
             let _ = DestroyWindow(h);
             std::fs::remove_file(&new).unwrap();
         }
@@ -7202,19 +7430,19 @@ mod tests {
                 assert!(k.len() == v.len() && k.iter().zip(v).all(|(a, b)| (a.0 - b.0).abs() < 0.05 && (a.1 - b.1).abs() < 0.05), "{k:?}, not {v:?}");
             };
             // At the start there is nothing to split.
-            assert!(!ui.can_split() && !ui.hits.iter().any(|x| matches!(x.1, Act::Split | Act::PartGone)));
+            assert!(!ui.can_split() && !ui.hits.iter().any(|x| matches!(x.1, Act::Split | Act::PartGone | Act::PartBack)));
             // Split with the button and with the key. A split alone is no change.
             to(3.0);
             click(h, |a| *a == Act::Split);
             settle();
             is(&[(0.0, len)]);
-            assert!(!ui.is_cut() && ui.segments().len() == 2);
+            assert!(!ui.is_cut() && ui.pieces.len() == 2);
             // The same place again: nothing.
             key(VK_S);
-            assert_eq!(ui.segments().len(), 2);
+            assert_eq!(ui.pieces.len(), 2);
             to(6.0);
             key(VK_S);
-            assert_eq!(ui.segments().len(), 3);
+            assert_eq!(ui.pieces.len(), 3);
             to(4.0);
             shot("1-split");
             click(h, |a| *a == Act::PartGone);
@@ -7223,7 +7451,7 @@ mod tests {
             assert!(ui.is_cut() && first.exists() && ui.confirm.is_none());
             shot("2-removed");
             // Put it back with the button, remove it with the key, then Ctrl+Z and again.
-            click(h, |a| *a == Act::PartGone);
+            click(h, |a| *a == Act::PartBack);
             is(&[(0.0, len)]);
             settle();
             key(VK_DELETE);
@@ -7241,20 +7469,121 @@ mod tests {
             assert!(first.exists() && ui.confirm.is_none());
             ui.act(Act::StepBack);
             is(&[(0.0, 3.0), (6.0, len)]);
-            // The mark at the end goes over a split and into the hole: the end is then the end of the first part.
-            let b = place(|a| *a == Act::TrimB);
-            let q = ui.wave_box;
-            let y = b.y + b.h / 2.0;
-            mouse(h, WM_LBUTTONDOWN, b.x + b.w / 2.0, y);
-            for i in 1..=10 {
-                mouse(h, WM_MOUSEMOVE, b.x + (q.x + q.w * (4.5 / len) as f32 - b.x) * i as f32 / 10.0, y);
-            }
-            mouse(h, WM_LBUTTONUP, q.x + q.w * (4.5 / len) as f32, y);
+            // Pull an end of a part: `to` is a second, with the mouse button still down when `hold`.
+            let pull = |a: Act, to: f64, hold: bool| {
+                let u = &*UI;
+                let (b, q, y) = (place(|x| *x == a), u.wave_box, u.wave_box.y + 20.0);
+                let from = b.x + b.w / 2.0;
+                let (i, end) = u.end_of(&a).unwrap();
+                let p = u.pieces[i];
+                let was = if end { p.b } else { p.a };
+                let wide = u.seen.1 - u.seen.0;
+                let x = |s: f64| from + q.w * ((s - was) / len / wide) as f32;
+                mouse(h, WM_MOUSEMOVE, from, y);
+                mouse(h, WM_LBUTTONDOWN, from, y);
+                // The end does not jump to the mouse.
+                let now = (&(*UI).pieces)[i];
+                assert!((now.a - p.a).abs() < 0.02 && (now.b - p.b).abs() < 0.02, "the end jumps: {p:?} {now:?}");
+                for i in 1..=10 {
+                    mouse(h, WM_MOUSEMOVE, x(was + (to - was) * i as f64 / 10.0), y);
+                    pump(4);
+                }
+                if !hold {
+                    mouse(h, WM_LBUTTONUP, x(to), y);
+                    settle();
+                }
+            };
+            // The inner ends: the hole becomes larger and smaller, and closes at the next part.
+            to(8.0);
+            pull(Act::End(0, true), 2.0, true);
+            shot("5-pull");
+            mouse(h, WM_LBUTTONUP, ui.mouse.0, ui.mouse.1);
             settle();
-            is(&[(0.0, 3.0)]);
-            ui.act(Act::StepBack);
+            is(&[(0.0, 2.0), (6.0, len)]);
+            pull(Act::End(1, false), 4.5, false);
+            is(&[(0.0, 2.0), (4.5, len)]);
+            pull(Act::End(1, false), 1.0, false);
+            is(&[(0.0, len)]);
+            assert_eq!(ui.pieces.len(), 2);
+            // Two parts that touch: each side can be pulled away again.
+            shot("6-touch");
+            pull(Act::End(0, true), 1.0, false);
+            is(&[(0.0, 1.0), (2.0, len)]);
+            // It holds on to the place of the playhead, here a little beside it.
+            to(5.0);
+            pull(Act::End(1, false), 5.0 + len * 4.0 / ui.wave_box.w as f64, false);
+            assert!((ui.pieces[1].a - 5.0).abs() < 0.02, "{:?}", ui.pieces);
+            // The outer end stops before its own start.
+            pull(Act::TrimB, 1.0, false);
+            assert!((ui.pieces[1].b - ui.pieces[1].a - LEAST).abs() < 0.001, "{:?}", ui.pieces);
+            for _ in 0..6 {
+                ui.act(Act::StepBack);
+            }
             settle();
             is(&[(0.0, 3.0), (6.0, len)]);
+            // The wheel over the timeline: larger, and the place under the mouse stays there.
+            let q = ui.wave_box;
+            let x = q.x + q.w * 0.5;
+            let before = ui.time_at(q, x);
+            mouse(h, WM_MOUSEMOVE, x, q.y + 20.0);
+            for _ in 0..6 {
+                SendMessageW(h, WM_MOUSEWHEEL, WPARAM(120 << 16), LPARAM(0));
+            }
+            settle();
+            let wide = ui.seen.1 - ui.seen.0;
+            println!("zoom: {:.2} of the clip, the place moved {:.4} s", wide, ui.time_at(q, x) - before);
+            assert!(wide < 0.3 && (ui.time_at(q, x) - before).abs() < 0.01);
+            shot("7-zoom");
+            // Zoomed in, the same move is a smaller step.
+            pull(Act::End(1, false), 6.25, false);
+            is(&[(0.0, 3.0), (6.25, len)]);
+            ui.act(Act::StepBack);
+            // The line below goes along the clip, and the playhead comes back into the picture.
+            let p = place(|a| *a == Act::Pan);
+            mouse(h, WM_LBUTTONDOWN, p.x + p.w * 0.95, p.y + 3.0);
+            mouse(h, WM_LBUTTONUP, p.x + p.w * 0.95, p.y + 3.0);
+            settle();
+            assert!(ui.seen.1 > 0.99);
+            ui.act(Act::Play);
+            for _ in 0..10 {
+                pump(20);
+                ui.paint();
+            }
+            ui.act(Act::Play);
+            settle();
+            let f = ui.position().0 / len;
+            assert!(f >= ui.seen.0 && f <= ui.seen.1, "{f} seen {:?} look {:?} playing {}", ui.seen, ui.look, ui.playing());
+            for _ in 0..12 {
+                SendMessageW(h, WM_MOUSEWHEEL, WPARAM((-120i16 as u16 as usize) << 16), LPARAM(0));
+            }
+            settle();
+            assert_eq!(ui.look, (0.0, 1.0));
+            // One picture on and one back, and each one is another picture.
+            to(5.0);
+            let look = || (*UI).player.as_ref().unwrap().frame.as_ref().unwrap().px.clone();
+            let (from, start) = (ui.position().0, look());
+            let mut last = start.clone();
+            assert!(ui.one > 0.005);
+            for i in 1..=5 {
+                ui.next_picture(true);
+                settle();
+                let t = Instant::now();
+                while ui.player.as_ref().unwrap().seeking() && t.elapsed().as_secs() < 5 {
+                    pump(10);
+                }
+                let now = look();
+                assert!(now != last && (ui.position().0 - from - i as f64 * ui.one).abs() < ui.one, "picture {i}: {} from {from}, one {}, same {}", ui.position().0, ui.one, now == last);
+                last = now;
+            }
+            for _ in 0..5 {
+                ui.next_picture(false);
+                settle();
+                let t = Instant::now();
+                while ui.player.as_ref().unwrap().seeking() && t.elapsed().as_secs() < 5 {
+                    pump(10);
+                }
+            }
+            assert!(look() == start);
             // Play: the part in the middle is not there.
             to(2.4);
             ui.act(Act::Play);
@@ -7278,7 +7607,7 @@ mod tests {
             shot("3-played");
             if std::env::var("OPENCLIP_SHOTS").is_ok() {
                 ui.cut_off();
-                for i in 0..8 {
+                for i in 0..5 {
                     ui.mo.fixed = Some(0.15);
                     let g = &*(&ui.g as *const Gfx);
                     let (bmp, s) = g.offscreen(ui.w as u32, ui.h as u32, 1.0).unwrap();
@@ -7302,7 +7631,7 @@ mod tests {
             }
             println!("saved after {} ms: {:?}", t.elapsed().as_millis(), ui.note.as_ref().map(|n| &n.0));
             settle();
-            assert!(ui.clips.len() == n + 1 && ui.marks.is_empty() && ui.holes.is_empty() && ui.steps.is_empty());
+            assert!(ui.clips.len() == n + 1 && ui.pieces.len() < 2 && ui.steps.is_empty());
             let new = ui.clips.iter().map(|c| c.path.clone()).find(|p| *p != first && p.file_name().unwrap().to_string_lossy().contains(" cut")).expect("new clip");
             let got = media::seconds(&new).unwrap();
             assert!((got - (len - 3.0)).abs() < 0.1, "{got} of {len}");
@@ -7806,8 +8135,8 @@ mod tests {
                 mouse(h, WM_MOUSEMOVE, t.x + t.w * k, y);
                 mouse(h, WM_LBUTTONUP, t.x + t.w * k, y);
             }
-            assert!((ui.cut.0 - len * 0.4).abs() < 0.2 && (ui.cut.1 - len * 0.7).abs() < 0.2, "{:?}", ui.cut);
-            println!("cut {:.2} to {:.2} of {len:.2} s", ui.cut.0, ui.cut.1);
+            assert!((ui.ends().0 - len * 0.4).abs() < 0.2 && (ui.ends().1 - len * 0.7).abs() < 0.2, "{:?}", ui.ends());
+            println!("cut {:.2} to {:.2} of {len:.2} s", ui.ends().0, ui.ends().1);
             // The level line: pull it up. The clip gets louder.
             settle();
             let t = ui.wave_box;
