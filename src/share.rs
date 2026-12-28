@@ -5,7 +5,7 @@
 
 use crate::app::wide;
 use crate::cut::{self, Sound};
-use crate::media::{loud, make_cut, no_video, own_name, same_picture, seconds};
+use crate::media::{loud, make_cut, no_video, own_name, same_pictures, seconds};
 use std::path::{Path, PathBuf};
 use windows::core::{Interface, Result, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::{HMODULE, TRUE};
@@ -136,10 +136,8 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         Ok(t)
     };
     rd.SetCurrentMediaType(v, None, &kind(&MFVideoFormat_NV12)?)?;
-    if !each {
-        // The scaler gets the colours of the clip with the first picture.
-        rd.ReadSample(v, 0, None, Some(&mut 0), Some(&mut 0), Some(&mut None))?;
-    }
+    // The scaler gets the colours of the clip with the first picture.
+    rd.ReadSample(v, 0, None, Some(&mut 0), Some(&mut 0), Some(&mut None))?;
     let x = rd.cast::<IMFSourceReaderEx>()?;
     for i in 0.. {
         let (mut t, mut what) = (None, windows::core::GUID::zeroed());
@@ -152,7 +150,21 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
             let _ = a.SetUINT32(&MF_XVP_DISABLE_FRC, 1);
         }
         let old = t.GetInputCurrentType(0)?;
-        if !each && old.GetUINT32(&MF_MT_TRANSFER_FUNCTION).is_err() {
+        if each {
+            // The same colours before and after it, also when they are not known. Else it changes the picture, and
+            // these pictures stand next to old ones.
+            let new = MFCreateMediaType()?;
+            old.CopyAllItems(&new)?;
+            for key in [MF_MT_YUV_MATRIX, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_TRANSFER_FUNCTION] {
+                match colours.iter().find(|c| c.0 == key) {
+                    Some(c) => new.SetUINT32(&key, c.1)?,
+                    None => {
+                        let _ = new.DeleteItem(&key);
+                    }
+                }
+            }
+            t.SetInputType(0, &new, 0)?;
+        } else if old.GetUINT32(&MF_MT_TRANSFER_FUNCTION).is_err() {
             // The clip does not tell its brightness curve, like those of OpenClip. Windows would guess it wrong in
             // some sizes, and the picture becomes much brighter.
             let new = MFCreateMediaType()?;
@@ -267,7 +279,7 @@ unsafe fn look(path: &Path) -> Result<(u32, u32, f64)> {
 /// Make a file for Discord with the part from `a` to `b` seconds. It is never larger than `mb`.
 /// The file is in a new folder in the temporary folder and stays until the next one.
 /// True: Windows cannot decode the sound of the clip, so the copy has none.
-pub unsafe fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn Fn(f32)) -> Result<(PathBuf, bool)> {
+pub unsafe fn small(src: &Path, parts: &[(f64, f64)], how: &Sound, mb: u32, step: &dyn Fn(f32)) -> Result<(PathBuf, bool)> {
     // MB can mean 1 000 000 or 1 048 576 bytes. The smaller one is always right.
     let limit = mb as u64 * 1_000_000;
     let all = std::env::temp_dir().join("OpenClip");
@@ -294,16 +306,26 @@ pub unsafe fn small(src: &Path, a: f64, b: f64, how: &Sound, mb: u32, step: &dyn
     // A program that still reads the old copy keeps its file. So each copy has its own folder.
     let dir = all.join(format!("copy-{}", own_name("dir")));
     std::fs::create_dir_all(&dir)?;
-    let r = small_in(&dir, src, a, b, how, limit, step);
+    let r = match parts {
+        [(a, b)] => small_in(&dir, src, src, *a, *b, how, limit, step),
+        _ => {
+            // First one clip from the parts, then that one becomes small.
+            let all = dir.join("all.part");
+            let r = make_cut(src, &all, parts, &Sound { only_mix: true, ..*how }).and_then(|_| small_in(&dir, src, &all, 0.0, 1e9, &Sound::SAME, limit, step));
+            let _ = std::fs::remove_file(&all);
+            r
+        }
+    };
     if r.is_err() {
         let _ = std::fs::remove_dir_all(&dir);
     }
     r
 }
 
-unsafe fn small_in(dir: &Path, src: &Path, a: f64, b: f64, how: &Sound, limit: u64, step: &dyn Fn(f32)) -> Result<(PathBuf, bool)> {
+/// `clip` gives the name.
+unsafe fn small_in(dir: &Path, clip: &Path, src: &Path, a: f64, b: f64, how: &Sound, limit: u64, step: &dyn Fn(f32)) -> Result<(PathBuf, bool)> {
     // The name can have dots in it.
-    let mut name = src.file_stem().unwrap_or_default().to_os_string();
+    let mut name = clip.file_stem().unwrap_or_default().to_os_string();
     name.push(".mp4");
     let out = dir.join(name);
     let len = seconds(src)?;
@@ -313,8 +335,8 @@ unsafe fn small_in(dir: &Path, src: &Path, a: f64, b: f64, how: &Sound, limit: u
     // Small enough already? Then no new encode. Discord shows only H.264 everywhere.
     let bytes = std::fs::metadata(src)?.len() as f64 * (b - a) / len.max(0.01);
     if bytes < limit as f64 * 1.1 {
-        if let Ok(t) = make_cut(src, &out, a, b, &how) {
-            if std::fs::metadata(&out)?.len() <= limit && cut::is_h264(&out) && !cut::hides(&out, false) && same_picture(src, &out, a, t) {
+        if let Ok(t) = make_cut(src, &out, &[(a, b)], &how) {
+            if std::fs::metadata(&out)?.len() <= limit && cut::is_h264(&out) && !cut::hides(&out, false) && same_pictures(src, &out, &t) {
                 step(1.0);
                 return Ok((out, false));
             }
@@ -328,7 +350,7 @@ unsafe fn small_in(dir: &Path, src: &Path, a: f64, b: f64, how: &Sound, limit: u
     let (pic, sound) = (dir.join("picture.part"), dir.join("sound.part"));
     let mut lost = false;
     let r = (|| {
-        let voice = match make_cut(src, &sound, a, b, &Sound { no_video: true, bitrate: p.audio, ..how }) {
+        let voice = match make_cut(src, &sound, &[(a, b)], &Sound { no_video: true, bitrate: p.audio, ..how }) {
             Ok(_) => true,
             // Nobody hears that the sound is missing until it is too late.
             Err(e) => match loud(src, a, b) {
@@ -405,18 +427,27 @@ mod tests {
             for (n, f) in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';').enumerate() {
                 let src = Path::new(f);
                 let len = seconds(src).unwrap();
-                for (k, (a, b)) in [(0.0, 1e9), (len * 0.31, len * 0.62)].into_iter().enumerate() {
+                for (k, parts) in [vec![(0.0, 1e9)], vec![(len * 0.31, len * 0.62)], vec![(len * 0.1, len * 0.3), (len * 0.5, len * 0.8)]].into_iter().enumerate() {
+                    let (a, b) = parts[0];
                     let t = std::time::Instant::now();
                     let steps = std::cell::Cell::new(0);
-                    let r = small(src, a, b, &Sound::SAME, mb, &|_| steps.set(steps.get() + 1));
+                    let r = small(src, &parts, &Sound::SAME, mb, &|_| steps.set(steps.get() + 1));
                     let ms = t.elapsed().as_millis();
                     let (out, lost) = r.unwrap();
                     println!("   loud {:?}, lost {lost}", loud(src, a, b.min(len)).map_err(|e| e.message()));
                     let size = std::fs::metadata(&out).unwrap().len();
-                    let want = b.min(len) - a;
+                    let want: f64 = parts.iter().map(|p| p.1.min(len) - p.0).sum();
                     let got = seconds(&out).unwrap();
                     // The same picture at three places?
-                    let same: Vec<bool> = [0.2, 0.5, 0.8].iter().map(|x| same_picture(src, &out, a, want * x)).collect();
+                    let same: Vec<bool> = [0.2, 0.55, 0.8].iter().map(|x| {
+                        // Where this second is in the old clip.
+                        let (mut t, mut i) = (want * x, 0);
+                        while t > parts[i].1.min(len) - parts[i].0 {
+                            t -= parts[i].1 - parts[i].0;
+                            i += 1;
+                        }
+                        crate::media::same_picture(src, &out, parts[i].0, want * x - t, t)
+                    }).collect();
                     println!("{} {a:.1} s: {:.1} -> {:.2} MB in {ms} ms, {got:.2} of {want:.2} s, {} steps, picture {same:?}", src.file_name().unwrap().to_string_lossy(), std::fs::metadata(src).unwrap().len() as f64 / 1e6, size as f64 / 1e6, steps.get());
                     assert!(size <= mb as u64 * 1_000_000 && (got - want).abs() < 0.1);
                     assert_eq!(out.file_stem(), src.file_stem());

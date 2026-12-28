@@ -1,7 +1,7 @@
 //! Clips on the disk: list, thumbnails, playback and trim. All decoding is done by Windows.
 
 use crate::app::wide;
-use crate::cut::Sound;
+use crate::cut::{Joint, Sound};
 use crate::gfx::Img;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -315,10 +315,11 @@ fn differ(a: &[u8], b: &[u8]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.len() as f64
 }
 
-/// Write the part from `a` to `b` seconds, without a new encode of the picture: no quality loss.
+/// Write these parts of the clip one after the other, without a new encode of the picture: no quality loss.
+/// Each part is from and to, in seconds.
 /// `how` changes the sound. With `over` the new file takes the place of the old one,
 /// and the old one goes to the recycle bin.
-pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Result<PathBuf> {
+pub unsafe fn trim(path: &Path, parts: &[(f64, f64)], how: &Sound, over: bool) -> Result<PathBuf> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     // A cut of "x cut 2" is "x cut 3".
     let base = stem.rfind(" cut").filter(|i| stem[i + 4..].trim().bytes().all(|b| b.is_ascii_digit())).map_or(&stem[..], |i| &stem[..i]);
@@ -332,9 +333,9 @@ pub unsafe fn trim(path: &Path, a: f64, b: f64, how: &Sound, over: bool) -> Resu
     }
     // Not a clip name: the library does not show it.
     let tmp = path.with_file_name(own_name("openclip-part"));
-    let r = make_cut(path, &tmp, a, b, how).and_then(|test| {
+    let r = make_cut(path, &tmp, parts, how).and_then(|joints| {
         // Never give the user a clip without a picture, and never replace a good clip by it.
-        if !same_picture(path, &tmp, a, test) {
+        if !same_pictures(path, &tmp, &joints) {
             return Err(no_video());
         }
         let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -378,34 +379,47 @@ pub fn own_name(ext: &str) -> String {
     format!("openclip-{}-{}.{ext}", std::process::id(), NR.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Returns the time of a keyframe in the new file.
-pub unsafe fn make_cut(path: &Path, out: &Path, a: f64, b: f64, how: &Sound) -> Result<f64> {
-    let own = |p: &Path, a: f64, b: f64| {
+/// Returns where each part is in the new file.
+pub unsafe fn make_cut(path: &Path, out: &Path, parts: &[(f64, f64)], how: &Sound) -> Result<Vec<Joint>> {
+    let own = |p: &Path, parts: &[(f64, f64)]| {
         let list = std::cell::OnceCell::new();
         let sound = |q: &Path, x: f64, y: f64| {
             let list: &[u32] = if q == p { list.get_or_init(|| tracks_to_play(p, &|| true).unwrap_or_default()) } else { &[] };
             complete(q, list, x, y).map_err(|e| std::io::Error::other(e.message()))
         };
-        let run = |encode: crate::cut::Encode| crate::cut::cut(p, out, a, b, how, &|t| first_picture(p).map_or(0.0, |w| w - t), &sound, encode);
+        let run = |encode: crate::cut::Encode| crate::cut::cut(p, out, parts, how, &|t| first_picture(p).map_or(0.0, |w| w - t), &sound, encode);
         // The places where new and old pictures meet. They must show the same as the old clip.
-        let seam = std::cell::Cell::new(None);
+        let seams = std::cell::RefCell::new(vec![]);
         let t = run(&|x, y, to| {
-            seam.set(Some((x, y)));
+            seams.borrow_mut().push((x, y));
             crate::share::again(p, to, x, y).map_err(|e| std::io::Error::other(e.message()))
         })?;
-        let good = |x: f64| same_picture(p, out, a, (x - a).max(0.0));
-        if seam.get().map_or(true, |(x, y)| good(x) && (y > b.min(seconds(p).unwrap_or(b)) - 0.1 || good(y))) {
+        let end = seconds(p).unwrap_or(f64::MAX);
+        let good = seams.borrow().iter().all(|(x, y)| {
+            // The part that these pictures belong to.
+            let Some((j, (_, b))) = t.iter().zip(parts).rev().find(|(_, p)| p.0 < x + 0.05) else { return true };
+            let good = |x: f64| same_picture(p, out, j.old, j.new, (x - j.old).max(0.0));
+            good(*x) && (*y > b.min(end) - 0.1 || good(*y))
+        });
+        if good {
             return Ok(t);
         }
         crate::log::note("The new pictures at the start of a cut are not right, so the old ones stay in the file");
         run(&|_, _, _| Err(no_video().into()))
     };
-    if let Ok(t) = own(path, a, b) {
+    if let Ok(t) = own(path, parts) {
         return Ok(t);
     }
     // Not a normal mp4 or mkv file: Windows writes the mp4 file. It starts at the keyframe before `a`.
     let step = out.with_file_name(own_name("mp4"));
-    let r = trim_to(path, &step, a, b).and_then(|key| Ok(own(&step, (a - key).max(0.0), 1e9)?));
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else { return Err(no_video()) };
+    let r = trim_to(path, &step, first.0, last.1).and_then(|key| {
+        let mut parts: Vec<(f64, f64)> = parts.iter().map(|p| ((p.0 - key).max(0.0), p.1 - key)).collect();
+        parts.last_mut().unwrap().1 = 1e9;
+        let mut t = own(&step, &parts)?;
+        t.iter_mut().for_each(|j| j.old += key);
+        Ok(t)
+    });
     let _ = std::fs::remove_file(&step);
     r
 }
@@ -501,11 +515,17 @@ unsafe fn first_picture(path: &Path) -> Result<f64> {
     sample.map(|_| time as f64 / 1e7).ok_or(no_video())
 }
 
-/// Does the new clip show the same picture at `t` as the old one at `a + t`?
-pub unsafe fn same_picture(old: &Path, new: &Path, a: f64, t: f64) -> bool {
+/// Is there the right picture in each part of the new clip?
+pub unsafe fn same_pictures(old: &Path, new: &Path, joints: &[Joint]) -> bool {
+    joints.iter().all(|j| same_picture(old, new, j.old, j.new, j.test))
+}
+
+/// A part starts at `a` in the old clip and at `o` in the new one. Do both show the same picture `t` seconds later?
+pub unsafe fn same_picture(old: &Path, new: &Path, a: f64, o: f64, t: f64) -> bool {
     // Before its first picture the old clip shows nothing. The new one starts with that picture.
     let a = a.max(first_picture(old).unwrap_or(0.0));
-    let Ok(want) = exact(old, a + t + 0.004) else { return exact(new, t).is_ok() };
+    let Ok(want) = exact(old, a + t + 0.004) else { return exact(new, o + t).is_ok() };
+    let t = o + t;
     // The times can differ by a part of a frame. So look at all pictures near that time.
     let mut best = f64::MAX;
     let _ = pictures(new, t, t + 0.06, &mut |time, p| if time > t - 0.05 { best = best.min(differ(&want, &p)) });
@@ -1623,8 +1643,20 @@ mod tests {
                     assert!((t[0] - 0.09).abs() < 0.015 && t[1] < 0.01 && (t[2] - 0.18).abs() < 0.015);
                 }
             }
-            drop(p);
-            // Save: other levels, one part, and only the mix.
+        }
+    }
+
+    /// Save the clip with three tones: other levels, one sound, only the mix, and several parts of the timeline.
+    #[test]
+    #[ignore]
+    fn save_the_parts() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
+            let dir = std::env::temp_dir().join(format!("openclip parts {}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let clip = dir.join("three tones.mp4");
+            crate::cut::tests::clip_with_parts(&clip);
             let some = |v: &[f32]| tones(&v[48000..67200]);
             for (how, want, left) in [
                 (Sound { gain: 1.5, parts: [0.5, 0.0, 1.0], only_mix: false, ..Sound::SAME }, [0.14, 0.0, 0.27], [true, false, true]),
@@ -1632,20 +1664,24 @@ mod tests {
                 (Sound { gain: 1.0, parts: [1.0, 1.0, 0.25], only_mix: true, ..Sound::SAME }, [0.18, 0.18, 0.05], [false; 3]),
                 (Sound::SAME, [0.18; 3], [true; 3]),
             ] {
-                let out = dir.join("changed.mp4");
-                let t = std::time::Instant::now();
-                make_cut(&clip, &out, 3.3, 7.7, &how).unwrap();
-                let ms = t.elapsed().as_millis();
-                assert_eq!(crate::cut::parts(&out), left);
-                let mix = some(&pcm(&out, 0.0, 4.4).unwrap());
-                let each: Vec<_> = (0..3).filter(|i| left[*i]).map(|i| {
-                    let one = dir.join("one.part");
-                    let at = crate::cut::take_part(&out, &one, i, 0.0, 4.4).unwrap();
-                    some(&pcm(&one, at, at + 4.4).unwrap())
-                }).collect();
-                println!("{how:?}: {ms} ms, mix {mix:?}, parts {each:?}");
-                assert!(mix.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.025));
+                // One part, and three that are as long together.
+                for some_parts in [&[(3.3, 7.7)][..], &[(2.2, 2.7), (4.0, 5.9), (6.0, 8.0)]] {
+                    let out = dir.join("changed.mp4");
+                    let t = std::time::Instant::now();
+                    assert_eq!(make_cut(&clip, &out, some_parts, &how).unwrap().len(), some_parts.len());
+                    let ms = t.elapsed().as_millis();
+                    assert_eq!(crate::cut::parts(&out), left);
+                    let mix = some(&pcm(&out, 0.0, 4.4).unwrap());
+                    let each: Vec<_> = (0..3).filter(|i| left[*i]).map(|i| {
+                        let one = dir.join("one.part");
+                        let at = crate::cut::take_part(&out, &one, i, 0.0, 4.4).unwrap();
+                        some(&pcm(&one, at, at + 4.4).unwrap())
+                    }).collect();
+                    println!("{how:?}: {ms} ms, mix {mix:?}, parts {each:?}");
+                    assert!(mix.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.025));
+                }
             }
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -1660,7 +1696,7 @@ mod tests {
             let clip = dir.join("clip.mp4");
             // Windows cannot decode this one, so the check of the picture says no.
             std::fs::write(&clip, vec![5u8; 5000]).unwrap();
-            assert!(trim(&clip, 0.0, 1.0, &Sound::SAME, true).is_err());
+            assert!(trim(&clip, &[(0.0, 1.0)], &Sound::SAME, true).is_err());
             assert_eq!(std::fs::read(&clip).unwrap(), vec![5u8; 5000]);
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
             std::fs::remove_dir_all(&dir).unwrap();
@@ -1683,7 +1719,7 @@ mod tests {
             let open = std::fs::File::open(&clip).unwrap();
             let held = std::os::windows::fs::OpenOptionsExt::share_mode(&mut std::fs::File::options(), 3).read(true).open(&clip).unwrap();
             let before = std::fs::read(&clip).unwrap();
-            assert!(trim(&clip, 1.0, 3.0, &Sound::SAME, true).is_err());
+            assert!(trim(&clip, &[(1.0, 3.0)], &Sound::SAME, true).is_err());
             assert!(std::fs::read(&clip).unwrap() == before && std::fs::read_dir(&dir).unwrap().count() == 1);
             drop((open, held));
             // Another file takes the name of the new clip while the cut runs.
@@ -1695,12 +1731,12 @@ mod tests {
                 }
                 std::fs::write(&o, "other").unwrap();
             });
-            let new = trim(&clip, 1.0, 3.0, &Sound::SAME, false).unwrap();
+            let new = trim(&clip, &[(1.0, 3.0)], &Sound::SAME, false).unwrap();
             thief.join().unwrap();
             assert!(new == dir.join("clip 1.5 cut 2.mp4") && std::fs::read(&other).unwrap() == b"other", "{new:?}");
             std::fs::remove_file(&new).unwrap();
             std::fs::remove_file(&other).unwrap();
-            assert_eq!(trim(&clip, 1.0, 3.0, &Sound::SAME, true).unwrap(), clip);
+            assert_eq!(trim(&clip, &[(1.0, 3.0)], &Sound::SAME, true).unwrap(), clip);
             assert!((seconds(&clip).unwrap() - 2.0).abs() < 0.05);
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
             assert_eq!(crate::games::label(&clip).as_deref(), Some("PEAK"));
@@ -1895,10 +1931,9 @@ mod tests {
                     let how = Sound { gain, ..Sound::SAME };
                     let new = out.join(format!("{n} gain {gain}.mp4"));
                     let t = std::time::Instant::now();
-                    let r = make_cut(path, &new, a, b, &how);
+                    let r = make_cut(path, &new, &[(a, b)], &how);
                     let ms = t.elapsed().as_millis();
-                    let test = *r.as_ref().unwrap_or(&0.0);
-                    let ok = r.is_ok() && same_picture(path, &new, a, test);
+                    let ok = r.as_ref().is_ok_and(|j| same_pictures(path, &new, j));
                     let first = exact(&new, 0.02).map_or(-1.0, |p| differ(&p, &exact(path, a + 0.02).unwrap()));
                     println!("{ok} {} {a:.3}-{b:.3} gain {gain}: {:?}, {ms} ms + check {} ms, length {:.3} want {:.3}, first picture differs {first:.1}", path.file_name().unwrap().to_string_lossy(), r.err().map(|e| e.message()), t.elapsed().as_millis() - ms, seconds(&new).unwrap_or(0.0), b - a);
                     let at: Vec<String> = [0.3, 1.0, 1.7].iter().map(|t| format!("{:.1}", exact(&new, *t).map_or(-1.0, |p| differ(&p, &exact(path, a + t).unwrap())))).collect();
@@ -1936,14 +1971,18 @@ mod tests {
             for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
                 let (path, name) = (Path::new(f), Path::new(f).file_name().unwrap().to_string_lossy());
                 show(path, &name, -1.0);
-                for a in [0.0, 1.0, 3.35, 5.0167, 7.9] {
-                    let new = out.join(format!("{name} {a}.mp4"));
-                    match make_cut(path, &new, a, a + 3.0, &Sound::SAME) {
+                // The last ones have several parts: a hole, a part before the next keyframe, and three parts.
+                let more = [vec![(0.0, 2.0), (4.0, 7.0)], vec![(1.3, 1.7), (3.35, 3.8), (6.1, 1e9)], vec![(0.5, 1.5), (1.75, 5.0167), (7.9, 9.0)]];
+                for parts in [0.0, 1.0, 3.35, 5.0167, 7.9].map(|a| vec![(a, a + 3.0)]).into_iter().chain(more) {
+                    let a = parts[0].0;
+                    let label = parts.iter().map(|p| format!("{}-{}", p.0, p.1)).collect::<Vec<_>>().join("+");
+                    let new = out.join(format!("{name} {label}.mp4"));
+                    match make_cut(path, &new, &parts, &Sound::SAME) {
                         Ok(t) => {
-                            println!("\ncheck {name} {a}: {}", same_picture(path, &new, a, t));
-                            show(&new, &name, a);
+                            println!("\ncheck {name} {label}: {}", same_pictures(path, &new, &t));
+                            show(&new, &format!("{name} {label}"), a);
                         }
-                        Err(e) => println!("\ncheck {name} {a}: {}", e.message()),
+                        Err(e) => println!("\ncheck {name} {label}: {}", e.message()),
                     }
                 }
             }

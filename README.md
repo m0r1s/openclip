@@ -115,10 +115,12 @@ It gets there by leaving the picture on the graphics card until it is encoded, a
 | <kbd>↑</kbd> <kbd>↓</kbd> | Next or previous clip in the player, loudness in the editor |
 | <kbd>E</kbd> | Open the clip in the editor |
 | <kbd>F</kbd> | Full screen |
+| <kbd>S</kbd> | Split the clip at the playhead in the editor |
+| <kbd>Del</kbd> after a split | Remove the part at the playhead, or put it back |
 | <kbd>Ctrl</kbd> + <kbd>S</kbd> | Save the cut |
 | <kbd>Ctrl</kbd> + click | Select clips |
 | <kbd>Del</kbd> | Delete (it asks first) |
-| <kbd>Ctrl</kbd> + <kbd>Z</kbd> | Undo the delete |
+| <kbd>Ctrl</kbd> + <kbd>Z</kbd> | Undo the last change in the editor, or the delete |
 
 ## Questions
 

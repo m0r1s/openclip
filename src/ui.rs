@@ -96,13 +96,18 @@ struct Ash {
 
 /// A cut was saved: the parts that are gone fall to dust, and the rest grows to the full timeline.
 struct Snip {
-    /// The rest as a picture, with its start and end as parts of the old timeline.
+    /// The parts that stay.
+    rest: Vec<Rest>,
+    h: usize,
+    t: f32,
+}
+
+/// One of them as a picture, with its start and end in the old timeline and in the new one.
+struct Rest {
     px: Vec<u8>,
     w: usize,
-    h: usize,
-    a: f32,
-    b: f32,
-    t: f32,
+    from: (f32, f32),
+    to: (f32, f32),
 }
 
 impl Snip {
@@ -111,17 +116,25 @@ impl Snip {
     const GROW: f32 = 0.42;
     const FADE: f32 = 0.18;
 
-    /// Start and end of the rest now.
-    fn place(&self) -> (f32, f32) {
+    /// Start and end of a part now.
+    fn place(&self, r: &Rest) -> (f32, f32) {
         let k = ((self.t - Snip::WAIT) / Snip::GROW).clamp(0.0, 1.0);
         let k = k * k * (3.0 - 2.0 * k);
-        (self.a * (1.0 - k), self.b + (1.0 - self.b) * k)
+        (r.from.0 + (r.to.0 - r.from.0) * k, r.from.1 + (r.to.1 - r.from.1) * k)
+    }
+
+    /// Start and end of all parts together.
+    fn ends(&self) -> (f32, f32) {
+        (self.rest.first().map_or(0.0, |r| self.place(r).0), self.rest.last().map_or(1.0, |r| self.place(r).1))
     }
 
     fn alpha(&self) -> f32 {
         1.0 - ((self.t - Snip::WAIT - Snip::GROW) / Snip::FADE).clamp(0.0, 1.0)
     }
 }
+
+/// `Ui::cut`, `Ui::marks` and `Ui::holes`.
+type Shape = ((f64, f64), Vec<f64>, Vec<(f64, f64)>);
 
 struct Undo {
     files: Vec<Binned>,
@@ -248,6 +261,12 @@ enum Act {
     Seek,
     TrimA,
     TrimB,
+    /// Split the clip at the playhead.
+    Split,
+    /// The part at the playhead goes away, or comes back.
+    PartGone,
+    /// The last change of the timeline goes back.
+    StepBack,
     SaveMenu,
     /// Save the changes of the editor. True = in place of the old clip.
     SaveCut(bool),
@@ -411,9 +430,9 @@ enum Job {
     /// Sound line and pictures for the timeline. The number tells if somebody still wants them.
     Strip(PathBuf, u64),
     /// Clip, start, end, loudness, and true to replace the clip.
-    Cut(PathBuf, f64, f64, Sound, bool),
+    Cut(PathBuf, Vec<(f64, f64)>, Sound, bool),
     /// For Discord: clip, start, end, sound, limit in MB.
-    Share(PathBuf, f64, f64, Sound, u32),
+    Share(PathBuf, Vec<(f64, f64)>, Sound, u32),
 }
 
 enum Done {
@@ -623,6 +642,12 @@ struct Ui {
     wave_was: Vec<f32>,
     wave_nr: u32,
     cut: (f64, f64),
+    /// Where the user split the clip.
+    marks: Vec<f64>,
+    /// The parts in the middle that go away.
+    holes: Vec<(f64, f64)>,
+    /// Start and end, splits and holes before each change, for Ctrl+Z.
+    steps: Vec<Shape>,
     /// Loudness of the new clip. 1.0 = no change.
     gain: f32,
     /// Game, voice and microphone: the level, and false when it is off.
@@ -636,6 +661,8 @@ struct Ui {
     /// A cut runs.
     saving: bool,
     save_at: R,
+    /// What the button for a part says while it goes away.
+    part_stays: bool,
     /// The clip that becomes small for Discord, and how much of it is done.
     sharing: Option<(PathBuf, f32)>,
     /// The last one that is ready, and when.
@@ -843,6 +870,11 @@ fn thumbs(queue: Arc<Queue>, done: Sender<Done>, hwnd: isize) {
     }
 }
 
+/// The length of all parts together.
+fn long(parts: &[(f64, f64)]) -> f64 {
+    parts.iter().map(|p| p.1 - p.0).sum()
+}
+
 /// Timeline pictures and cuts are made here, so the window never waits.
 fn worker(jobs: Receiver<Job>, done: Sender<Done>, hwnd: isize, wanted: Arc<AtomicU64>) {
     unsafe {
@@ -868,24 +900,24 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, hwnd: isize, wanted: Arc<Atom
                     }
                     continue;
                 }
-                Job::Share(p, a, b, how, mb) => {
+                Job::Share(p, parts, how, mb) => {
                     let last = std::cell::Cell::new(0.0f32);
-                    let new = crate::share::small(&p, a, b, &how, mb, &|x| {
+                    let new = crate::share::small(&p, &parts, &how, mb, &|x| {
                         if (x - last.get()).abs() > 0.02 {
                             last.set(x);
                             tell(Done::Step(x));
                         }
                     });
                     match &new {
-                        Ok(_) => crate::log::note(format!("Copy for Discord made: {:.1} s, up to {mb} MB", b - a)),
+                        Ok(_) => crate::log::note(format!("Copy for Discord made: {:.1} s, up to {mb} MB", long(&parts))),
                         Err(e) => crate::log::fault(format!("No copy for Discord: {e}")),
                     }
                     Done::Shared(p, new.ok())
                 }
-                Job::Cut(p, a, b, how, over) => {
-                    let new = media::trim(&p, a, b, &how, over);
+                Job::Cut(p, parts, how, over) => {
+                    let new = media::trim(&p, &parts, &how, over);
                     match &new {
-                        Ok(_) => crate::log::note(format!("Cut saved: {:.1} s, {}", b - a, if over { "over the old clip" } else { "as a new clip" })),
+                        Ok(_) => crate::log::note(format!("Cut saved: {:.1} s in {} parts, {}", long(&parts), parts.len(), if over { "over the old clip" } else { "as a new clip" })),
                         Err(e) => crate::log::fault(format!("Cut not saved: {e}")),
                     }
                     Done::Cut(p, new.ok(), over)
@@ -1003,6 +1035,7 @@ impl Ui {
             wave_box: R::default(),
             saving: false,
             save_at: R::default(),
+            part_stays: true,
             sharing: None,
             shared: None,
             sound_at: R::default(),
@@ -1057,6 +1090,9 @@ impl Ui {
             player: None,
             strip: vec![],
             cut: (0.0, 0.0),
+            marks: vec![],
+            holes: vec![],
+            steps: vec![],
             drag_pos: None,
             full: None,
             moved: Instant::now(),
@@ -1776,7 +1812,6 @@ impl Ui {
         if self.mo.still || self.full.is_some() || !self.is_cut() || len <= 0.0 || t.w <= 0.0 {
             return;
         }
-        let (a, b) = ((self.cut.0 / len) as f32, ((self.cut.1 / len) as f32).min(1.0));
         let (g, k, n) = (&*(&self.g as *const Gfx), self.scale, STRIP as f32);
         let Some((px, w, h)) = g.picture(t.w, t.h, k, |c| {
             for (i, (old, new, _)) in self.strip.iter().enumerate() {
@@ -1788,19 +1823,34 @@ impl Ui {
         }) else {
             return;
         };
-        let (xa, xb) = ((a * w as f32).round() as usize, (b * w as f32).round() as usize);
+        // The parts that stay, and what is between them.
+        let kept = self.kept();
+        let place = |t: f64| ((t / len).clamp(0.0, 1.0) * w as f64).round() as usize;
+        let stay: Vec<(usize, usize)> = kept.iter().map(|p| (place(p.0), place(p.1))).collect();
+        let mut off = vec![];
+        let mut x = 0;
+        for s in stay.iter().chain([&(w, w)]) {
+            off.push((x, s.0));
+            x = s.1;
+        }
         let part = |x0: usize, x1: usize| -> Vec<u8> { px.chunks_exact(w * 4).flat_map(|l| l[x0 * 4..x1 * 4].iter().copied()).collect() };
-        let pieces: Vec<Piece> = [(0, xa), (xb, w)]
+        let pieces: Vec<Piece> = off
             .into_iter()
             .filter(|p| p.1 > p.0 + 1)
             .map(|(x0, x1)| Piece { px: part(x0, x1), w: x1 - x0, h, x: (t.x * k).round() + x0 as f32, y: (t.y * k).round() })
             .collect();
-        if xb <= xa + 1 || pieces.is_empty() {
+        if stay.iter().any(|s| s.1 <= s.0 + 1) || pieces.is_empty() {
             return;
         }
         let all = r(0.0, 0.0, self.w * k, self.h * k);
         self.dust = Dust::new(pieces, (all.w, all.h), all, k).map(|d| Ash { d, clips: vec![], size: (self.w, self.h), page: Page::Editor, scroll: 0.0, back: false });
-        self.snip = Some(Snip { px: part(xa, xb), w: xb - xa, h, a, b, t: 0.0 });
+        let (all, mut now) = (long(&kept), 0.0);
+        let rest = kept.iter().zip(&stay).map(|(p, s)| {
+            let to = now;
+            now += p.1 - p.0;
+            Rest { px: part(s.0, s.1), w: s.1 - s.0, from: (s.0 as f32 / w as f32, s.1 as f32 / w as f32), to: ((to / all) as f32, (now / all) as f32) }
+        });
+        self.snip = Some(Snip { rest: rest.collect(), h, t: 0.0 });
         self.redraw();
     }
 
@@ -2478,7 +2528,77 @@ impl Ui {
 
     fn is_cut(&self) -> bool {
         let l = self.length();
-        l > 0.0 && self.cut.1 > 0.0 && (self.cut.0 > 0.05 || self.cut.1 < l - 0.05)
+        l > 0.0 && self.cut.1 > 0.0 && (self.cut.0 > 0.05 || self.cut.1 < l - 0.05 || self.kept().len() > 1)
+    }
+
+    /// The parts of the timeline: from, to, and if it stays.
+    fn segments(&self) -> Vec<(f64, f64, bool)> {
+        let (a, b) = (self.cut.0, if self.cut.1 > 0.0 { self.cut.1 } else { self.length() });
+        let mut at = vec![a];
+        at.extend(self.marks.iter().copied().filter(|m| *m > a + 0.01 && *m < b - 0.01));
+        at.push(b);
+        at.windows(2).map(|w| (w[0], w[1], !self.holes.iter().any(|h| h.0 < (w[0] + w[1]) / 2.0 && h.1 > (w[0] + w[1]) / 2.0))).collect()
+    }
+
+    /// What the new clip has: from, to. A split alone changes nothing.
+    fn kept(&self) -> Vec<(f64, f64)> {
+        let mut v: Vec<(f64, f64)> = vec![];
+        for (a, b, stays) in self.segments() {
+            match v.last_mut() {
+                _ if !stays => {}
+                Some(l) if l.1 == a => l.1 = b,
+                _ => v.push((a, b)),
+            }
+        }
+        v
+    }
+
+    /// The same for the worker: up to the first and the last picture.
+    fn parts_to_save(&self) -> Vec<(f64, f64)> {
+        let mut v = self.kept();
+        if !self.is_cut() || v.is_empty() {
+            return vec![(0.0, 1e9)];
+        }
+        if v[0].0 < 0.05 {
+            v[0].0 = 0.0;
+        }
+        if let Some(l) = v.last_mut().filter(|l| l.1 >= self.length() - 0.05) {
+            l.1 = 1e9;
+        }
+        v
+    }
+
+    /// The part at the playhead.
+    fn segment_here(&self) -> Option<(f64, f64, bool)> {
+        let pos = self.position().0;
+        self.segments().into_iter().rev().find(|s| pos >= s.0 - 0.001 && pos < s.1 + 0.001)
+    }
+
+    /// Very short parts help nobody, and an encoder needs some pictures.
+    fn can_split(&self) -> bool {
+        const LEAST: f64 = 0.2;
+        let pos = self.position().0;
+        self.cut.1 > 0.0 && !self.saving && self.segment_here().map_or(false, |s| s.2 && pos >= s.0 + LEAST && pos <= s.1 - LEAST)
+    }
+
+    fn remember(&mut self) {
+        let now = (self.cut, self.marks.clone(), self.holes.clone());
+        if self.steps.last() != Some(&now) {
+            self.steps.push(now);
+        }
+    }
+
+    /// The marks at the ends never stand at a part that goes away.
+    fn tidy_ends(&mut self) {
+        let v = self.kept();
+        if let (Some(a), Some(b)) = (v.first(), v.last()) {
+            self.cut = (a.0, b.1);
+        }
+    }
+
+    /// The player is in a part that goes away: the start of the next one.
+    fn after_hole(&self, pos: f64) -> Option<f64> {
+        self.kept().windows(2).find(|w| pos >= w[0].1 - 0.01 && pos < w[1].0 - 0.03).map(|w| w[1].0)
     }
 
     /// The changes to the sound of the open clip.
@@ -2746,9 +2866,14 @@ impl Ui {
         }
         if let Some(s) = &self.snip {
             self.mo.busy = true;
-            let ((a, b), k) = (s.place(), s.alpha());
+            let k = s.alpha();
             c.fill(t, 0.0, C(WELL.0, k));
-            c.group(k, 0.0, 1.0, t, || c.pixels(&s.px, s.w, s.h, r(t.x + t.w * a, t.y, t.w * (b - a), t.h)));
+            c.group(k, 0.0, 1.0, t, || {
+                for x in &s.rest {
+                    let (a, b) = s.place(x);
+                    c.pixels(&x.px, x.w, s.h, r(t.x + t.w * a, t.y, t.w * (b - a), t.h));
+                }
+            });
         }
         // How loud the clip is: a light line over the pictures. The user can pull it up and down.
         let calm = 1.0 - self.snip.as_ref().map_or(0.0, |s| s.alpha());
@@ -2773,7 +2898,7 @@ impl Ui {
             self.draw_dust(c);
         }
         let (pa, pb, ms) = match &self.snip {
-            Some(s) => (s.place().0, s.place().1, 0.0),
+            Some(s) => (s.ends().0, s.ends().1, 0.0),
             None => ((self.cut.0 / len) as f32, (end / len) as f32, ms),
         };
         let xa = t.x + t.w * self.share("cuta", pa, ms);
@@ -2783,8 +2908,37 @@ impl Ui {
         c.fill(r(t.x, t.y, xa - t.x, t.h), 0.0, dark);
         c.fill(r(xb, t.y, t.right() - xb, t.h), 0.0, dark);
         let (ha, hb) = (r(xa - 12.0, t.y - 3.0, 12.0, t.h + 6.0), r(xb, t.y - 3.0, 12.0, t.h + 6.0));
-        c.fill(r(xa - 4.0, t.y - 3.0, xb - xa + 8.0, 2.0), 0.0, WHITE);
-        c.fill(r(xa - 4.0, t.bottom() + 1.0, xb - xa + 8.0, 2.0), 0.0, WHITE);
+        // The parts between the splits. The one at the playhead has the white frame, and one that goes away has none.
+        let list = if self.snip.is_some() { vec![(0.0, len, true)] } else { self.segments() };
+        let here = self.segment_here().map(|s| s.0);
+        let count = list.len();
+        for (i, (a, b, stays)) in list.into_iter().enumerate() {
+            let key = (a * 1000.0).round() as i64;
+            let (first, last) = (i == 0, i + 1 == count);
+            let x0 = if first { xa } else { t.x + t.w * (a / len) as f32 + 1.5 };
+            let x1 = if last { xb } else { t.x + t.w * (b / len) as f32 - 1.5 };
+            let off = self.mo.on(("hole", key), !stays, 40.0);
+            if off > 0.0 {
+                c.fill(r(x0, t.y, x1 - x0, t.h), 0.0, C(0x090909, 0.78 * off));
+            }
+            if !first {
+                c.fill(r(x0 - 3.0, t.y - 3.0, 3.0, t.h + 6.0), 0.0, WELL);
+            }
+            let me = self.mo.to(("here", key), 0.0, (count == 1 || here == Some(a)) as u32 as f32, 34.0);
+            let light = if count == 1 { WHITE } else { wa((0.38 + 0.62 * me) * (1.0 - off) + 0.5 * me * off) };
+            let (l0, l1) = (if first { xa - 4.0 } else { x0 }, if last { xb + 4.0 } else { x1 });
+            c.fill(r(l0, t.y - 3.0, l1 - l0, 2.0), 0.0, light);
+            c.fill(r(l0, t.bottom() + 1.0, l1 - l0, 2.0), 0.0, light);
+            if count > 1 && me > 0.0 {
+                let side = C(light.0, light.1 * me);
+                if !first {
+                    c.fill(r(x0, t.y - 1.0, 2.0, t.h + 2.0), 0.0, side);
+                }
+                if !last {
+                    c.fill(r(x1 - 2.0, t.y - 1.0, 2.0, t.h + 2.0), 0.0, side);
+                }
+            }
+        }
         for (q, a) in [(ha, Act::TrimA), (hb, Act::TrimB)] {
             let k = self.lit(q.grow(3.0), &a).min(1.0);
             c.fill(q, 4.0, WHITE);
@@ -2832,10 +2986,32 @@ impl Ui {
             c.group(gk, 0.0, 0.9 + 0.1 * gk, b, || self.button(c, b, None, &s, Act::GainReset, false));
             self.ghost = was;
         }
+        // Split at the playhead. After a split, a button for the part there.
+        let q = r(b.right() + 4.0 + 66.0 * gk, y, 34.0, 34.0);
+        let can = self.can_split();
+        let k = self.mo.on("cansplit", can, 34.0);
+        let was = std::mem::replace(&mut self.ghost, !can);
+        c.group(0.35 + 0.65 * k, 0.0, 1.0, q, || self.icon_button(c, q, icons::SCISSORS, Act::Split));
+        self.ghost = was;
+        let stays = self.segment_here().map(|s| s.2);
+        let more = self.segments().iter().filter(|s| s.2).count() > 1;
+        let on = !self.marks.is_empty() && !self.saving && (stays == Some(false) || stays == Some(true) && more);
+        if let (true, Some(x)) = (on, stays) {
+            self.part_stays = x;
+        }
+        let k = self.mo.on("part", on, 34.0);
+        if k > 0.0 {
+            let was = std::mem::replace(&mut self.ghost, !on);
+            let s = if self.part_stays { "Remove part" } else { "Put back" };
+            let w = self.mo.px("partw", c.g.text_width(s, 13.0, true) + 26.0, 34.0);
+            let b = r(q.right() + 6.0, y + 1.0, w, 32.0);
+            c.group(k, 0.0, 0.9 + 0.1 * k, b, || self.button(c, b, None, s, Act::PartGone, false));
+            self.ghost = was;
+        }
 
         // "Save" comes in when there is something to save, and the icons make room.
         let cut = self.is_changed();
-        let s = if self.saving { "Saving".to_string() } else if self.is_cut() { format!("Save {}", clock((end - self.cut.0).max(0.0))) } else { "Save".to_string() };
+        let s = if self.saving { "Saving".to_string() } else if self.is_cut() { format!("Save {}", clock(long(&self.kept()).max(0.0))) } else { "Save".to_string() };
         let w = c.g.text_width(&s, 13.0, true) + 52.0;
         let k = self.mo.on("cut", cut, 42.0);
         let right = p.right() - pad;
@@ -2853,7 +3029,7 @@ impl Ui {
             let b = r(right - w, y, w, 34.0);
             self.save_at = b;
             self.ghost = !cut || self.saving;
-            c.group(k * if self.saving { 0.6 } else { 1.0 }, 0.0, 0.92 + 0.08 * k, b, || self.button(c, b, Some(icons::SCISSORS), &s, Act::SaveMenu, true));
+            c.group(k * if self.saving { 0.6 } else { 1.0 }, 0.0, 0.92 + 0.08 * k, b, || self.button(c, b, Some(icons::DOWNLOAD), &s, Act::SaveMenu, true));
             self.ghost = false;
         }
     }
@@ -3630,11 +3806,15 @@ impl Ui {
     unsafe fn step(&mut self) {
         let mut busy = self.mo.busy;
         let end = self.cut.1;
+        let jump = self.player.as_ref().filter(|p| end > 0.0 && p.playing() && !p.seeking()).and_then(|p| self.after_hole(p.pos()));
         if let Some(p) = &mut self.player {
             if p.moving() {
                 busy = true;
                 if p.playing() && end > 0.0 && p.pos() >= end - 0.02 {
                     p.play(false);
+                } else if let Some(t) = jump {
+                    // Over a part that goes away, as in the new clip.
+                    p.seek(t);
                 }
                 if p.update() {
                     if let Some(s) = &self.surf {
@@ -3725,6 +3905,7 @@ impl Ui {
         };
         self.open_nr += 1;
         self.cut = (0.0, 0.0);
+        (self.marks, self.holes, self.steps) = (vec![], vec![], vec![]);
         self.gain = 1.0;
         self.parts = [(1.0, true); 3];
         self.drag_pos = None;
@@ -4006,9 +4187,11 @@ impl Ui {
                         None => {
                             // The changes stay, so the user can try again.
                             let (cut, gain, parts) = (self.cut, self.gain, self.parts);
+                            let more = (self.marks.clone(), self.holes.clone(), std::mem::take(&mut self.steps));
                             if here && self.player.is_none() {
                                 self.show(View { page: Page::Editor, clip: Some(old) });
                                 (self.cut, self.gain, self.parts) = (cut, gain, parts);
+                                (self.marks, self.holes, self.steps) = more;
                                 self.set_gain(gain);
                                 self.tell_parts();
                             }
@@ -4723,12 +4906,11 @@ impl Ui {
             Act::Discord(p) => {
                 if self.sharing.is_none() {
                     let here = self.view.page == Page::Editor && self.view.clip.as_ref() == Some(&p);
-                    let (a, b) = if here && self.is_cut() { self.cut } else { (0.0, 1e9) };
-                    let b = if here && b >= self.length() - 0.05 { 1e9 } else { b };
+                    let parts = if here { self.parts_to_save() } else { vec![(0.0, 1e9)] };
                     let how = if here { self.sound() } else { Sound::SAME };
                     // The clips of a new folder have no length yet. Then the worker finds out.
                     let len = if here { self.length() } else { self.clips.iter().find(|c| c.path == p).and_then(|c| c.len).unwrap_or(0.0) };
-                    if !crate::share::fits(b.min(len) - a, self.s.discord_mb) {
+                    if !crate::share::fits(parts.iter().map(|p| p.1.min(len) - p.0).sum(), self.s.discord_mb) {
                         return self.fail("Too long for Discord");
                     }
                     if !here {
@@ -4736,7 +4918,7 @@ impl Ui {
                     }
                     self.shared = None;
                     self.sharing = Some((p.clone(), 0.0));
-                    let _ = self.jobs.send(Job::Share(p, a, b, how, self.s.discord_mb));
+                    let _ = self.jobs.send(Job::Share(p, parts, how, self.s.discord_mb));
                 }
             }
             Act::DiscordMb(v) => n.discord_mb = v,
@@ -4757,6 +4939,7 @@ impl Ui {
             Act::Show(p) => media::show_in_folder(&p),
             Act::Play => {
                 let cut = self.cut;
+                let jump = self.player.as_ref().and_then(|p| self.after_hole(p.pos()));
                 if let Some(p) = &self.player {
                     if p.playing() {
                         p.play(false);
@@ -4764,6 +4947,9 @@ impl Ui {
                         if p.pos() >= cut.1 - 0.05 || p.pos() < cut.0 {
                             self.jumped = Instant::now();
                             p.seek(cut.0);
+                        } else if let Some(t) = jump {
+                            self.jumped = Instant::now();
+                            p.seek(t);
                         }
                         p.play(true);
                         self.animate();
@@ -4783,6 +4969,50 @@ impl Ui {
                 *p = if p.0 == 0.0 { (1.0, true) } else { (p.0, !p.1) };
                 self.tell_parts();
             }
+            Act::Split => {
+                if self.can_split() {
+                    let pos = self.position().0;
+                    self.remember();
+                    self.marks.push(pos);
+                    self.marks.sort_by(f64::total_cmp);
+                }
+            }
+            Act::PartGone => {
+                let list = self.segments();
+                let stay = list.iter().filter(|s| s.2).count();
+                if let (false, Some((a, b, stays))) = (self.saving, self.segment_here()) {
+                    if stays && stay < 2 {
+                        self.say("One part must stay");
+                    } else {
+                        self.remember();
+                        if !stays {
+                            self.holes.retain(|h| h.1 <= (a + b) / 2.0 || h.0 >= (a + b) / 2.0);
+                        } else if a == self.cut.0 {
+                            // The same as the mark at the start. The user can pull it back.
+                            self.cut.0 = b;
+                        } else if b == self.cut.1 {
+                            self.cut.1 = a;
+                        } else {
+                            self.holes.push((a, b));
+                        }
+                        self.tidy_ends();
+                    }
+                }
+            }
+            Act::StepBack => {
+                // A click on a mark at the end is a step too, but it changed nothing.
+                let now = (self.cut, self.marks.clone(), self.holes.clone());
+                while !self.saving {
+                    match self.steps.pop() {
+                        Some(s) if s == now => {}
+                        Some(s) => {
+                            (self.cut, self.marks, self.holes) = s;
+                            break;
+                        }
+                        None => return self.act(Act::Undo),
+                    }
+                }
+            }
             Act::SaveMenu => {
                 let b = self.save_at;
                 self.menu = Some((b.right() - 228.0, b.y - 84.0, Menu::Save));
@@ -4792,14 +5022,7 @@ impl Ui {
             Act::SaveCut(over) => {
                 if let (true, false, Some(p)) = (self.is_changed(), self.saving, self.view.clip.clone()) {
                     self.saving = true;
-                    let (mut a, mut b) = self.cut;
-                    if !self.is_cut() || a < 0.05 {
-                        a = 0.0;
-                    }
-                    // To the last picture.
-                    if b >= self.length() - 0.05 {
-                        b = 1e9;
-                    }
+                    let parts = self.parts_to_save();
                     if over {
                         // The player holds the file open. Its picture stays.
                         if let Some(q) = self.player.take() {
@@ -4810,7 +5033,7 @@ impl Ui {
                             }
                         }
                     }
-                    let _ = self.jobs.send(Job::Cut(p, a, b, self.sound(), over));
+                    let _ = self.jobs.send(Job::Cut(p, parts, self.sound(), over));
                 }
             }
             Act::Length(i, 0) => {
@@ -4981,13 +5204,15 @@ impl Ui {
                 let Some(t) = self.hits.iter().find(|h| h.1 == Act::Seek).map(|h| h.0) else { return };
                 let len = self.length();
                 let s = (((x - t.x) / t.w).clamp(0.0, 1.0) as f64) * len;
+                // Parts can be shorter than this already.
+                let least = (self.cut.1 - self.cut.0).min(0.5);
                 let s = match a {
                     Act::TrimA => {
-                        self.cut.0 = s.min(self.cut.1 - 0.5).max(0.0);
+                        self.cut.0 = s.min(self.cut.1 - least).max(0.0);
                         self.cut.0
                     }
                     Act::TrimB => {
-                        self.cut.1 = s.max(self.cut.0 + 0.5).min(len);
+                        self.cut.1 = s.max(self.cut.0 + least).min(len);
                         self.cut.1 - 0.05
                     }
                     _ => s,
@@ -5138,6 +5363,7 @@ impl Ui {
                 }
             }
             VK_UP | VK_DOWN if editor && self.wave.len() > 1 => self.set_gain(self.gain + if k == VK_UP { 0.05 } else { -0.05 }),
+            VK_S if editor && !ctrl => self.act(Act::Split),
             VK_S if editor && ctrl && self.is_changed() => self.act(Act::SaveMenu),
             VK_A if library && ctrl => self.act(Act::PickAll),
             VK_DELETE if library => self.act(Act::DeletePicked),
@@ -5151,12 +5377,15 @@ impl Ui {
             }
             VK_B if editor && !ctrl => self.act(Act::Column),
             VK_M if viewer => self.act(Act::Mute),
+            // After a split, this key never takes the whole clip.
+            VK_DELETE if editor && !self.marks.is_empty() => self.act(Act::PartGone),
             VK_DELETE if editor || viewer => {
                 if let Some(p) = self.view.clip.clone() {
                     self.act(Act::Delete(p));
                 }
             }
             VK_F if ctrl && self.view.page == Page::Library => self.act(Act::Search),
+            VK_Z if ctrl && editor && !self.steps.is_empty() => self.act(Act::StepBack),
             VK_Z if ctrl => self.act(Act::Undo),
             VK_1 if ctrl => self.act(Act::Go(Page::Library)),
             VK_2 if ctrl => self.act(Act::Go(Page::Editor)),
@@ -5337,6 +5566,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return LRESULT(0);
                 }
                 ui.gain_from = (ui.gain, ui.mouse.1);
+                if matches!(a, Act::TrimA | Act::TrimB) {
+                    ui.remember();
+                }
                 ui.down = Some((a, b, ui.mouse.0, ui.mouse.1));
                 SetCapture(hwnd);
                 if matches!(ui.down.as_ref().unwrap().0, Act::Span(_) | Act::Quality | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::PartLevel(_)) {
@@ -5357,7 +5589,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         ui.s = Settings::load();
                         ui.apply(n);
                     }
-                    Act::Seek | Act::TrimA | Act::TrimB => ui.drag_pos = None,
+                    Act::Seek => ui.drag_pos = None,
+                    Act::TrimA | Act::TrimB => {
+                        ui.drag_pos = None;
+                        ui.tidy_ends();
+                    }
                     Act::Gain | Act::PartLevel(_) | Act::Span(_) => {}
                     // Ctrl and Shift start a selection. After that, a click is enough.
                     Act::Open(p) if b.has(x, y) && ui.menu.is_none() && (wp.0 & 0x000c != 0 || !ui.picked.is_empty()) => ui.pick(p, wp.0 & 0x0004 != 0),
@@ -6020,6 +6256,8 @@ mod tests {
                     (ui.field, ui.ink.seconds) = (field, 95);
                     ui.view = View { page, clip: clip.clone().filter(|_| matches!(page, Page::Viewer | Page::Editor)) };
                     ui.cut = (10.0, 3000.0);
+                    // A part in the middle goes away, and the playhead is in it.
+                    (ui.marks, ui.holes, ui.drag_pos) = (vec![1000.0, 2000.0], vec![(1000.0, 2000.0)], Some(1500.0));
                     ui.gain = 1.5;
                     ui.s.name = "My own long text {game} {date} {time}".into();
                     ui.wave = vec![0.5; 240];
@@ -6894,6 +7132,184 @@ mod tests {
         }
     }
 
+    /// The test must not send anything to the OpenClip that runs on this computer.
+    unsafe fn no_recorder() {
+        let f = CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(), 0, 0, 0, 0, HWND_MESSAGE, None, None, None).unwrap();
+        FAKE.with(|x| x.set(Some(f.0 as isize)));
+    }
+
+    /// Split the first clip of OPENCLIP_TEST_CLIPS, remove a part in the middle, put it back, play over it and save.
+    /// It needs 8 s or more, and no sound. With OPENCLIP_SHOTS, it makes pictures.
+    #[test]
+    #[ignore]
+    fn cut_out_parts() {
+        unsafe {
+            let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_CLIPS").expect("OPENCLIP_TEST_CLIPS"));
+            Settings { folder: dir.clone(), volume: 0, ..Default::default() }.save().unwrap();
+            no_recorder();
+            let h = create().expect("window");
+            let ui = &mut *UI;
+            let _ = SetWindowPos(h, None, 0, 0, 1200, 800, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let first = ui.clips[0].path.clone();
+            let n = ui.clips.len();
+            ui.go(View { page: Page::Editor, clip: Some(first.clone()) });
+            let t = Instant::now();
+            while !(ui.length() > 0.0 && ui.player.as_ref().unwrap().frame.is_some() && ui.strip.iter().all(|s| s.1.is_some())) && t.elapsed().as_secs() < 10 {
+                pump(20);
+                ui.paint();
+            }
+            settle();
+            let len = ui.length();
+            assert!(len > 8.0);
+            let shot = |name: &str| {
+                let Ok(out) = std::env::var("OPENCLIP_SHOTS") else { return };
+                let ui = &mut *UI;
+                let was = (ui.w, ui.h, ui.mo.still);
+                ui.mo.still = true;
+                for (w, h) in [MIN, WIN, (1920.0, 1040.0)] {
+                    (ui.w, ui.h) = (w, h);
+                    let g = &*(&ui.g as *const Gfx);
+                    let (bmp, s) = g.offscreen(w as u32, h as u32, 1.0).unwrap();
+                    for _ in 0..2 {
+                        s.rt.BeginDraw();
+                        ui.draw(&s.canvas(g));
+                        s.rt.EndDraw(None, None).unwrap();
+                    }
+                    g.save_png(&bmp, &PathBuf::from(&out).join(format!("{name}-{w}.png"))).unwrap();
+                }
+                (ui.w, ui.h, ui.mo.still) = was;
+                ui.paint();
+            };
+            let to = |s: f64| {
+                let q = place(|a| *a == Act::Seek);
+                let x = q.x + q.w * (s / len) as f32;
+                // Above the line of the loudness.
+                mouse(h, WM_LBUTTONDOWN, x, q.y + 4.0);
+                mouse(h, WM_LBUTTONUP, x, q.y + 4.0);
+                let t = Instant::now();
+                while (*UI).player.as_ref().unwrap().seeking() && t.elapsed().as_secs() < 5 {
+                    pump(10);
+                }
+                assert!(((*UI).position().0 - s).abs() < 0.05, "at {}, not {s}", (*UI).position().0);
+                settle();
+            };
+            let key = |k: VIRTUAL_KEY| {
+                SendMessageW(h, WM_KEYDOWN, WPARAM(k.0 as usize), LPARAM(0));
+                settle();
+            };
+            let is = |v: &[(f64, f64)]| {
+                let k = (*UI).kept();
+                assert!(k.len() == v.len() && k.iter().zip(v).all(|(a, b)| (a.0 - b.0).abs() < 0.05 && (a.1 - b.1).abs() < 0.05), "{k:?}, not {v:?}");
+            };
+            // At the start there is nothing to split.
+            assert!(!ui.can_split() && !ui.hits.iter().any(|x| matches!(x.1, Act::Split | Act::PartGone)));
+            // Split with the button and with the key. A split alone is no change.
+            to(3.0);
+            click(h, |a| *a == Act::Split);
+            settle();
+            is(&[(0.0, len)]);
+            assert!(!ui.is_cut() && ui.segments().len() == 2);
+            // The same place again: nothing.
+            key(VK_S);
+            assert_eq!(ui.segments().len(), 2);
+            to(6.0);
+            key(VK_S);
+            assert_eq!(ui.segments().len(), 3);
+            to(4.0);
+            shot("1-split");
+            click(h, |a| *a == Act::PartGone);
+            settle();
+            is(&[(0.0, 3.0), (6.0, len)]);
+            assert!(ui.is_cut() && first.exists() && ui.confirm.is_none());
+            shot("2-removed");
+            // Put it back with the button, remove it with the key, then Ctrl+Z and again.
+            click(h, |a| *a == Act::PartGone);
+            is(&[(0.0, len)]);
+            settle();
+            key(VK_DELETE);
+            is(&[(0.0, 3.0), (6.0, len)]);
+            ui.act(Act::StepBack);
+            is(&[(0.0, len)]);
+            key(VK_DELETE);
+            // The first part goes too: only the last one is left, and that one must stay.
+            to(1.0);
+            key(VK_DELETE);
+            is(&[(6.0, len)]);
+            to(7.0);
+            key(VK_DELETE);
+            is(&[(6.0, len)]);
+            assert!(first.exists() && ui.confirm.is_none());
+            ui.act(Act::StepBack);
+            is(&[(0.0, 3.0), (6.0, len)]);
+            // The mark at the end goes over a split and into the hole: the end is then the end of the first part.
+            let b = place(|a| *a == Act::TrimB);
+            let q = ui.wave_box;
+            let y = b.y + b.h / 2.0;
+            mouse(h, WM_LBUTTONDOWN, b.x + b.w / 2.0, y);
+            for i in 1..=10 {
+                mouse(h, WM_MOUSEMOVE, b.x + (q.x + q.w * (4.5 / len) as f32 - b.x) * i as f32 / 10.0, y);
+            }
+            mouse(h, WM_LBUTTONUP, q.x + q.w * (4.5 / len) as f32, y);
+            settle();
+            is(&[(0.0, 3.0)]);
+            ui.act(Act::StepBack);
+            settle();
+            is(&[(0.0, 3.0), (6.0, len)]);
+            // Play: the part in the middle is not there.
+            to(2.4);
+            ui.act(Act::Play);
+            let (t, mut inside, mut jump) = (Instant::now(), 0, None);
+            let mut was = 0.0;
+            while t.elapsed().as_secs() < 8 && ui.position().0 < 6.8 {
+                pump(4);
+                ui.paint();
+                let at = ui.position().0;
+                inside += (at > 3.06 && at < 5.94) as u32;
+                if at > 5.9 && was < 5.9 {
+                    jump = Some((was, at, t.elapsed().as_millis()));
+                }
+                was = at;
+            }
+            println!("jump {jump:?}, {inside} times inside, at {:.2} after {} ms", ui.position().0, t.elapsed().as_millis());
+            assert!(ui.position().0 >= 6.8 && inside == 0);
+            ui.act(Act::Play);
+            settle();
+            // The dust, and the rest that grows.
+            shot("3-played");
+            if std::env::var("OPENCLIP_SHOTS").is_ok() {
+                ui.cut_off();
+                for i in 0..8 {
+                    ui.mo.fixed = Some(0.15);
+                    let g = &*(&ui.g as *const Gfx);
+                    let (bmp, s) = g.offscreen(ui.w as u32, ui.h as u32, 1.0).unwrap();
+                    s.rt.BeginDraw();
+                    ui.draw(&s.canvas(g));
+                    s.rt.EndDraw(None, None).unwrap();
+                    g.save_png(&bmp, &PathBuf::from(std::env::var("OPENCLIP_SHOTS").unwrap()).join(format!("4-dust-{i}.png"))).unwrap();
+                }
+                ui.mo.fixed = None;
+                settle();
+            }
+            // Save as a new clip.
+            click(h, |a| *a == Act::SaveMenu);
+            settle();
+            click(h, |a| *a == Act::SaveCut(false));
+            assert!(ui.saving);
+            let t = Instant::now();
+            while ui.saving && t.elapsed().as_secs() < 20 {
+                pump(10);
+                ui.paint();
+            }
+            println!("saved after {} ms: {:?}", t.elapsed().as_millis(), ui.note.as_ref().map(|n| &n.0));
+            settle();
+            assert!(ui.clips.len() == n + 1 && ui.marks.is_empty() && ui.holes.is_empty() && ui.steps.is_empty());
+            let new = ui.clips.iter().map(|c| c.path.clone()).find(|p| *p != first && p.file_name().unwrap().to_string_lossy().contains(" cut")).expect("new clip");
+            let got = media::seconds(&new).unwrap();
+            assert!((got - (len - 3.0)).abs() < 0.1, "{got} of {len}");
+            std::fs::remove_file(new).unwrap();
+        }
+    }
+
     #[test]
     #[ignore]
     fn click_through() {
@@ -6901,6 +7317,7 @@ mod tests {
             let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_CLIPS").expect("OPENCLIP_TEST_CLIPS"));
             let s = Settings { folder: dir.clone(), ..Default::default() };
             s.save().unwrap();
+            no_recorder();
             let h = create().expect("window");
             let ui = &mut *UI;
             assert!(!IsWindowVisible(h).as_bool());
