@@ -1246,7 +1246,6 @@ impl Ui {
         // The main panel lies on the frame as its own layer.
         c.shadow(panel, 12.0, 10.0, 0.6);
         c.fill(panel, 12.0, PANEL);
-        c.grain(panel, 12.0, 0.26);
         c.clip(panel, 12.0);
         // The new view pushes the old one to the side.
         let far = 90.0 * self.side;
