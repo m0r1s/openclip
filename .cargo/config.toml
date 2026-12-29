@@ -1,3 +1,3 @@
 # The part of the C library that a new Windows does not have goes into the program. For the other part, see build.rs.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "--cfg=windows_slim_errors"]
