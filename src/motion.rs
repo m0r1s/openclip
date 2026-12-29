@@ -59,10 +59,7 @@ impl Motion {
         self.frame
     }
 
-    fn run(&mut self, key: impl Hash, first: f32, target: f32, ms: f32, near: f32, jump: bool) -> f32 {
-        let mut h = DefaultHasher::new();
-        key.hash(&mut h);
-        let key = h.finish();
+    fn run(&mut self, key: u64, first: f32, target: f32, ms: f32, near: f32, jump: bool) -> f32 {
         // What was not in the last frame is new: it starts at `first`.
         let (old, speed) = match self.vals.get(&key) {
             Some(v) if v.2 + 1 >= self.frame => (v.0, v.1),
@@ -104,23 +101,24 @@ impl Motion {
 
     /// A share from 0 to 1: opacity, hover. `ms` is the time for about two thirds of the way.
     pub fn to(&mut self, key: impl Hash, first: f32, target: f32, ms: f32) -> f32 {
-        self.run(key, first, target, ms, 0.004, false)
+        self.run(id(key), first, target, ms, 0.004, false)
     }
 
     /// A thing comes in: 0 to 1, after `wait` ms. Things in a row come one after the other.
     /// Less than 0: it is there at once.
     pub fn enter(&mut self, key: impl Hash, wait: f32, ms: f32) -> f32 {
+        self.come(id(key), wait, ms)
+    }
+
+    fn come(&mut self, key: u64, wait: f32, ms: f32) -> f32 {
         if self.still {
             return 1.0;
         }
-        let mut h = DefaultHasher::new();
-        key.hash(&mut h);
-        let id = h.finish();
-        let at = self.born.get(&id).filter(|b| b.1 + 1 >= self.frame).map_or(if self.calm || wait < 0.0 { self.clock - 99.0 } else { self.clock }, |b| b.0);
-        self.born.insert(id, (at, self.frame));
+        let at = self.born.get(&key).filter(|b| b.1 + 1 >= self.frame).map_or(if self.calm || wait < 0.0 { self.clock - 99.0 } else { self.clock }, |b| b.0);
+        self.born.insert(key, (at, self.frame));
         let go = (self.clock - at) * 1000.0 >= wait;
         self.busy |= !go;
-        self.run((id, "enter"), if wait < 0.0 { 1.0 } else { 0.0 }, go as u32 as f32, ms, 0.004, false)
+        self.run(id((key, "enter")), if wait < 0.0 { 1.0 } else { 0.0 }, go as u32 as f32, ms, 0.004, false)
     }
 
     pub fn on(&mut self, key: impl Hash, on: bool, ms: f32) -> f32 {
@@ -129,8 +127,14 @@ impl Motion {
 
     /// A place or size in pixels. New things start at their place.
     pub fn px(&mut self, key: impl Hash, target: f32, ms: f32) -> f32 {
-        self.run(key, target, target, ms, 0.2, self.snap)
+        self.run(id(key), target, target, ms, 0.2, self.snap)
     }
+}
+
+fn id(key: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
 }
 
 #[cfg(test)]

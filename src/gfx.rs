@@ -417,13 +417,22 @@ impl Canvas<'_> {
 
     /// Draw a group with opacity `a`, moved by `dy`, and with size `k` around the middle of `b`.
     pub unsafe fn group(&self, a: f32, dy: f32, k: f32, b: R, f: impl FnOnce()) {
+        let old = self.enter(a, dy, k, b);
+        f();
+        self.leave(old);
+    }
+
+    unsafe fn enter(&self, a: f32, dy: f32, k: f32, b: R) -> ((f32, f32, f32), f32) {
         let (p, old) = (self.s.at.get(), self.s.alpha.get());
         let (cx, cy) = (b.x + b.w / 2.0, b.y + b.h / 2.0);
         self.s.alpha.set(old * a.clamp(0.0, 1.0));
         self.place((p.0 + p.2 * (cx - cx * k), p.1 + p.2 * (cy - cy * k + dy), p.2 * k));
-        f();
-        self.place(p);
-        self.s.alpha.set(old);
+        (p, old)
+    }
+
+    unsafe fn leave(&self, old: ((f32, f32, f32), f32)) {
+        self.place(old.0);
+        self.s.alpha.set(old.1);
     }
 
     /// Draw a group moved to the side by `dx`.
@@ -800,117 +809,53 @@ impl Canvas<'_> {
     }
 }
 
-/// Make a shape from SVG path data.
+/// Make a shape from SVG path data. It knows only what `icons.rs` uses: M and the small letters m l h v c a z, each
+/// with its own letter and with spaces between the numbers.
 unsafe fn svg_path(f: &ID2D1Factory, d: &str) -> Result<ID2D1PathGeometry> {
     let geo = f.CreatePathGeometry()?;
     let sink = geo.Open()?;
-    let b = d.as_bytes();
-    let mut i = 0;
     let (mut x, mut y, mut sx, mut sy) = (0f32, 0f32, 0f32, 0f32);
-    let (mut cx, mut cy) = (0f32, 0f32); // last control point, for `s`
     let mut open = false;
-    let mut cmd = b'M';
-    let skip = |i: &mut usize| {
-        while *i < b.len() && (b[*i].is_ascii_whitespace() || b[*i] == b',') {
-            *i += 1;
-        }
-    };
-    let num = |i: &mut usize| -> f32 {
-        skip(i);
-        let s = *i;
-        let mut dot = false;
-        while *i < b.len() {
-            let c = b[*i];
-            let ok = c.is_ascii_digit() || (c == b'-' && *i == s) || (c == b'.' && !dot);
-            if !ok {
-                break;
-            }
-            dot |= c == b'.';
-            *i += 1;
-        }
-        d[s..*i].parse().unwrap_or(0.0)
-    };
-    loop {
-        skip(&mut i);
-        if i >= b.len() {
-            break;
-        }
-        if b[i].is_ascii_alphabetic() {
-            cmd = b[i];
-            i += 1;
-        } else if !(b[i].is_ascii_digit() || b[i] == b'-' || b[i] == b'.') {
-            break;
-        }
-        let rel = cmd.is_ascii_lowercase();
-        let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
-        let up = cmd.to_ascii_uppercase();
-        if up == b'M' {
+    let letters = d.bytes().filter(u8::is_ascii_alphabetic);
+    for (cmd, args) in letters.zip(d.split(|c: char| c.is_ascii_alphabetic()).skip(1)) {
+        let mut n = [0f32; 7];
+        n.iter_mut().zip(args.split_ascii_whitespace()).for_each(|(n, t)| *n = t.parse().unwrap_or(0.0));
+        if matches!(cmd, b'M' | b'm' | b'z') {
             if open {
-                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                sink.EndFigure(if cmd == b'z' { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
                 open = false;
             }
-            x = ox + num(&mut i);
-            y = oy + num(&mut i);
+            (x, y) = match cmd {
+                b'M' => (n[0], n[1]),
+                b'm' => (x + n[0], y + n[1]),
+                _ => (sx, sy),
+            };
             (sx, sy) = (x, y);
-            cmd = if rel { b'l' } else { b'L' };
-            continue;
-        }
-        if up == b'Z' {
-            if open {
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                open = false;
-            }
-            (x, y) = (sx, sy);
             continue;
         }
         if !open {
             sink.BeginFigure(pt(x, y), D2D1_FIGURE_BEGIN_FILLED);
             open = true;
         }
-        let mut control = None;
-        match up {
-            b'L' => {
-                x = ox + num(&mut i);
-                y = oy + num(&mut i);
-                sink.AddLine(pt(x, y));
-            }
-            b'H' => {
-                x = ox + num(&mut i);
-                sink.AddLine(pt(x, y));
-            }
-            b'V' => {
-                y = oy + num(&mut i);
-                sink.AddLine(pt(x, y));
-            }
-            b'C' | b'S' => {
-                let p1 = if up == b'C' { pt(ox + num(&mut i), oy + num(&mut i)) } else { pt(2.0 * x - cx, 2.0 * y - cy) };
-                let p2 = pt(ox + num(&mut i), oy + num(&mut i));
-                x = ox + num(&mut i);
-                y = oy + num(&mut i);
-                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p1, point2: p2, point3: pt(x, y) });
-                control = Some((p2.x, p2.y));
-            }
-            b'A' => {
-                let (rx, ry, rot) = (num(&mut i), num(&mut i), num(&mut i));
-                let flag = |i: &mut usize| {
-                    skip(i);
-                    *i += 1;
-                    b[*i - 1] == b'1'
-                };
-                let (large, sweep) = (flag(&mut i), flag(&mut i));
-                x = ox + num(&mut i);
-                y = oy + num(&mut i);
-                sink.AddArc(&D2D1_ARC_SEGMENT {
-                    point: pt(x, y),
-                    size: D2D_SIZE_F { width: rx, height: ry },
-                    rotationAngle: rot,
-                    sweepDirection: if sweep { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE },
-                    arcSize: if large { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
-                });
-            }
-            _ => break,
+        let (ox, oy) = (x, y);
+        (x, y) = match cmd {
+            b'h' => (x + n[0], y),
+            b'v' => (x, y + n[0]),
+            b'c' => (x + n[4], y + n[5]),
+            b'a' => (x + n[5], y + n[6]),
+            _ => (x + n[0], y + n[1]),
+        };
+        match cmd {
+            b'c' => sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(ox + n[0], oy + n[1]), point2: pt(ox + n[2], oy + n[3]), point3: pt(x, y) }),
+            b'a' => sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: pt(x, y),
+                size: D2D_SIZE_F { width: n[0], height: n[1] },
+                rotationAngle: n[2],
+                sweepDirection: D2D1_SWEEP_DIRECTION(n[4] as i32),
+                arcSize: D2D1_ARC_SIZE(n[3] as i32),
+            }),
+            _ => sink.AddLine(pt(x, y)),
         }
-        (cx, cy) = control.unwrap_or((x, y));
     }
     if open {
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
