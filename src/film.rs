@@ -9,7 +9,7 @@
 
 use crate::audio::{self, AudioShared, FRAME, RATE, SILENT_FRAME};
 use crate::h264::{self, Filler, StreamInfo};
-use crate::mp4::{self, bx, u16b, u32b, zeros, Frame};
+use crate::mp4::{self, add_run, bx, u32b, zeros, Frame, Sound, Track};
 use crate::recorder::{clip_path, Naming, Shared};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -489,13 +489,6 @@ impl Writer {
 
 // ---------------------------------------------------------------- the index
 
-#[derive(Default, Clone)]
-struct Track {
-    sizes: Vec<u32>,
-    /// Samples that lie together: the place in the file, and how many.
-    runs: Vec<(u64, u32)>,
-}
-
 impl Track {
     fn add(&mut self, at: u64, size: u32, same: bool) {
         self.sizes.push(size);
@@ -521,42 +514,6 @@ impl Track {
 
     fn sound(&self) -> bool {
         self.sizes.iter().any(|s| *s != SILENT_FRAME.len() as u32)
-    }
-
-    fn tables(&self, m: &mut Vec<u8>) {
-        bx(m, b"stsc", |m| {
-            u32b(m, 0);
-            let mut v: Vec<(u32, u32)> = vec![];
-            for (i, r) in self.runs.iter().enumerate() {
-                if v.last().map_or(true, |l| l.1 != r.1) {
-                    v.push((i as u32 + 1, r.1));
-                }
-            }
-            u32b(m, v.len() as u32);
-            for (first, n) in v {
-                u32b(m, first);
-                u32b(m, n);
-                u32b(m, 1);
-            }
-        });
-        bx(m, b"stsz", |m| {
-            u32b(m, 0);
-            u32b(m, 0);
-            u32b(m, self.sizes.len() as u32);
-            self.sizes.iter().for_each(|s| u32b(m, *s));
-        });
-        let long = self.runs.iter().any(|r| r.0 > u32::MAX as u64);
-        bx(m, if long { b"co64" } else { b"stco" }, |m| {
-            u32b(m, 0);
-            u32b(m, self.runs.len() as u32);
-            for r in &self.runs {
-                if long {
-                    m.extend_from_slice(&r.0.to_be_bytes());
-                } else {
-                    u32b(m, r.0 as u32);
-                }
-            }
-        });
     }
 }
 
@@ -621,10 +578,7 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
                 f.unsure.push((f.end, size, track == VIDEO));
                 if track == VIDEO {
                     if !f.video.sizes.is_empty() {
-                        match f.lengths.last_mut() {
-                            Some(l) if l.1 == number => l.0 += 1,
-                            _ => f.lengths.push((1, number)),
-                        }
+                        add_run(&mut f.lengths, number);
                     }
                     f.video.add(f.end, size, same);
                     if kind & KEY != 0 {
@@ -650,21 +604,19 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
         f.read = at;
     }
     // The last picture.
-    match f.lengths.last_mut() {
-        Some(l) if l.1 == 1 => l.0 += 1,
-        _ => f.lengths.push((1, 1)),
-    }
+    add_run(&mut f.lengths, 1);
     (!f.video.sizes.is_empty()).then_some(f)
 }
 
 impl Listed {
     /// The sound tracks of the file: the mix, then the parts when at least two of them have sound.
-    fn tracks(&self) -> Vec<(Track, &'static str)> {
+    fn tracks(&self) -> Vec<Sound> {
+        let sound = |track, name| Sound { track, lead: self.lead, bitrate: audio::AAC_BITRATE, name };
         let mut v = vec![];
         if self.sound[0].sizes.is_empty() {
             return v;
         }
-        v.push((self.sound[0].clone(), "OpenClip"));
+        v.push(sound(self.sound[0].clone(), "OpenClip"));
         if let Some(from) = self.parts {
             for (i, own) in self.sound[1..].iter().enumerate() {
                 // Before there were parts, all sound was sound of the game. Its samples lie in the file one time only.
@@ -677,7 +629,7 @@ impl Listed {
                 t.sizes.extend(&own.sizes);
                 t.runs.extend(&own.runs);
                 if t.sound() {
-                    v.push((t, audio::PARTS[i]));
+                    v.push(sound(t, audio::PARTS[i]));
                 }
             }
             if v.len() < 3 {
@@ -688,106 +640,10 @@ impl Listed {
     }
 
     fn moov(&self) -> Vec<u8> {
-        let span: u64 = self.lengths.iter().map(|l| l.0 as u64 * l.1 as u64).sum();
-        let ms = (span * 1000 / self.fps as u64) as u32;
-        // A very long recording needs larger units.
-        let unit = if span * 1000 > u32::MAX as u64 { 1 } else { 1000 };
-        let sound = self.tracks();
-        let mut m = Vec::new();
-        bx(&mut m, b"moov", |m| {
-            bx(m, b"mvhd", |m| {
-                zeros(m, 12);
-                u32b(m, 1000);
-                u32b(m, ms);
-                u32b(m, 0x10000);
-                u16b(m, 0x0100);
-                zeros(m, 10);
-                mp4::MATRIX.iter().for_each(|x| u32b(m, *x));
-                zeros(m, 24);
-                u32b(m, sound.len() as u32 + 2);
-            });
-            bx(m, b"trak", |m| {
-                mp4::tkhd(m, 1, 0, ms, 0, self.size.0, self.size.1);
-                bx(m, b"mdia", |m| {
-                    mp4::mdhd_hdlr(m, self.fps * unit, (span as u32).wrapping_mul(unit), b"vide", "OpenClip");
-                    bx(m, b"minf", |m| {
-                        bx(m, b"vmhd", |m| {
-                            u32b(m, 1);
-                            zeros(m, 8);
-                        });
-                        mp4::dinf(m);
-                        bx(m, b"stbl", |m| {
-                            bx(m, b"stsd", |m| {
-                                u32b(m, 0);
-                                u32b(m, 1);
-                                let [sps, pps, pps2] = &self.sets;
-                                let pps2 = (!pps2.is_empty()).then_some(&pps2[..]);
-                                mp4::avc1(m, &mp4::VideoInfo { width: self.size.0, height: self.size.1, fps: self.fps, sps, pps, pps2 });
-                            });
-                            bx(m, b"stts", |m| {
-                                u32b(m, 0);
-                                u32b(m, self.lengths.len() as u32);
-                                for (n, len) in &self.lengths {
-                                    u32b(m, *n);
-                                    u32b(m, len.wrapping_mul(unit));
-                                }
-                            });
-                            bx(m, b"stss", |m| {
-                                u32b(m, 0);
-                                u32b(m, self.keys.len() as u32);
-                                self.keys.iter().for_each(|k| u32b(m, *k));
-                            });
-                            self.video.tables(m);
-                        });
-                    });
-                });
-            });
-            // The mix is the last one in the file, see mp4.rs.
-            for (i, (t, name)) in sound.iter().enumerate().skip(1).chain(sound.iter().enumerate().take(1)) {
-                let samples = t.sizes.len() as u64 * FRAME as u64;
-                let play = (samples * 1000 / RATE as u64) as u32;
-                let play = play.min(ms.saturating_sub(self.lead));
-                bx(m, b"trak", |m| {
-                    mp4::tkhd(m, i as u32 + 2, 1, self.lead + play, 0x0100, 0, 0);
-                    bx(m, b"edts", |m| {
-                        bx(m, b"elst", |m| {
-                            u32b(m, 0);
-                            u32b(m, if self.lead > 0 { 2 } else { 1 });
-                            if self.lead > 0 {
-                                u32b(m, self.lead);
-                                u32b(m, u32::MAX);
-                                u32b(m, 0x10000);
-                            }
-                            u32b(m, play);
-                            u32b(m, 0);
-                            u32b(m, 0x10000);
-                        });
-                    });
-                    bx(m, b"mdia", |m| {
-                        mp4::mdhd_hdlr(m, RATE as u32, samples as u32, b"soun", name);
-                        bx(m, b"minf", |m| {
-                            bx(m, b"smhd", |m| zeros(m, 8));
-                            mp4::dinf(m);
-                            bx(m, b"stbl", |m| {
-                                bx(m, b"stsd", |m| {
-                                    u32b(m, 0);
-                                    u32b(m, 1);
-                                    mp4::mp4a(m, audio::AAC_BITRATE);
-                                });
-                                bx(m, b"stts", |m| {
-                                    u32b(m, 0);
-                                    u32b(m, 1);
-                                    u32b(m, t.sizes.len() as u32);
-                                    u32b(m, FRAME as u32);
-                                });
-                                t.tables(m);
-                            });
-                        });
-                    });
-                });
-            }
-        });
-        m
+        let [sps, pps, pps2] = &self.sets;
+        let pps2 = (!pps2.is_empty()).then_some(&pps2[..]);
+        let v = mp4::VideoInfo { width: self.size.0, height: self.size.1, fps: self.fps, sps, pps, pps2 };
+        mp4::moov(&v, &self.video, &self.lengths, &self.keys, &self.tracks(), false)
     }
 }
 

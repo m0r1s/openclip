@@ -17,7 +17,7 @@
 //! negative display offsets instead, which all players read correctly.
 
 use crate::audio::{Aac, FRAME, PARTS, RATE};
-use crate::mp4::{bx, mp4a, u16b, u32b, zeros, MATRIX};
+use crate::mp4::{self, add_run, bx, edts, mdhd, mp4a, mvhd, stss, table, u16b, u32b, zeros, MATRIX};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1107,11 +1107,7 @@ fn own_sound(t: &mut Track, read: &mut dyn FnMut(f64, f64) -> io::Result<Vec<f32
     t.scale = RATE as u32;
     t.zero = crate::audio::AAC_DELAY - (from * RATE as f64) as i64;
     t.stsd.clear();
-    bx(&mut t.stsd, b"stsd", |m| {
-        u32b(m, 0);
-        u32b(m, 1);
-        mp4a(m, bitrate);
-    });
+    mp4a(&mut t.stsd, bitrate);
     t.own = data;
     Ok(())
 }
@@ -1199,42 +1195,16 @@ fn write(f: &mut File, out: &Path, ftyp: &[u8], tracks: &[Track], a: f64, b: f64
 
 /// Equal values one after the other, as (count, value).
 fn runs(v: impl Iterator<Item = u32>) -> Vec<(u32, u32)> {
-    let mut r: Vec<(u32, u32)> = vec![];
-    for x in v {
-        match r.last_mut() {
-            Some(l) if l.1 == x => l.0 += 1,
-            _ => r.push((1, x)),
-        }
-    }
+    let mut r = vec![];
+    v.for_each(|x| add_run(&mut r, x));
     r
-}
-
-fn table(m: &mut Vec<u8>, name: &[u8; 4], version: u32, r: &[(u32, u32)]) {
-    bx(m, name, |m| {
-        u32b(m, version << 24);
-        u32b(m, r.len() as u32);
-        for (n, x) in r {
-            u32b(m, *n);
-            u32b(m, *x);
-        }
-    });
 }
 
 fn moov(tracks: &[Track], parts: &[Part], a: f64, b: f64, long: bool) -> Vec<u8> {
     let len = ((b - a) * MOVIE as f64) as u32;
     let mut m = vec![];
     bx(&mut m, b"moov", |m| {
-        bx(m, b"mvhd", |m| {
-            zeros(m, 12);
-            u32b(m, MOVIE);
-            u32b(m, len);
-            u32b(m, 0x10000);
-            u16b(m, 0x0100);
-            zeros(m, 10);
-            MATRIX.iter().for_each(|x| u32b(m, *x));
-            zeros(m, 24);
-            u32b(m, tracks.len() as u32 + 1);
-        });
+        mvhd(m, MOVIE, len, tracks.len() as u32 + 1);
         for (i, t) in tracks.iter().enumerate() {
             let s = &t.samples;
             let first = s[0].dts;
@@ -1258,32 +1228,15 @@ fn moov(tracks: &[Track], parts: &[Part], a: f64, b: f64, long: bool) -> Vec<u8>
                     u32b(m, t.size.0);
                     u32b(m, t.size.1);
                 });
-                if !t.video { bx(m, b"edts", |m| {
-                    bx(m, b"elst", |m| {
-                        u32b(m, 0);
-                        u32b(m, 1 + (gap > 0) as u32);
-                        if gap > 0 {
-                            u32b(m, gap);
-                            u32b(m, u32::MAX);
-                            u32b(m, 0x10000);
-                        }
-                        u32b(m, len.saturating_sub(gap));
-                        u32b(m, place.max(0) as u32);
-                        u32b(m, 0x10000);
-                    });
-                }) }
+                if !t.video {
+                    edts(m, gap, len.saturating_sub(gap), place.max(0) as u32);
+                }
                 bx(m, b"mdia", |m| {
-                    bx(m, b"mdhd", |m| {
-                        zeros(m, 12);
-                        u32b(m, t.scale);
-                        u32b(m, total as u32);
-                        u16b(m, 0x55c4); // language: undetermined
-                        u16b(m, 0);
-                    });
+                    mdhd(m, t.scale, total as u32);
                     m.extend_from_slice(&t.hdlr);
                     bx(m, b"minf", |m| {
                         m.extend_from_slice(&t.head);
-                        crate::mp4::dinf(m);
+                        mp4::dinf(m);
                         bx(m, b"stbl", |m| {
                             m.extend_from_slice(&t.stsd);
                             table(m, b"stts", 0, &runs(s.iter().map(|x| x.len)));
@@ -1291,44 +1244,10 @@ fn moov(tracks: &[Track], parts: &[Part], a: f64, b: f64, long: bool) -> Vec<u8>
                                 table(m, b"ctts", s.iter().any(|x| x.shift < 0) as u32, &runs(s.iter().map(|x| x.shift as u32)));
                             }
                             if s.iter().any(|x| !x.key) {
-                                bx(m, b"stss", |m| {
-                                    u32b(m, 0);
-                                    u32b(m, s.iter().filter(|x| x.key).count() as u32);
-                                    s.iter().enumerate().filter(|x| x.1.key).for_each(|x| u32b(m, x.0 as u32 + 1));
-                                });
+                                stss(m, &(1..).zip(s).filter(|x| x.1.key).map(|x| x.0).collect::<Vec<_>>());
                             }
-                            let mine: Vec<&Part> = parts.iter().filter(|p| p.track == i).collect();
-                            bx(m, b"stsc", |m| {
-                                let mut l: Vec<(u32, u32)> = vec![];
-                                for (k, p) in mine.iter().enumerate() {
-                                    if l.last().map_or(true, |x| x.1 != p.count as u32) {
-                                        l.push((k as u32 + 1, p.count as u32));
-                                    }
-                                }
-                                u32b(m, 0);
-                                u32b(m, l.len() as u32);
-                                for (k, n) in l {
-                                    u32b(m, k);
-                                    u32b(m, n);
-                                    u32b(m, 1);
-                                }
-                            });
-                            bx(m, b"stsz", |m| {
-                                zeros(m, 8);
-                                u32b(m, s.len() as u32);
-                                s.iter().for_each(|x| u32b(m, x.size));
-                            });
-                            bx(m, if long { b"co64" } else { b"stco" }, |m| {
-                                u32b(m, 0);
-                                u32b(m, mine.len() as u32);
-                                for p in &mine {
-                                    if long {
-                                        m.extend_from_slice(&p.at.to_be_bytes());
-                                    } else {
-                                        u32b(m, p.at as u32);
-                                    }
-                                }
-                            });
+                            let places = parts.iter().filter(|p| p.track == i).map(|p| (p.at, p.count as u32)).collect();
+                            mp4::Track { sizes: s.iter().map(|x| x.size).collect(), runs: places }.tables(m, long);
                         });
                     });
                 });
