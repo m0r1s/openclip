@@ -58,11 +58,11 @@ pub fn scan(folder: &Path) -> Vec<Clip> {
             }
         }
     }
-    let mut v = vec![];
+    let mut v: Vec<Clip> = vec![];
     // The Windows shell takes only `\\` in paths.
     let folder = &PathBuf::from(folder.display().to_string().replace('/', "\\"));
     add(folder, true, &mut v);
-    v.sort_by(|a, b| b.time.cmp(&a.time));
+    crate::order::sort(&mut v, |a, b| b.time < a.time);
     v
 }
 

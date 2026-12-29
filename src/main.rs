@@ -22,6 +22,7 @@ mod motion;
 mod mp4;
 mod mirror;
 mod only;
+mod order;
 mod recorder;
 mod ring;
 mod screens;

@@ -211,7 +211,7 @@ fn mkv(f: &File) -> io::Result<Vec<Track>> {
         // The times are display times. The decode times are the same times in order.
         let show: Vec<u64> = t.samples.iter().map(|s| (s.dts as u128 * unit as u128 * scale as u128 / 1_000_000_000) as u64).collect();
         let mut dts = show.clone();
-        dts.sort();
+        crate::order::sort(&mut dts, |a, b| a < b);
         let n = dts.len();
         for i in 0..n {
             let s = &mut t.samples[i];
@@ -567,7 +567,7 @@ impl Track {
         }
         let end = next.map_or(place(b), |i| shown(&v[i]));
         let mut times: Vec<i64> = v.iter().map(shown).filter(|t| (start..end).contains(t)).collect();
-        times.sort();
+        crate::order::sort(&mut times, |a, b| a < b);
         let sec = |t: i64| (t - self.zero) as f64 / self.scale as f64;
         encode(sec(start), sec(end), step)?;
 
@@ -578,7 +578,7 @@ impl Track {
         }
         let new_sets = sets(&new.stsd)?;
         let mut order: Vec<i64> = new.samples.iter().map(shown).collect();
-        order.sort();
+        crate::order::sort(&mut order, |a, b| a < b);
         let (mut own, mut out, mut dts) = (vec![], vec![], 0u64);
         for (i, s) in new.samples.iter().enumerate() {
             let at = own.len();
@@ -627,11 +627,11 @@ impl Track {
         // Half a frame of room: the start is on a frame, not a little after it.
         let start = self.samples.iter().map(shown).filter(|t| *t > start - self.samples[0].len as i64 / 2).min().unwrap_or(start);
         let mut early: Vec<i64> = self.samples.iter().map(shown).filter(|t| *t < start).collect();
-        early.sort();
+        crate::order::sort(&mut early, |a, b| a < b);
         // Files with B frames: the last frames can need one that is shown after the end.
         let end = (b * self.scale as f64).round() as i64 + self.zero;
         let mut late: Vec<i64> = self.samples.iter().map(shown).filter(|t| *t >= end).collect();
-        late.sort();
+        crate::order::sort(&mut late, |a, b| a < b);
         // New decode times one after the other, and display times that keep the order.
         let mut dts = 0u64;
         for s in &mut self.samples {
@@ -707,7 +707,7 @@ impl Overlap {
         let mut keep: Vec<usize> = (0..g.len()).collect();
         // The quietest first. Of two equal tracks the first one stays.
         let mut order: Vec<usize> = (0..g.len()).rev().filter(|i| !quiet(*i)).collect();
-        order.sort_by(|a, b| g[*a][*a].total_cmp(&g[*b][*b]));
+        crate::order::sort(&mut order, |a, b| g[*a][*a].total_cmp(&g[*b][*b]).is_lt());
         for i in order {
             // How much of track `i` is in the other one? 1 = all of it, 0 = nothing.
             if keep.iter().any(|j| *j != i && g[i][*j] > 0.4 * g[i][i]) {
@@ -727,7 +727,7 @@ pub fn parts(src: &Path) -> ([bool; 3], f64) {
     let list = File::open(src).and_then(|mut f| index(&mut f)).map_or(vec![], |x| x.1);
     let step = list.iter().find(|t| t.video).map_or(0.0, |t| {
         let mut v: Vec<u64> = t.samples.windows(2).map(|s| s[1].dts.saturating_sub(s[0].dts) as u64).collect();
-        v.sort();
+        crate::order::sort(&mut v, |a, b| a < b);
         v.get(v.len() / 2).map_or(0.0, |d| *d as f64 / t.scale.max(1) as f64)
     });
     ([0, 1, 2].map(|i| list.iter().any(|t| t.part == Some(i))), step)

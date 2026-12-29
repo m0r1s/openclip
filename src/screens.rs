@@ -62,7 +62,8 @@ pub fn list() -> Vec<Screen> {
             let id = Some(text(&t.monitorDevicePath)).filter(|p| !p.is_empty()).unwrap_or(name.clone());
             v.push(Screen { id, model: text(&t.monitorFriendlyDeviceName), name, at, hz });
         }
-        v.sort_by_key(|s| s.number().parse::<u32>().unwrap_or(99));
+        let nr = |s: &Screen| s.number().parse::<u32>().unwrap_or(99);
+        crate::order::sort(&mut v, |a, b| nr(a) < nr(b));
         v
     }
 }

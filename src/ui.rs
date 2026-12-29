@@ -14,7 +14,7 @@ use crate::gfx::*;
 use crate::media::{self, Binned, Clip, Player};
 use crate::motion::Motion;
 use crate::settings::{self, Settings};
-use crate::{games, icons, screens, tidy, update};
+use crate::{games, icons, order, screens, tidy, update};
 use std::cell::Cell;
 use std::hash::Hash;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1746,9 +1746,12 @@ impl Ui {
         // `clips` has the newest first. The sorts keep that order for equal values.
         match self.s.sort {
             1 => v.reverse(),
-            2 => v.sort_by(|a, b| b.len.unwrap_or(0.0).total_cmp(&a.len.unwrap_or(0.0))),
-            3 => v.sort_by(|a, b| b.bytes.cmp(&a.bytes)),
-            4 => v.sort_by_key(|c| c.name().to_lowercase()),
+            2 => order::sort(&mut v, |a, b| b.len.unwrap_or(0.0).total_cmp(&a.len.unwrap_or(0.0)).is_lt()),
+            3 => order::sort(&mut v, |a, b| b.bytes < a.bytes),
+            4 => {
+                let names: Vec<String> = v.iter().map(|c| c.name().to_lowercase()).collect();
+                order::apply(&mut v, &order::places(names.len(), &|a, b| names[a] < names[b]));
+            }
             _ => {}
         }
         v
@@ -1779,7 +1782,7 @@ impl Ui {
             }
         }
         // Clips without a game are at the end.
-        v.sort_by_key(|g| (g.1 == games::DESKTOP, std::cmp::Reverse(g.2), g.1.clone()));
+        order::sort(&mut v, |a, b| (a.1 == games::DESKTOP, b.2, &a.1) < (b.1 == games::DESKTOP, a.2, &b.1));
         v
     }
 
@@ -4232,7 +4235,7 @@ impl Ui {
             return true;
         }
         let mut v: Vec<String> = new.iter().map(|p| p.display().to_string()).collect();
-        v.sort();
+        order::sort(&mut v, |a, b| a < b);
         if settings::write_whole(&Settings::favorites_path(), &v.join("\r\n")).is_err() {
             self.fail("Favorite not saved");
             return false;
