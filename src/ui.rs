@@ -524,8 +524,6 @@ struct Ui {
     grow: Option<(R, Instant)>,
     /// While the picture gets smaller, it lies over the whole window. Its place now.
     on_top: Option<(R, f32)>,
-    /// The colours of the buttons close, maximize and minimize.
-    caps: [C; 3],
     /// Windows 11 draws the line around the window. Only it knows where the corners are round.
     framed: bool,
     calm: bool,
@@ -1039,7 +1037,6 @@ impl Ui {
             grow: None,
             on_top: None,
             framed: false,
-            caps: [C(0, 0.0); 3],
             calm: false,
             go_on: false,
             on_video: false,
@@ -1296,17 +1293,8 @@ impl Ui {
             }
         }
         // A thin line around the whole window, like the one below the title bar. At the edges of the screen it is not necessary.
-        if self.hwnd.is_invalid() || !(self.framed || IsZoomed(self.hwnd).as_bool()) {
+        if self.lined() {
             c.ring(all.grow(-0.5), 0.0, wa(LINE), 1.0);
-        }
-        // The buttons of the window go over the outlines, up to the edge. 2 and not 1: with 150 % a line ends inside a pixel.
-        for (i, col) in self.caps.into_iter().enumerate().filter(|x| x.1 .1 > 0.0) {
-            let x = self.w - 46.0 * (i + 1) as f32;
-            c.fill(r(x, 0.0, 46.0, 2.0), 0.0, col);
-            c.fill(r(x, BAR - 1.0, 46.0, 2.0), 0.0, col);
-            if i == 0 {
-                c.fill(r(self.w - 2.0, 2.0, 2.0, BAR - 3.0), 0.0, col);
-            }
         }
         self.send_wants();
     }
@@ -1415,18 +1403,26 @@ impl Ui {
         c.dot(x, t.y + t.h / 2.0, 6.0 + 1.2 * k, WHITE);
     }
 
+    /// We draw the line around the window. Not at the edges of the screen, and not when Windows draws it.
+    unsafe fn lined(&self) -> bool {
+        self.hwnd.is_invalid() || !(self.framed || IsZoomed(self.hwnd).as_bool())
+    }
+
     unsafe fn title_bar(&mut self, c: &Canvas, old: f32) {
         let y = (BAR - 30.0) / 2.0;
         let left = self.views(c, y);
 
+        let edge = self.lined() as u32 as f32;
         // Windows' own signs for minimize, maximize and close.
         let max = !self.hwnd.is_invalid() && IsZoomed(self.hwnd).as_bool();
         for (i, (g, a)) in [('\u{e8bb}', Act::Close), (if max { '\u{e923}' } else { '\u{e922}' }, Act::Max), ('\u{e921}', Act::Min)].into_iter().enumerate() {
             let b = r(self.w - 46.0 * (i + 1) as f32, 0.0, 46.0, BAR);
             let k = self.lit(b, &a).min(1.0);
-            // The outlines around it are a part of the button, see `draw`. The grey is the one of the outline.
-            self.caps[i] = C(if a == Act::Close { 0xc42b1c } else { mix(FRAME, WHITE, LINE).0 }, k);
-            c.fill(b, 0.0, self.caps[i]);
+            // The colour ends inside the outlines, at a full pixel. So the outlines keep their grey.
+            let (up, down) = (|v: f32| (v * self.scale).ceil() / self.scale, |v: f32| (v * self.scale).floor() / self.scale);
+            let (top, bottom) = (up(edge), down(BAR));
+            let end = if i == 0 { down(self.w - edge) } else { b.right() };
+            c.fill(r(b.x, top, end - b.x, bottom - top), 0.0, C(if a == Act::Close { 0xc42b1c } else { HOVER }, k));
             c.native_glyph(g, b, mix(C(0xd0d0d0, 1.0), WHITE, k));
         }
 
@@ -6136,10 +6132,10 @@ fn shots(out: &Path, clips: &Path) {
         for (c, g) in ui.clips.iter_mut().zip(["Rocket League", "Counter-Strike 2", "Counter-Strike 2", "Desktop", "PEAK", "Rocket League", "Rocket League"]) {
             c.game = Some(g.into());
         }
-        let snap = |ui: &mut Ui, name: &str, w: f32, h: f32| {
-            (ui.w, ui.h) = (w, h);
+        let snap_at = |ui: &mut Ui, name: &str, w: f32, h: f32, k: f32| {
+            (ui.w, ui.h, ui.scale) = (w, h, k);
             let g = &*(&ui.g as *const Gfx);
-            let (bmp, s) = g.offscreen((w * K) as u32, (h * K) as u32, K).expect("offscreen");
+            let (bmp, s) = g.offscreen((w * k) as u32, (h * k) as u32, k).expect("offscreen");
             // Two passes: the first one asks for thumbnails and finds the places for the mouse.
             for _ in 0..2 {
                 s.rt.BeginDraw();
@@ -6153,11 +6149,14 @@ fn shots(out: &Path, clips: &Path) {
             }
             g.save_png(&bmp, &out.join(name)).expect("png");
         };
+        let snap = |ui: &mut Ui, name: &str, w: f32, h: f32| snap_at(ui, name, w, h, K);
         let (w, h) = WIN;
         snap(&mut ui, "01-library.png", w, h);
         for (i, name) in ["close", "max", "min"].iter().enumerate() {
             ui.mouse = (w - 23.0 - 46.0 * i as f32, 20.0);
-            snap(&mut ui, &format!("01-window-{name}.png"), w, h);
+            for k in [1.0, 1.25, 1.5] {
+                snap_at(&mut ui, &format!("01-window-{name}-{}.png", k * 100.0), w, h, k);
+            }
         }
         ui.mouse = (-1.0, -1.0);
         let cards: Vec<(R, PathBuf)> = ui.hits.iter().filter_map(|x| if let Act::Open(p) = &x.1 { Some((x.0, p.clone())) } else { None }).collect();
