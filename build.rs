@@ -54,8 +54,33 @@ fn about() -> Vec<u8> {
     part("VS_VERSION_INFO", false, &fixed, &[part("StringFileInfo", true, &[], &[table]), part("VarFileInfo", true, &[], &[lang])])
 }
 
+#[link(name = "cabinet", kind = "raw-dylib")]
+extern "system" {
+    fn CreateCompressor(kind: u32, memory: *const u8, handle: *mut isize) -> i32;
+    fn Compress(handle: isize, data: *const u8, len: usize, out: *mut u8, room: usize, done: *mut usize) -> i32;
+}
+
+/// Both weights of the font together, compressed by Windows (5 = LZMS). `gfx.rs` unpacks them.
+fn fonts(dir: &str) -> Vec<u8> {
+    let mut all = vec![];
+    for name in ["funnel-400.ttf", "funnel-600.ttf"] {
+        let file = Path::new(dir).join("assets").join(name);
+        println!("cargo:rerun-if-changed={}", file.display());
+        all.extend(std::fs::read(&file).unwrap());
+    }
+    let (mut out, mut handle, mut done) = (vec![0; all.len()], 0, 0);
+    unsafe {
+        assert!(CreateCompressor(5, std::ptr::null(), &mut handle) != 0, "no compressor");
+        assert!(Compress(handle, all.as_ptr(), all.len(), out.as_mut_ptr(), out.len(), &mut done) != 0, "fonts not compressed");
+    }
+    out.truncate(done);
+    out
+}
+
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let target = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(Path::new(&target).join("fonts.bin"), fonts(&dir)).unwrap();
     println!("cargo:rerun-if-changed=openclip.manifest");
     // This part of the C library is in each Windows 10 and 11. It would add 100 KB. The rest goes into the program.
     println!("cargo:rustc-link-arg-bins=/NODEFAULTLIB:libucrt.lib");
@@ -87,12 +112,12 @@ fn main() {
         entry(&mut res, 14, i as u16 + 1, &list);
     }
     entry(&mut res, 16, 1, &about());
-    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("icons.res");
+    let out = Path::new(&target).join("icons.res");
     std::fs::write(&out, res).unwrap();
     println!("cargo:rustc-link-arg-bins={}", out.display());
 
     // Only the window and the popups draw and use the network. The recorder must not load these libraries.
-    for dll in ["d2d1", "dwrite", "dwmapi", "propsys", "version", "winhttp"] {
+    for dll in ["cabinet", "d2d1", "dwrite", "dwmapi", "propsys", "version", "winhttp"] {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
     }
     println!("cargo:rustc-link-arg-bins=delayimp.lib");

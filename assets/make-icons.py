@@ -1,6 +1,6 @@
 """Make the icon files from the logo. Run: python assets/make-icons.py
 logo-source.png is the original. logo.png is the same without the faint specks around it."""
-import io, struct, sys
+import io, struct, sys, zlib
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
@@ -72,12 +72,69 @@ def flat(n, color, middle="play", tile=None, thick=0):
         out.putalpha(m)
     return out
 
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+def pack(b):
+    """The shortest of some ways to compress."""
+    out = []
+    for how in range(4):
+        for memory in (8, 9):
+            c = zlib.compressobj(9, zlib.DEFLATED, 15, memory, how)
+            out.append(c.compress(b) + c.flush())
+    return min(out, key=len)
+
+def png(px, kind, extra=b""):
+    """A PNG file with 8 bits for each value. `kind` 3 = palette, 4 = grey with alpha, 6 = colours with alpha."""
+    h, w = px.shape[:2]
+    row = px.reshape(h, -1).astype(int)
+    n = row.shape[1] // w
+    left = np.pad(row, ((0, 0), (n, 0)))[:, :-n]
+    up = np.pad(row, ((1, 0), (0, 0)))[:-1]
+    corner = np.pad(up, ((0, 0), (n, 0)))[:, :-n]
+    p = left + up - corner
+    a, b, c = abs(p - left), abs(p - up), abs(p - corner)
+    paeth = np.where((a <= b) & (a <= c), left, np.where(b <= c, up, corner))
+    ways = [row % 256, (row - left) % 256, (row - up) % 256, (row - (left + up) // 2) % 256, (row - paeth) % 256]
+    lines = lambda pick: b"".join(bytes([pick(y)]) + ways[pick(y)][y].astype("uint8").tobytes() for y in range(h))
+    best = lambda y: min(range(5), key=lambda k: abs((ways[k][y] + 128) % 256 - 128).sum())
+    data = min((pack(lines(f)) for f in [best] + [lambda y, k=k: k for k in range(5)]), key=len)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, kind, 0, 0, 0)) + extra + chunk(b"IDAT", data) + chunk(b"IEND", b"")
+
+def palette(px):
+    """The best 256 colours, as the eye sees them: a colour counts less when it is almost clear."""
+    f = px.reshape(-1, 4).astype(float)
+    colours, place, count = np.unique(np.hstack([f[:, :3] * f[:, 3:] / 255, f[:, 3:]]).round(2), axis=0, return_inverse=True, return_counts=True)
+    mid = colours[[count.argmax()]]
+    far = ((colours - mid[0]) ** 2).sum(1)
+    while len(mid) < min(256, len(colours)):
+        i = (far * count ** 0.5).argmax()
+        mid = np.vstack([mid, colours[i]])
+        far = np.minimum(far, ((colours - colours[i]) ** 2).sum(1))
+    for _ in range(40):
+        near = ((colours[:, None] - mid[None]) ** 2).sum(2).argmin(1)
+        for k in np.unique(near):
+            mid[k] = np.average(colours[near == k], axis=0, weights=count[near == k])
+    rgb = (mid[:, :3] * 255 / np.maximum(mid[:, 3:], 1e-6)).round().clip(0, 255) * (mid[:, 3:] > 0)
+    # The clear colours are first: only they need an entry for alpha.
+    order = np.lexsort((rgb.sum(1), mid[:, 3]))
+    rank = np.argsort(order)
+    alpha = mid[order, 3].round().astype("uint8")
+    extra = chunk(b"PLTE", rgb[order].astype("uint8").tobytes()) + chunk(b"tRNS", alpha[alpha < 255].tobytes())
+    return png(rank[near[place.ravel()]].reshape(px.shape[:2]).astype("uint8"), 3, extra)
+
+def smallest(img):
+    """The shortest PNG that looks the same: all colours, grey, or 256 colours."""
+    px = np.array(img)
+    px[px[..., 3] == 0] = 0
+    out = [png(px, 6), palette(px)]
+    seen = px[px[..., 3] > 40][:, :3].astype(int)
+    if np.ptp(seen, axis=1).max() <= 12:
+        out.append(png(np.dstack([(px[..., :3] @ [0.299, 0.587, 0.114]).round(), px[..., 3]]).astype("uint8"), 4))
+    return min(out, key=len)
+
 def ico(name, images):
-    data = []
-    for i in images:
-        b = io.BytesIO()
-        i.save(b, "PNG", optimize=True)
-        data.append(b.getvalue())
+    data = [smallest(i) for i in images]
     head = struct.pack("<HHH", 0, 1, len(images))
     at = 6 + 16 * len(images)
     for i, d in zip(images, data):

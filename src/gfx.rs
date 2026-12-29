@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::WindowsAndMessaging::HICON;
+use windows::Win32::Storage::Compression::*;
 
 /// Colour: 0xRRGGBB and opacity.
 #[derive(Clone, Copy, PartialEq)]
@@ -40,15 +41,29 @@ pub fn mix(a: C, b: C, k: f32) -> C {
     C(f(16) | f(8) | f(0), a.1 + (b.1 - a.1) * k)
 }
 
-/// The font of the program, inside the program file. License: `docs/funnel-display-license.txt`.
-pub static FONTS: [&[u8]; 2] = [include_bytes!("../assets/funnel-400.ttf"), include_bytes!("../assets/funnel-600.ttf")];
+/// The two weights of the font of the program. License: `docs/funnel-display-license.txt`.
+const FONTS: [usize; 2] = [include_bytes!("../assets/funnel-400.ttf").len(), include_bytes!("../assets/funnel-600.ttf").len()];
+
+/// Both weights, one after the other. `build.rs` compressed them: they are 39 KB smaller in the program file.
+unsafe fn unpack_fonts() -> Result<Vec<u8>> {
+    let small = include_bytes!(concat!(env!("OUT_DIR"), "/fonts.bin"));
+    let mut all = vec![0u8; FONTS[0] + FONTS[1]];
+    let mut h = DECOMPRESSOR_HANDLE::default();
+    CreateDecompressor(COMPRESS_ALGORITHM_LZMS, None, &mut h)?;
+    let done = Decompress(h, Some(small.as_ptr() as *const _), small.len(), Some(all.as_mut_ptr() as *mut _), all.len(), None);
+    let _ = CloseDecompressor(h);
+    done.map(|_| all)
+}
 
 unsafe fn own_font(dw: &IDWriteFactory) -> Result<IDWriteFontCollection> {
     let f: IDWriteFactory5 = dw.cast()?;
     let loader = f.CreateInMemoryFontFileLoader()?;
     f.RegisterFontFileLoader(&loader)?;
     let set = f.CreateFontSetBuilder()?;
-    for d in FONTS {
+    let all = unpack_fonts()?;
+    let (thin, bold) = all.split_at(FONTS[0]);
+    // Without an owner, DirectWrite makes its own copy of the data.
+    for d in [thin, bold] {
         let file = loader.CreateInMemoryFontFileReference(&f, d.as_ptr() as *const _, d.len() as u32, None)?;
         set.AddFontFile(&file)?;
     }
