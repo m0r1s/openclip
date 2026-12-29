@@ -520,6 +520,8 @@ struct Ui {
     grow: Option<(R, Instant)>,
     /// While the picture gets smaller, it lies over the whole window. Its place now.
     on_top: Option<(R, f32)>,
+    /// Windows 11 draws the line around the window. Only it knows where the corners are round.
+    framed: bool,
     calm: bool,
     /// The next clip plays at once, because the one before it played.
     go_on: bool,
@@ -1030,6 +1032,7 @@ impl Ui {
             keep: false,
             grow: None,
             on_top: None,
+            framed: false,
             calm: false,
             go_on: false,
             on_video: false,
@@ -1287,7 +1290,7 @@ impl Ui {
             }
         }
         // A thin line around the whole window, like the one below the title bar. At the edges of the screen it is not necessary.
-        if self.hwnd.is_invalid() || !IsZoomed(self.hwnd).as_bool() {
+        if self.hwnd.is_invalid() || !(self.framed || IsZoomed(self.hwnd).as_bool()) {
             c.ring(all.grow(-0.5), 0.0, wa(0.16), 1.0);
         }
         self.send_wants();
@@ -4142,6 +4145,7 @@ impl Ui {
         let how = SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_NOCOPYBITS;
         quick(true);
         self.calm = true;
+        frame_line(self.hwnd, self.full.is_some());
         if let Some((old, q, style)) = self.full.take() {
             SetWindowLongW(self.hwnd, GWL_STYLE, style);
             if old.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
@@ -4153,6 +4157,7 @@ impl Ui {
             let mut m = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let mut now = RECT::default();
             if GetWindowPlacement(self.hwnd, &mut old).is_err() || GetWindowRect(self.hwnd, &mut now).is_err() || !GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() {
+                frame_line(self.hwnd, true);
                 return quick(false);
             }
             let style = GetWindowLongW(self.hwnd, GWL_STYLE);
@@ -5572,6 +5577,13 @@ fn xy(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32)
 }
 
+/// The line that Windows 11 draws around a window, in the colour of our own line. False: this Windows has no such line.
+unsafe fn frame_line(hwnd: HWND, on: bool) -> bool {
+    // The colour is grey, so the order of red and blue does not matter. The other number means "no line".
+    let v = if on { mix(FRAME, wa(1.0), 0.16).0 } else { 0xffff_fffe };
+    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &v as *const _ as *const _, 4).is_ok()
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if UI.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -6060,10 +6072,9 @@ unsafe fn create() -> Option<HWND> {
     (*UI).read_favs();
     let on = BOOL(1);
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as *const _, 4);
-    // Windows keeps its shadow around the window, but draws no line. Windows 11 has a colour for that line.
+    // Windows keeps its shadow around the window.
     let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
-    let none = 0xffff_fffeu32;
-    let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &none as *const _ as *const _, 4);
+    (*UI).framed = frame_line(hwnd, true);
     // The new size also makes Windows ask for the frame again (WM_NCCALCSIZE).
     let q = work_area();
     let (sw, sh) = (q.right - q.left, q.bottom - q.top);
