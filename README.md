@@ -16,13 +16,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/m0r1s/openclip/releases/latest/download/openclip.exe"><b>Download for Windows</b></a> · <a href="https://github.com/m0r1s/openclip/releases">All versions</a> · <a href="https://discord.com/invite/2fraBuhe3m">Discord</a>
+  <a href="https://github.com/m0r1s/openclip/releases/latest/download/openclip.exe"><b>Download for Windows</b></a> · <a href="https://moris.fun/openclip">Website</a> · <a href="https://github.com/m0r1s/openclip/releases">All versions</a> · <a href="https://discord.com/invite/2fraBuhe3m">Discord</a>
 </p>
 
 <p align="center">
   <picture>
     <source srcset="docs/readme/demo.avif" type="image/avif">
-    <img src="docs/readme/demo.webp" width="960" alt="A Rocket League clip is opened, cut down to the goal and saved as a new clip">
+    <img src="docs/readme/demo.webp" width="960" alt="A PEAK clip is opened, cut down to the best four seconds and saved as a new clip">
   </picture>
 </p>
 
@@ -45,13 +45,13 @@ You need 64-bit Windows 10 or 11 and a graphics card that can encode H.264.
 
 All your clips on one page, with search, favorites, sorting and a filter per game. MP4, MKV and MOV clips from other programs open too: choose their folder in the settings, and nothing gets moved. If you delete the wrong one, you can undo it.
 
-<img src="docs/readme/library.webp" alt="The library with clips from Rocket League, Minecraft, Counter-Strike 2, Rainbow Six Siege and the desktop">
+<img src="docs/readme/library.webp" alt="The library with clips from PEAK, Minecraft, Backrooms Escape Together, Rocket League, Counter-Strike and Rainbow Six Siege">
 
 ### Editor
 
 Drag the two ends to the part you want and save it as a new clip, or overwrite the old one. The video is copied, not re-encoded, so a cut looks like the original. Only the first moment is encoded again, so nothing from before the start stays in the file. If that is not possible, the window tells you.
 
-<img src="docs/readme/editor.webp" alt="The editor, with a Rocket League goal cut to four seconds">
+<img src="docs/readme/editor.webp" alt="The editor, with a PEAK clip cut to four seconds">
 
 If your friend was too loud, turn them down afterwards. OpenClip can record the game, the voice chat and your microphone as separate tracks. The voice chat gets its own track only while "Sound device" is "Same as Windows".
 
