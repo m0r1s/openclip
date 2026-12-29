@@ -7,6 +7,7 @@ use crate::icons;
 use crate::motion::Motion;
 use crate::settings::Settings;
 use crate::toast::present;
+use crate::num::F;
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -268,7 +269,7 @@ pub fn run() {
         (*WIN).paint();
         if std::env::args().any(|a| a == "--time") {
             // Measurement: the time to the first picture. The menu does not appear.
-            println!("tray menu ready after {:.0} ms (process start {:.0} ms before)", start.elapsed().as_secs_f32() * 1000.0, crate::START.get().map_or(0.0, |s| (start - *s).as_secs_f32() * 1000.0));
+            println!("tray menu ready after {:.0} ms (process start {:.0} ms before)", F(start.elapsed().as_secs_f64() * 1000.0), F(crate::START.get().map_or(0.0, |s| (start - *s).as_secs_f64() * 1000.0)));
             return;
         }
         let _ = ShowWindow(hwnd, SW_SHOW);

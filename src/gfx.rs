@@ -1,6 +1,7 @@
 //! Drawing base for the window and the popups: Direct2D and DirectWrite, both part of Windows.
 //! Everything goes through `Canvas`, so the same code draws to a window and to an image file.
 
+use crate::num::Within;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use windows::core::{w, Interface, Result};
@@ -33,7 +34,7 @@ pub const RED: C = C(0xff5c55, 1.0);
 
 /// The colour between `a` (k = 0) and `b` (k = 1).
 pub fn mix(a: C, b: C, k: f32) -> C {
-    let k = k.clamp(0.0, 1.0);
+    let k = k.within(0.0, 1.0);
     let f = |s: u32| {
         let (x, y) = ((a.0 >> s & 255) as f32, (b.0 >> s & 255) as f32);
         ((x + (y - x) * k).round() as u32) << s
@@ -437,7 +438,7 @@ impl Canvas<'_> {
     unsafe fn enter(&self, a: f32, dy: f32, k: f32, b: R) -> ((f32, f32, f32), f32) {
         let (p, old) = (self.s.at.get(), self.s.alpha.get());
         let (cx, cy) = (b.x + b.w / 2.0, b.y + b.h / 2.0);
-        self.s.alpha.set(old * a.clamp(0.0, 1.0));
+        self.s.alpha.set(old * a.within(0.0, 1.0));
         self.place((p.0 + p.2 * (cx - cx * k), p.1 + p.2 * (cy - cy * k + dy), p.2 * k));
         (p, old)
     }
@@ -801,7 +802,7 @@ unsafe fn svg_path(f: &ID2D1Factory, d: &str) -> Result<ID2D1PathGeometry> {
     let letters = d.bytes().filter(u8::is_ascii_alphabetic);
     for (cmd, args) in letters.zip(d.split(|c: char| c.is_ascii_alphabetic()).skip(1)) {
         let mut n = [0f32; 7];
-        n.iter_mut().zip(args.split_ascii_whitespace()).for_each(|(n, t)| *n = t.parse().unwrap_or(0.0));
+        n.iter_mut().zip(args.split_ascii_whitespace()).for_each(|(n, t)| *n = crate::num::read(t).unwrap_or(0.0) as f32);
         if matches!(cmd, b'M' | b'm' | b'z') {
             if open {
                 sink.EndFigure(if cmd == b'z' { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });

@@ -19,6 +19,7 @@ mod log;
 mod media;
 mod mf;
 mod motion;
+mod num;
 mod mp4;
 mod mirror;
 mod only;
@@ -160,7 +161,7 @@ pub fn stamp(label: &'static str) {
     log::step(label);
     if STAMPS.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(t) = START.get() {
-            println!("start step {:>6.1} ms  {label}", t.elapsed().as_secs_f64() * 1000.0);
+            println!("start step {:.1} ms  {label}", num::F(t.elapsed().as_secs_f64() * 1000.0));
         }
     }
 }

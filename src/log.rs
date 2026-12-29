@@ -3,6 +3,7 @@
 //! Only events go in, never a line for each frame. Clip names, folders and the name of the user stay out.
 
 use crate::settings::Settings;
+use crate::num::F;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -334,7 +335,7 @@ pub fn begin(why: &str, s: &Settings) {
             first.push_str(&format!("  {k}: {v}\r\n"));
         }
         if let Some(b) = crate::media::free_space(&s.folder) {
-            first.push_str(&format!("  Free space for clips: {:.0} GB\r\n", b as f64 / 1e9));
+            first.push_str(&format!("  Free space for clips: {:.0} GB\r\n", F(b as f64 / 1e9)));
         }
         send(Job::Facts(why, first));
     });
@@ -391,7 +392,7 @@ unsafe fn pc() -> Vec<String> {
     out.push(format!("Processor: {}, {} threads", cpu.unwrap_or("?".into()), std::thread::available_parallelism().map_or(0, |n| n.get())));
     let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     if GlobalMemoryStatusEx(&mut m).is_ok() {
-        out.push(format!("RAM: {:.1} GB, {:.1} GB free", m.ullTotalPhys as f64 / GB, m.ullAvailPhys as f64 / GB));
+        out.push(format!("RAM: {:.1} GB, {:.1} GB free", F(m.ullTotalPhys as f64 / GB), F(m.ullAvailPhys as f64 / GB)));
     }
     let screens = crate::screens::list();
     let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else { return out };
@@ -404,7 +405,7 @@ unsafe fn pc() -> Vec<String> {
         let driver = a.CheckInterfaceSupport(&IDXGIDevice::IID).map_or("?".into(), |v| {
             [48, 32, 16, 0].map(|s| (v >> s & 0xffff).to_string()).join(".")
         });
-        out.push(format!("Graphics card: {}, driver {driver}, {:.1} GB", utf16(&d.Description), d.DedicatedVideoMemory as f64 / GB));
+        out.push(format!("Graphics card: {}, driver {driver}, {:.1} GB", utf16(&d.Description), F(d.DedicatedVideoMemory as f64 / GB)));
         for o in (0..).map_while(|i| a.EnumOutputs(i).ok()) {
             let Ok(d) = o.GetDesc() else { continue };
             let name = utf16(&d.DeviceName);

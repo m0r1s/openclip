@@ -7,6 +7,7 @@ use crate::app::wide;
 use crate::cut::{self, Sound};
 use crate::mf::{self, pack, VIDEO};
 use crate::media::{loud, make_cut, no_video, own_name, same_pictures, seconds};
+use crate::num::Within;
 use std::path::{Path, PathBuf};
 use windows::core::{Interface, Result, GUID, PCWSTR};
 use windows::Win32::Foundation::{HMODULE, TRUE};
@@ -45,7 +46,7 @@ fn plan(w: u32, h: u32, fps: f64, len: f64, bytes: f64, most: f64) -> Plan {
     let all = bits(len, bytes);
     let audio = if all < 1_000_000.0 { 96_000 } else { 0 };
     let video = all - if audio > 0 { audio } else { crate::audio::AAC_BITRATE } as f64;
-    let video = video.clamp(100_000.0, 60_000_000.0);
+    let video = video.within(100_000.0, 60_000_000.0);
     let fps = fps.round().max(1.0) as u32;
     // The H.264 encoders of graphics cards take no side with more than 4096 pixels.
     let long = w.max(h).max(4096);
@@ -72,7 +73,7 @@ unsafe fn manager() -> Result<IMFDXGIDeviceManager> {
 pub unsafe fn again(src: &Path, out: &Path, a: f64, b: f64) -> Result<()> {
     let (w, h, fps) = look(src)?;
     let bytes = std::fs::metadata(src)?.len() as f64;
-    let bits = (bytes * 16.0 / seconds(src)?.max(1.0)).max(w as f64 * h as f64 * fps * 0.2).clamp(4e6, 120e6);
+    let bits = (bytes * 16.0 / seconds(src)?.max(1.0)).max(w as f64 * h as f64 * fps * 0.2).within(4e6, 120e6);
     let p = Plan { w, h, fps: fps.round().max(1.0) as u32, video: bits as u32, audio: 0 };
     if let Ok(g) = manager() {
         if video(src, out, a, b, &p, Some(&g), true, &|_| {}).is_ok() {

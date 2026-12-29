@@ -3,6 +3,7 @@
 use crate::audio::qpc;
 use crate::encoder::RateControl;
 use crate::{audio, capture, encoder, film, h264, mp4, ring};
+use crate::num::F;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -412,15 +413,15 @@ fn save_clip(cfg: &Config, shared: &Arc<Shared>, ring: &ring::Ring, from: u64, n
                 "saved {} ({} frames, {:.1} s, {:.1} MB, {} audio frames in {} tracks, waited {waited} ms for audio, write {} ms)",
                 path.display(),
                 frames.len(),
-                (frames[frames.len() - 1].index - frames[0].index + 1) as f64 / fps as f64,
-                bytes as f64 / 1e6,
+                F((frames[frames.len() - 1].index - frames[0].index + 1) as f64 / fps as f64),
+                F(bytes as f64 / 1e6),
                 sound.first().map_or(0, |a| a.frames.len()),
                 sound.len(),
                 t.elapsed().as_millis()
                 );
                 crate::log::note(format!(
                     "Clip saved: {:.1} s, {:.1} MB, {} sound tracks, {} ms",
-                    (frames[frames.len() - 1].index - frames[0].index + 1) as f64 / fps as f64, bytes as f64 / 1e6, sound.len(), whole.elapsed().as_millis()
+                    F((frames[frames.len() - 1].index - frames[0].index + 1) as f64 / fps as f64), F(bytes as f64 / 1e6), sound.len(), whole.elapsed().as_millis()
                 ));
                 done = Some(path);
             }
@@ -483,7 +484,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let mut enc = encoder::Encoder::new(&cap.device, w, h, fps, rc, gop)?;
         crate::stamp("encoder ready");
     if let RateControl::PeakVbr(mean, _) = rc {
-        println!("bitrate limit {:.1} Mbit/s, buffer limit about {:.0} MB", mean as f64 / 1e6, mean as f64 / 8e6 * cfg.clip_seconds as f64);
+        println!("bitrate limit {:.1} Mbit/s, buffer limit about {:.0} MB", F(mean as f64 / 1e6), F(mean as f64 / 8e6 * cfg.clip_seconds as f64));
     }
     println!("capture {w}x{h} at {fps} fps, encoder: {}, conversion: {}", enc.name, cap.method());
     for n in &enc.notes {
@@ -491,7 +492,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     }
     crate::log::note(format!(
         "Records {} with {} x {}, {:.0} Hz. Clips: {w} x {h}, {fps} fps. Encoder: {}. Conversion: {}. {}",
-        cap.target.trim_start_matches("\\\\.\\"), cap.src_w, cap.src_h, cap.hz, enc.name, cap.method(), enc.notes.join(". ")
+        cap.target.trim_start_matches("\\\\.\\"), cap.src_w, cap.src_h, F(cap.hz), enc.name, cap.method(), enc.notes.join(". ")
     ));
 
     let frames = cfg.clip_seconds as u64 * fps as u64;
@@ -855,7 +856,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let secs = (qpc() - start) as f64 / freq as f64;
     let ms = |v: i64| v as f64 * 1000.0 / freq as f64;
     let made = n - late_frames;
-    println!("frames {made} in {secs:.1} s ({:.2} fps), left out {late_frames}, new screen images {new_images}, encoded {encoded}", made as f64 / secs);
+    println!("frames {made} in {:.1} s ({:.2} fps), left out {late_frames}, new screen images {new_images}, encoded {encoded}", F(secs), F(made as f64 / secs));
     let (p, k) = (parts.get(), counts.get());
     let each = |i: usize| p[i] / k[i].max(1) / 1000;
     println!(
@@ -863,12 +864,12 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         each(0), k[0], each(1), k[1], each(2), k[2], each(3), k[3], each(4), k[4],
         p.iter().sum::<u64>() / 1_000_000
     );
-    println!("work per frame: mean {:.2} ms, max {:.2} ms", ms(work_sum) / made.max(1) as f64, ms(work_max));
+    println!("work per frame: mean {:.2} ms, max {:.2} ms", F(ms(work_sum) / made.max(1) as f64), F(ms(work_max)));
     println!(
         "mean bitrate {:.2} Mbit/s, buffer {} frames, {:.1} MB, capture lost {} times, first image by screenshot {} times",
-        bytes_total as f64 * 8.0 / secs / 1e6,
+        F(bytes_total as f64 * 8.0 / secs / 1e6),
         ring.len(),
-        ring.bytes as f64 / 1e6,
+        F(ring.bytes as f64 / 1e6),
         cap.lost_count,
         cap.shots
     );
@@ -894,7 +895,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         let rings = sh.rings.lock().unwrap();
         println!(
             "audio: buffer {:.2} MB, device opens {}, position jumps {}, late packets {}",
-            rings.iter().map(|r| r.bytes()).sum::<usize>() as f64 / 1e6,
+            F(rings.iter().map(|r| r.bytes()).sum::<usize>() as f64 / 1e6),
             sh.opens.load(Ordering::Relaxed),
             sh.resyncs.load(Ordering::Relaxed),
             sh.late.load(Ordering::Relaxed)

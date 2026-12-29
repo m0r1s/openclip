@@ -14,7 +14,8 @@ use crate::gfx::*;
 use crate::media::{self, Binned, Clip, Player};
 use crate::motion::Motion;
 use crate::settings::{self, Settings};
-use crate::{games, icons, order, screens, tidy, update};
+use crate::{games, icons, num, order, screens, tidy, update};
+use crate::num::{F, Within};
 use std::cell::Cell;
 use std::hash::Hash;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -122,7 +123,7 @@ impl Snip {
 
     /// Start and end of a part now.
     fn place(&self, r: &Rest) -> (f32, f32) {
-        let k = ((self.t - Snip::WAIT) / Snip::GROW).clamp(0.0, 1.0);
+        let k = ((self.t - Snip::WAIT) / Snip::GROW).within(0.0, 1.0);
         let k = k * k * (3.0 - 2.0 * k);
         (r.from.0 + (r.to.0 - r.from.0) * k, r.from.1 + (r.to.1 - r.from.1) * k)
     }
@@ -133,7 +134,7 @@ impl Snip {
     }
 
     fn alpha(&self) -> f32 {
-        1.0 - ((self.t - Snip::WAIT - Snip::GROW) / Snip::FADE).clamp(0.0, 1.0)
+        1.0 - ((self.t - Snip::WAIT - Snip::GROW) / Snip::FADE).within(0.0, 1.0)
     }
 }
 
@@ -759,9 +760,9 @@ fn clips_name(n: usize) -> String {
 fn size_name(b: u64) -> String {
     let mb = b as f64 / 1e6;
     if mb >= 1000.0 {
-        format!("{:.1} GB", mb / 1000.0)
+        format!("{:.1} GB", F(mb / 1000.0))
     } else {
-        format!("{:.0} MB", mb.max(1.0))
+        format!("{:.0} MB", F(mb.max(1.0)))
     }
 }
 
@@ -943,7 +944,7 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, hwnd: isize, wanted: Arc<Atom
                         }
                     });
                     match &new {
-                        Ok(_) => crate::log::note(format!("Copy for Discord made: {:.1} s, up to {mb} MB", long(&parts))),
+                        Ok(_) => crate::log::note(format!("Copy for Discord made: {:.1} s, up to {mb} MB", F(long(&parts)))),
                         Err(e) => crate::log::fault(format!("No copy for Discord: {e}")),
                     }
                     Done::Shared(p, new.ok())
@@ -951,7 +952,7 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, hwnd: isize, wanted: Arc<Atom
                 Job::Cut(p, parts, how, over) => {
                     let new = media::trim(&p, &parts, &how, over);
                     match &new {
-                        Ok(_) => crate::log::note(format!("Cut saved: {:.1} s in {} parts, {}", long(&parts), parts.len(), if over { "over the old clip" } else { "as a new clip" })),
+                        Ok(_) => crate::log::note(format!("Cut saved: {:.1} s in {} parts, {}", F(long(&parts)), parts.len(), if over { "over the old clip" } else { "as a new clip" })),
                         Err(e) => crate::log::fault(format!("Cut not saved: {e}")),
                     }
                     Done::Cut(p, new.ok(), over)
@@ -1387,7 +1388,7 @@ impl Ui {
 
     /// A place on a line, as a part of its length. When the line itself changes its length, the place moves with it.
     fn share(&mut self, key: impl Hash, part: f32, ms: f32) -> f32 {
-        self.mo.px(key, part.clamp(0.0, 1.0) * 1000.0, ms) / 1000.0
+        self.mo.px(key, part.within(0.0, 1.0) * 1000.0, ms) / 1000.0
     }
 
     /// A thin line that shows a value, with a round handle.
@@ -1547,7 +1548,7 @@ impl Ui {
         match self.view.page {
             Page::Library => {
                 let w = (hi - lo).min(400.0);
-                let x = ((self.w - w) / 2.0).clamp(lo, (hi - w).max(lo));
+                let x = ((self.w - w) / 2.0).within(lo, (hi - w).max(lo));
                 self.star(c, r(x + w - 66.0, y, 32.0, 30.0), self.fav_only, Act::FavOnly);
                 let q = r(x + w - 32.0, y, 32.0, 30.0);
                 self.filter_at = q;
@@ -1582,7 +1583,7 @@ impl Ui {
                     let typing = matches!(self.field, Some((_, Field::Rename)));
                     let name = if typing { String::from_utf16_lossy(&self.ink.text) } else { title(&cl) };
                     let w = (c.g.text_width(&name, 13.0, true) + 24.0).max(if typing { 90.0 } else { 0.0 }).min((hi - lo).max(60.0));
-                    let b = r(((self.w - w) / 2.0).clamp(lo, (hi - w).max(lo)), y, w, 30.0);
+                    let b = r(((self.w - w) / 2.0).within(lo, (hi - w).max(lo)), y, w, 30.0);
                     let k = self.lit(b, &Act::Rename(cl.path.clone()));
                     let t = self.mo.on(("naming", self.turn), typing, 36.0);
                     let w = self.mo.px(("name", self.turn), b.w, 36.0);
@@ -1617,7 +1618,7 @@ impl Ui {
     /// The sign as it is now, also in the middle of a change.
     fn pill_sign(&self) -> Sign {
         let (new, now) = (self.pill_now.sign(self.spin.0), self.pill_at.elapsed().as_secs_f32());
-        let ease = |t: f32| { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
+        let ease = |t: f32| { let t = t.within(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
         let blend = |a: Sign, b: Sign, k: f32| {
             let mut v = a.0;
             for (x, y) in v.iter_mut().flatten().zip(b.0.iter().flatten()) {
@@ -1884,7 +1885,7 @@ impl Ui {
         };
         // The parts that stay, and what is between them.
         let kept = self.kept();
-        let place = |t: f64| ((t / len).clamp(0.0, 1.0) * w as f64).round() as usize;
+        let place = |t: f64| ((t / len).within(0.0, 1.0) * w as f64).round() as usize;
         let stay: Vec<(usize, usize)> = kept.iter().map(|p| (place(p.0), place(p.1))).collect();
         let mut off = vec![];
         let mut x = 0;
@@ -2201,7 +2202,7 @@ impl Ui {
         let room = content - p.h;
         if room > 0.0 {
             let len = (p.h * p.h / content).max(36.0).min(p.h - 16.0);
-            c.fill(r(p.right() - 9.0, p.y + 8.0 + (p.h - 16.0 - len) * (at / room).clamp(0.0, 1.0), 4.0, len), 2.0, wa(0.18));
+            c.fill(r(p.right() - 9.0, p.y + 8.0 + (p.h - 16.0 - len) * (at / room).within(0.0, 1.0), 4.0, len), 2.0, wa(0.18));
         }
     }
 
@@ -2487,14 +2488,14 @@ impl Ui {
         let t = r(q.x + 98.0, q.y + q.h / 2.0 - 2.0, q.w - 98.0 - 66.0, 4.0);
         let ms = if self.is_down(&Act::PartLevel(i)) { 0.0 } else { 60.0 };
         c.group(0.4 + 0.6 * k, 0.0, 1.0, q, || self.slider(c, t, level / most, 9.0, Act::PartLevel(i), ms));
-        let s = if on { format!("{:.0} %", level * 100.0) } else { "Off".to_string() };
+        let s = if on { format!("{:.0} %", F(level as f64 * 100.0)) } else { "Off".to_string() };
         c.text(&s, r(q.right() - 58.0, q.y - 0.5, 50.0, q.h), 13.0, false, Al::R, mix(DIM, WHITE, k));
     }
 
     unsafe fn set_part(&mut self, i: usize, level: f32) {
         if i < 3 {
             // 0 is the same as off. The slider starts at 100 % when the sound comes back.
-            self.parts[i] = ((level.clamp(0.0, 1.0) * 100.0).round() / 100.0, level > 0.005);
+            self.parts[i] = ((level.within(0.0, 1.0) * 100.0).round() / 100.0, level > 0.005);
         } else {
             self.set_gain(level * 2.0);
         }
@@ -2678,8 +2679,8 @@ impl Ui {
         if len <= 0.0 || t.w <= 0.0 {
             return;
         }
-        let f = ((x - t.x) / t.w).clamp(0.0, 1.0) as f64;
-        let w = ((hi - lo) * by).clamp((1.5 / len).min(1.0), 1.0);
+        let f = ((x - t.x) / t.w).within(0.0, 1.0) as f64;
+        let w = ((hi - lo) * by).within((1.5 / len).min(1.0), 1.0);
         self.pan(lo + f * (hi - lo) - f * w, w);
     }
 
@@ -2691,7 +2692,7 @@ impl Ui {
     /// The time at this place of the timeline.
     fn time_at(&self, t: R, x: f32) -> f64 {
         let (lo, hi) = if self.view.page == Page::Editor { self.seen } else { (0.0, 1.0) };
-        (lo + ((x - t.x) / t.w).clamp(0.0, 1.0) as f64 * (hi - lo)).clamp(0.0, 1.0) * self.length()
+        (lo + ((x - t.x) / t.w).within(0.0, 1.0) as f64 * (hi - lo)).within(0.0, 1.0) * self.length()
     }
 
     /// The player is in a part that goes away: the start of the next one.
@@ -2871,7 +2872,7 @@ impl Ui {
         if std::mem::take(&mut self.pick_find) {
             self.pick_to = now.unwrap_or(0) as f32 * step - (p.h - step) / 2.0;
         }
-        self.pick_to = self.pick_to.clamp(0.0, (self.pick_len - p.h).max(0.0));
+        self.pick_to = self.pick_to.within(0.0, (self.pick_len - p.h).max(0.0));
         let s = (self.mo.px("pick", self.pick_to, 38.0) * self.scale).round() / self.scale;
         let zero = p.y + 14.0 - s;
         self.pick_at.clear();
@@ -3061,7 +3062,7 @@ impl Ui {
         for (a, b) in at.iter().copied().chain([(fx(1.0), 0.0)]) {
             match fade {
                 Some((from, to, true, k)) => {
-                    let (from, to) = (from.clamp(x, a.max(x)), to.clamp(x, a.max(x)));
+                    let (from, to) = (from.within(x, a.max(x)), to.within(x, a.max(x)));
                     dark(x, from, 1.0);
                     dark(from, to, k);
                     dark(to, a, 1.0);
@@ -3097,7 +3098,7 @@ impl Ui {
             c.fill(r(l0, t.bottom() + 1.0, (l1 - l0).max(0.0), 2.0), 0.0, light);
             for (q, room, a) in ends {
                 // Some room around it, but never over the end of the next part.
-                let (more, less) = ((room / 2.0 - q.w).clamp(0.0, 4.0), 3f32.min(wide / 6.0));
+                let (more, less) = ((room / 2.0 - q.w).within(0.0, 4.0), 3f32.min(wide / 6.0));
                 let b = if matches!(a, Act::TrimA | Act::End(_, false)) { r(q.x - more, q.y - 3.0, q.w + more + less, q.h + 6.0) } else { r(q.x - less, q.y - 3.0, q.w + more + less, q.h + 6.0) };
                 let there = b.right() > t.x - 13.0 && b.x < t.right() + 13.0;
                 let k = if there { self.lit(b, &a).min(1.0) } else { 0.0 };
@@ -3141,7 +3142,7 @@ impl Ui {
         // How long the part is that the user pulls.
         if let Some((i, end)) = pull {
             let p = self.pieces[i];
-            let s = format!("{:.2} s", p.b - p.a);
+            let s = format!("{:.2} s", F(p.b - p.a));
             let w = c.g.text_width(&s, 12.5, true) + 18.0;
             let x = fx(((if end { p.b } else { p.a }) / len) as f32);
             let q = r((x - w / 2.0).min(t.right() - w).max(t.x), t.y - 38.0, w, 26.0);
@@ -3152,7 +3153,7 @@ impl Ui {
 
         // The loudness at the mouse.
         if l > 0.0 {
-            let s = format!("{:.0} %", self.gain * 100.0);
+            let s = format!("{:.0} %", F(self.gain as f64 * 100.0));
             let w = c.g.text_width("200 %", 12.5, true) + 18.0;
             let q = r((self.mouse.0 - w / 2.0).min(t.right() - w).max(t.x), t.y - 36.0, w, 26.0);
             c.group(l, 5.0 * (1.0 - l), 1.0, q, || {
@@ -3180,7 +3181,7 @@ impl Ui {
         let gk = self.mo.on("gainset", on, 34.0);
         if gk > 0.0 {
             let was = std::mem::replace(&mut self.ghost, !on);
-            let s = format!("{:.0} %", self.gain * 100.0);
+            let s = format!("{:.0} %", F(self.gain as f64 * 100.0));
             let b = r(b.right() + 4.0, y + 1.0, 62.0, 32.0);
             c.group(gk, 0.0, 0.9 + 0.1 * gk, b, || self.button(c, b, None, &s, Act::GainReset, false));
             self.ghost = was;
@@ -3260,7 +3261,7 @@ impl Ui {
     /// `room` = the most width it can have. With little room the parts come closer together.
     unsafe fn seg_in(&mut self, c: &Canvas, right: f32, y: f32, list: &[(u32, &str)], now: u32, act: &dyn Fn(u32) -> Act, room: f32) {
         let text: Vec<f32> = list.iter().map(|x| c.g.text_width(x.1, 12.5, true)).collect();
-        let pad = ((room - 6.0 - text.iter().sum::<f32>()) / list.len() as f32).clamp(5.0, 22.0).floor();
+        let pad = ((room - 6.0 - text.iter().sum::<f32>()) / list.len() as f32).within(5.0, 22.0).floor();
         let ws: Vec<f32> = text.iter().map(|t| t + pad).collect();
         let w: f32 = ws.iter().sum::<f32>() + 6.0;
         let b = r(right - w, y, w, 32.0);
@@ -3404,7 +3405,7 @@ impl Ui {
         let mut list = LENGTHS.to_vec();
         list.push((0, &own));
         let text: Vec<f32> = list.iter().map(|x| c.g.text_width(x.1, 12.5, true)).collect();
-        let pad = ((room - 6.0 - text.iter().sum::<f32>()) / list.len() as f32).clamp(5.0, 22.0).floor();
+        let pad = ((room - 6.0 - text.iter().sum::<f32>()) / list.len() as f32).within(5.0, 22.0).floor();
         let ws: Vec<f32> = text.iter().map(|t| t + pad).collect();
         let on = known.unwrap_or(list.len() - 1);
         let full = ws.iter().sum::<f32>() + 6.0;
@@ -3438,7 +3439,7 @@ impl Ui {
         }
         if t > 0.0 {
             self.ghost = was || !typing;
-            let come = (1.8 * t - 0.8).clamp(0.0, 1.0);
+            let come = (1.8 * t - 0.8).within(0.0, 1.0);
             c.group(come, 0.0, 1.0, b, || {
                 let track = r(b.x + 18.0, b.y + 14.0, w - VALUE - 6.0 - 36.0, 4.0);
                 // The knob stops at each step, but it glides there.
@@ -3469,7 +3470,7 @@ impl Ui {
         let more = if unit.is_empty() { 0.0 } else { c.g.text_width(unit, size, bold) };
         let over = (width + more + 2.0 - b.w).max(0.0);
         // A long text moves so far that the caret is in view.
-        self.ink.scroll = self.ink.scroll.min(caret).max(caret + 2.0 - b.w).clamp(0.0, over);
+        self.ink.scroll = self.ink.scroll.min(caret).max(caret + 2.0 - b.w).within(0.0, over);
         let scroll = self.mo.px(("inkscroll", f), self.ink.scroll, 18.0);
         let x = if middle && over == 0.0 { b.x + (b.w - width - more) / 2.0 } else { b.x - scroll };
         (self.ink.at, self.ink.left, self.ink.font) = (all, x, (size, bold));
@@ -3578,13 +3579,13 @@ impl Ui {
     /// Column, name and lines of each box.
     unsafe fn value_rows(&self) -> Vec<(usize, &'static str, Vec<(&'static str, String)>)> {
         let t = |k: &str| self.stats.get(k).cloned().unwrap_or_default();
-        let v = |k: &str| t(k).parse::<f64>().unwrap_or(0.0);
+        let v = |k: &str| num::read(&t(k)).unwrap_or(0.0);
         let (at, was) = &self.stats_at;
         let sec = self.stats_time.duration_since(*at).as_secs_f64();
         // The change per second since the last answer. The recorder writes its numbers two times per second.
-        let per = |k: &str| was.get(k).and_then(|w| w.parse::<f64>().ok()).map(|w| (v(k) - w) / sec).filter(|d| sec > 0.3 && *d >= 0.0);
-        let rate = |k: &str, unit: &str| per(k).map_or("...".to_string(), |d| format!("{d:.0} {unit}"));
-        let mb = |b: f64| format!("{:.1} MB", b / 1e6);
+        let per = |k: &str| was.get(k).and_then(|w| num::read(w)).map(|w| (v(k) - w) / sec).filter(|d| sec > 0.3 && *d >= 0.0);
+        let rate = |k: &str, unit: &str| per(k).map_or("...".to_string(), |d| format!("{:.0} {unit}", F(d)));
+        let mb = |b: f64| format!("{:.1} MB", F(b / 1e6));
         let none = |s: String| if s.is_empty() { "None".to_string() } else { s };
         let runs = v("w") > 0.0 && matches!(self.state, 1 | 2);
         let device = |id: String| {
@@ -3600,11 +3601,11 @@ impl Ui {
                 ("New images", rate("images", "per second")),
                 ("Capture restarts", t("lost")),
             ]));
-            let bits = per("bytes").map_or("...".to_string(), |b| format!("{:.1} Mbit/s", b * 8.0 / 1e6));
-            let limit = if v("limit") > 0.0 { format!("{:.1} Mbit/s", v("limit") / 1e6) } else { "Set by the quality".into() };
+            let bits = per("bytes").map_or("...".to_string(), |b| format!("{:.1} Mbit/s", F(b * 8.0 / 1e6)));
+            let limit = if v("limit") > 0.0 { format!("{:.1} Mbit/s", F(v("limit") / 1e6)) } else { "Set by the quality".into() };
             out.push((0, "Video", vec![
                 ("Size of the clips", format!("{} x {}", t("w"), t("h"))),
-                ("Frame rate", format!("{} of {}", per("frames").map_or("...".into(), |f| format!("{f:.0}")), t("fps"))),
+                ("Frame rate", format!("{} of {}", per("frames").map_or("...".into(), |f| format!("{:.0}", F(f))), t("fps"))),
                 ("Frames that the encoder got", rate("encoded", "per second")),
                 ("Late frames", format!("{} of {}", t("late"), t("frames"))),
                 ("Encoder", t("encoder")),
@@ -3614,7 +3615,7 @@ impl Ui {
             ]));
             let ring = v("ms").min(self.s.longest() as f64 * 1000.0) / 1000.0;
             out.push((1, "Replay", vec![
-                ("Length now", format!("{ring:.0} s of {} s", self.s.longest())),
+                ("Length now", format!("{:.0} s of {} s", F(ring), self.s.longest())),
                 ("Video", mb(v("ring"))),
                 ("Of that in RAM", mb(v("ram"))),
                 ("Place", if v("disk") > 0.0 { "On the disk" } else { "In RAM" }.into()),
@@ -3638,7 +3639,7 @@ impl Ui {
             last.extend([
                 ("Recorder", state.to_string()),
                 ("RAM", format!("{}, reserved {}", mb(v("working")), mb(v("private")))),
-                ("Processor", per("cpu_ms").map_or("...".to_string(), |m| format!("{:.2} %", m / 10.0 / cores))),
+                ("Processor", per("cpu_ms").map_or("...".to_string(), |m| format!("{:.2} %", F(m / 10.0 / cores)))),
                 ("Restarts after errors", none(t("fails"))),
             ]);
         }
@@ -3983,7 +3984,7 @@ impl Ui {
 
     fn clamp_scroll(&mut self) {
         let room = (self.content - (self.h - TOP - GAP)).max(0.0);
-        self.scroll_to = self.scroll_to.clamp(0.0, room);
+        self.scroll_to = self.scroll_to.within(0.0, room);
     }
 
     /// A short message inside the window.
@@ -4859,7 +4860,7 @@ impl Ui {
 
     unsafe fn set_gain(&mut self, g: f32) {
         // It holds a little at 100 %.
-        let g = (g.clamp(0.0, 2.0) * 100.0).round() / 100.0;
+        let g = (g.within(0.0, 2.0) * 100.0).round() / 100.0;
         self.gain = if (g - 1.0).abs() < 0.035 { 1.0 } else { g };
         if let Some(p) = &self.player {
             p.gain(self.gain);
@@ -5361,27 +5362,27 @@ impl Ui {
         let (x, y) = self.mouse;
         match a {
             Act::Quality => {
-                let t = ((x - b.x - 9.0) / (b.w - 18.0)).clamp(0.0, 1.0);
+                let t = ((x - b.x - 9.0) / (b.w - 18.0)).within(0.0, 1.0);
                 // Written to the file when the mouse button goes up.
                 self.s.quality = (30.0 + 70.0 * t).round() as u32;
             }
             Act::Span(i) if self.field.map_or(false, |f| f.1 == Field::Length(i)) => {
                 let s = settings::stops();
-                let v = s[(((x - b.x - 9.0) / (b.w - 18.0)).clamp(0.0, 1.0) * (s.len() - 1) as f32).round() as usize];
+                let v = s[(((x - b.x - 9.0) / (b.w - 18.0)).within(0.0, 1.0) * (s.len() - 1) as f32).round() as usize];
                 self.set_span(v);
             }
             Act::MicVolume => {
-                let v = ((x - b.x - 9.0) / (b.w - 18.0)).clamp(0.0, 1.0) * 200.0;
+                let v = ((x - b.x - 9.0) / (b.w - 18.0)).within(0.0, 1.0) * 200.0;
                 // 100 % is easy to hit.
                 self.s.mic_volume = if (v - 100.0).abs() < 4.0 { 100 } else { v.round() as u32 };
             }
             Act::Volume => {
-                self.s.volume = (((x - b.x - 9.0) / (b.w - 18.0)).clamp(0.0, 1.0) * 100.0).round() as u32;
+                self.s.volume = (((x - b.x - 9.0) / (b.w - 18.0)).within(0.0, 1.0) * 100.0).round() as u32;
                 if let Some(p) = &self.player {
                     p.volume(self.s.volume);
                 }
             }
-            Act::PartLevel(i) => self.set_part(i, ((x - b.x - 9.0) / (b.w - 18.0)).clamp(0.0, 1.0)),
+            Act::PartLevel(i) => self.set_part(i, ((x - b.x - 9.0) / (b.w - 18.0)).within(0.0, 1.0)),
             Act::Gain => {
                 let t = self.wave_box;
                 // A click is no pull, see `WM_LBUTTONUP`.
@@ -6936,7 +6937,7 @@ mod tests {
         let side = if seed % 2 == 0 { 1.0 } else { -1.0 };
         // Too far along the way, and beside the target.
         let (far, off) = if d > 60.0 { ((d * 0.035).min(14.0), side * (d * 0.02).min(7.0)) } else { (0.0, 0.0) };
-        let ease = |t: f32| { let t = t.clamp(0.0, 1.0); t * t * t * (10.0 - 15.0 * t + 6.0 * t * t) };
+        let ease = |t: f32| { let t = t.within(0.0, 1.0); t * t * t * (10.0 - 15.0 * t + 6.0 * t * t) };
         (1..=count)
             .map(|i| {
                 let t = i as f32 / count as f32;

@@ -11,6 +11,7 @@ use crate::audio::{self, AudioShared, FRAME, RATE, SILENT_FRAME};
 use crate::h264::{self, Filler, StreamInfo};
 use crate::mp4::{self, add_run, bx, u32b, zeros, Frame, Sound, Track};
 use crate::recorder::{clip_path, Naming, Shared};
+use crate::num::F;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -186,7 +187,7 @@ fn run(s: Setup, rx: Receiver<Msg>, waiting: Arc<AtomicU64>, shared: Arc<Shared>
         Ok(p) => {
             println!("recorded {} (index {} ms)", p.display(), t.elapsed().as_millis());
             let size = std::fs::metadata(&p).map_or(0, |m| m.len());
-            crate::log::note(format!("Recording saved: {:.1} MB, index {} ms", size as f64 / 1e6, t.elapsed().as_millis()));
+            crate::log::note(format!("Recording saved: {:.1} MB, index {} ms", F(size as f64 / 1e6), t.elapsed().as_millis()));
             remember(&folder, false);
             tell_saved(&shared, if full { FULL } else { SAVED }, p);
         }

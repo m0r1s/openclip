@@ -3,6 +3,7 @@
 //! much less work than thousands of draw calls.
 
 use crate::gfx::{Canvas, R};
+use crate::num::Within;
 
 /// At most this many grains. For more pixels, one grain is a square of 2, 3... pixels.
 const MOST: f32 = 420_000.0;
@@ -124,7 +125,7 @@ impl Dust {
 
     /// The complete picture goes softly over to the real one below.
     pub fn shown(&self) -> f32 {
-        (1.0 + self.t / SOFT).clamp(0.0, 1.0)
+        (1.0 + self.t / SOFT).within(0.0, 1.0)
     }
 
     /// Until "Undo" the grains wait. They need no bitmap.

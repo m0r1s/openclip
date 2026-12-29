@@ -5,6 +5,7 @@
 use crate::film;
 use crate::recorder::{self, Config, Shared, STATE_RECORDING, WM_APP_SAVED};
 use crate::settings::Settings;
+use crate::num::F;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::core::{w, PCWSTR, PWSTR};
@@ -379,7 +380,7 @@ impl App {
         let ms = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 10_000;
         format!(
             "screen={}\nsrc_w={}\nsrc_h={}\nhz={:.0}\nw={}\nh={}\nfps={}\nencoder={}\nconversion={}\nlimit={}\nms={}\nframes={}\nlate={}\nimages={}\nencoded={}\nbytes={}\nring={}\nram={}\ndisk={}\nlost={}\nsound={}\ntracks={}\nsound_device={}\nmic_device={}\nopens={}\njumps={}\nsaved_ms={}\nsaved_bytes={}\nprivate={}\nworking={}\ncpu_ms={}\nfails={}",
-            s.screen, s.source.0, s.source.1, s.source.2, s.video.0, s.video.1, s.video.2, s.encoder, s.conversion, s.limit, s.ms, s.frames, s.late, s.images, s.encoded, s.bytes,
+            s.screen, s.source.0, s.source.1, F(s.source.2), s.video.0, s.video.1, s.video.2, s.encoder, s.conversion, s.limit, s.ms, s.frames, s.late, s.images, s.encoded, s.bytes,
             s.ring, s.ram, s.disk as u32, s.lost, s.sound, s.tracks, s.devices[0], s.devices[1], s.opens, s.jumps, s.saved.0, s.saved.1,
             m.PrivateUsage, m.PrivateWorkingSetSize, ms(&t[2]) + ms(&t[3]), self.shared.fails.load(Ordering::Relaxed)
         )

@@ -1,6 +1,7 @@
 //! Settings. They are in the text file `openclip.ini` next to the program file.
 //! No registry and no hidden folder: the program is portable.
 
+use crate::num::Within;
 use std::path::PathBuf;
 use windows::Win32::Foundation::SYSTEMTIME;
 
@@ -37,10 +38,10 @@ pub fn parse_length(t: &str) -> Option<u32> {
         let n = t.trim_end_matches(|c: char| c.is_alphabetic()).trim_end();
         let unit = t[n.len()..].trim();
         let k = if unit.is_empty() || unit.starts_with('s') { 1.0 } else if unit.starts_with('m') { 60.0 } else { return None };
-        n.parse::<f64>().ok()? * k
+        crate::num::read(n)? * k
     };
     // Too short or too long: the nearest length that is possible.
-    (s >= 0.0).then(|| s.clamp(5.0, 600.0).round() as u32)
+    (s >= 0.0).then(|| s.within(5.0, 600.0).round() as u32)
 }
 
 /// The stops of the slider for the clip length: small steps for short clips, large ones for long clips.
