@@ -9,7 +9,7 @@
 
 use crate::audio::{self, AudioShared, FRAME, RATE, SILENT_FRAME};
 use crate::h264::{self, Filler, StreamInfo};
-use crate::mp4::{self, add_run, bx, u32b, zeros, Frame, Sound, Track};
+use crate::mp4::{self, add_run, u32b, zeros, Frame, Sound, Track};
 use crate::recorder::{clip_path, Naming, Shared};
 use crate::num::F;
 use std::fs::File;
@@ -299,12 +299,7 @@ fn entry(v: &mut Vec<u8>, kind: u32, number: u32, size: u32) {
 }
 
 fn head() -> Vec<u8> {
-    let mut v = Vec::new();
-    bx(&mut v, b"ftyp", |m| {
-        m.extend_from_slice(b"isom");
-        u32b(m, 0x200);
-        m.extend_from_slice(b"isomiso2avc1mp41");
-    });
+    let mut v = mp4::FTYP.to_vec();
     // The size follows as a 64-bit number. It is known at the end.
     u32b(&mut v, 1);
     v.extend_from_slice(b"mdat");

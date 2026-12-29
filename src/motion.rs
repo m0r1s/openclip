@@ -6,7 +6,7 @@
 //! softly. A movement is complete after about 6 times its `ms`.
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 pub struct Motion {
@@ -86,17 +86,13 @@ impl Motion {
 
     #[cfg(test)]
     pub fn hash(&self, key: impl Hash) -> u64 {
-        let mut h = DefaultHasher::new();
-        key.hash(&mut h);
-        h.finish()
+        id(key)
     }
 
     /// The value now, for tests.
     #[cfg(test)]
     pub fn value(&self, key: impl Hash) -> f32 {
-        let mut h = DefaultHasher::new();
-        key.hash(&mut h);
-        self.vals.get(&h.finish()).map_or(0.0, |v| v.0)
+        self.vals.get(&id(key)).map_or(0.0, |v| v.0)
     }
 
     /// A share from 0 to 1: opacity, hover. `ms` is the time for about two thirds of the way.
@@ -131,10 +127,26 @@ impl Motion {
     }
 }
 
+/// A small hash (FNV) for the keys.
+struct Small(u64);
+
+impl Hasher for Small {
+    #[inline(never)]
+    fn write(&mut self, b: &[u8]) {
+        for x in b {
+            self.0 = (self.0 ^ *x as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 fn id(key: impl Hash) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = Small(0xcbf29ce484222325);
     key.hash(&mut h);
-    h.finish()
+    h.0
 }
 
 #[cfg(test)]

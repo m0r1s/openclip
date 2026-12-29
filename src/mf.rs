@@ -1,6 +1,6 @@
 //! The steps of Media Foundation that several parts of the program need.
 
-use crate::app::wide;
+use crate::app::wide_path;
 use std::path::Path;
 use windows::core::{Result, GUID, PCWSTR, PROPVARIANT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
@@ -37,7 +37,7 @@ pub unsafe fn manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager> {
 }
 
 pub unsafe fn reader(path: &Path, how: Option<&IMFAttributes>) -> Result<IMFSourceReader> {
-    let t = wide(&path.display().to_string());
+    let t = wide_path(path);
     MFCreateSourceReaderFromURL(PCWSTR(t.as_ptr()), how)
 }
 
@@ -88,10 +88,15 @@ pub unsafe fn first(rd: &IMFSourceReader, track: u32) -> Result<Option<i64>> {
 }
 
 /// The data of a buffer.
-pub unsafe fn bytes<R>(b: &IMFMediaBuffer, f: impl FnOnce(&mut [u8]) -> R) -> Result<R> {
+pub unsafe fn bytes(b: &IMFMediaBuffer, f: &mut dyn FnMut(&mut [u8])) -> Result<()> {
     let (mut p, mut len) = (std::ptr::null_mut(), 0);
     b.Lock(&mut p, None, Some(&mut len))?;
-    let r = f(std::slice::from_raw_parts_mut(p, len as usize));
+    f(std::slice::from_raw_parts_mut(p, len as usize));
     let _ = b.Unlock();
-    Ok(r)
+    Ok(())
+}
+
+/// The data of a sample.
+pub unsafe fn data(s: &IMFSample, f: &mut dyn FnMut(&mut [u8])) -> Result<()> {
+    bytes(&s.ConvertToContiguousBuffer()?, f)
 }

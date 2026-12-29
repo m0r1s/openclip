@@ -77,7 +77,7 @@ impl Step {
     /// One frame in. All that is ready goes to `sink`.
     unsafe fn give(&mut self, data: &[u8], sink: &mut dyn FnMut(&[u8])) -> Result<()> {
         self.in_buf.SetCurrentLength(data.len() as u32)?;
-        mf::bytes(&self.in_buf, |b| b.copy_from_slice(data))?;
+        mf::bytes(&self.in_buf, &mut |b| b.copy_from_slice(data))?;
         let dur = FRAME * 10_000_000 / RATE;
         self.in_sample.SetSampleTime(self.time)?;
         self.in_sample.SetSampleDuration(dur)?;
@@ -90,7 +90,7 @@ impl Step {
             let _ = ManuallyDrop::take(&mut out[0].pSample);
             let _ = ManuallyDrop::take(&mut out[0].pEvents);
             match r {
-                Ok(()) => mf::bytes(&self.out_buf, |b| {
+                Ok(()) => mf::bytes(&self.out_buf, &mut |b| {
                     if !b.is_empty() {
                         sink(b)
                     }

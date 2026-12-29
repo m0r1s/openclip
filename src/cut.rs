@@ -18,13 +18,18 @@
 
 use crate::aac::Aac;
 use crate::audio::{FRAME, PARTS, RATE};
-use crate::mp4::{self, add_run, bx, edts, mdhd, mp4a, mvhd, stss, table, u16b, u32b, zeros, MATRIX};
+use crate::mp4::{self, add_run, u32b, Trak};
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 fn bad(t: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, t.to_string())
+}
+
+/// The error for all that is wrong in a file. Nobody reads a longer text: `make_cut` then tries another way.
+fn damaged() -> io::Error {
+    io::ErrorKind::InvalidData.into()
 }
 
 #[derive(Clone, Copy)]
@@ -50,12 +55,12 @@ struct Track {
     /// One of `audio::PARTS`: a separate sound that is also in the mix. Players must not play it.
     part: Option<usize>,
     scale: u32,
-    size: (u32, u32),
+    /// The matrix and the size, see `mp4::place`.
+    place: [u8; 44],
     /// Complete boxes, taken over without a change.
     hdlr: Vec<u8>,
     head: Vec<u8>,
     stsd: Vec<u8>,
-    tkhd_matrix: [u32; 9],
     samples: Vec<Sample>,
     /// The place in the track that is second 0 of the clip. In the time scale of the track.
     zero: i64,
@@ -65,378 +70,365 @@ struct Track {
     sets: Vec<u8>,
 }
 
-fn be32(d: &[u8], i: usize) -> io::Result<u32> {
-    d.get(i..i + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap())).ok_or(bad("short box"))
-}
-/// The first byte of a box tells how long its numbers are.
-fn version(d: &[u8]) -> io::Result<u8> {
-    d.first().copied().ok_or(bad("empty box"))
+/// Display time of a sample.
+fn shown(s: &Sample) -> i64 {
+    s.dts as i64 + s.shift as i64
 }
 
-fn be64(d: &[u8], i: usize) -> io::Result<u64> {
-    Ok((be32(d, i)? as u64) << 32 | be32(d, i + 4)? as u64)
-}
-
-/// The boxes inside of `d`: name, complete box, content.
-fn boxes(d: &[u8]) -> Vec<([u8; 4], &[u8], &[u8])> {
-    let (mut v, mut i) = (vec![], 0);
-    while i + 8 <= d.len() {
-        let mut n = u32::from_be_bytes(d[i..i + 4].try_into().unwrap()) as usize;
-        let mut h = 8;
-        if n == 1 && i + 16 <= d.len() {
-            n = u64::from_be_bytes(d[i + 8..i + 16].try_into().unwrap()) as usize;
-            h = 16;
-        } else if n == 0 {
-            n = d.len() - i;
-        }
-        if n < h || n > d.len() - i {
-            break;
-        }
-        v.push((d[i + 4..i + 8].try_into().unwrap(), &d[i..i + n], &d[i + h..i + n]));
-        i += n;
-    }
+/// The display times in order.
+#[inline(never)]
+fn times(s: &[Sample]) -> Vec<i64> {
+    let mut v: Vec<i64> = s.iter().map(shown).collect();
+    crate::order::sort(&mut v, |a, b| a < b);
     v
 }
 
-fn find<'a>(d: &'a [u8], name: &[u8; 4]) -> Option<(&'a [u8], &'a [u8])> {
-    boxes(d).into_iter().find(|b| b.0 == *name).map(|b| (b.1, b.2))
+/// Read `n` bytes from the place `at` to the end of `v`.
+#[inline(never)]
+fn load(f: &mut File, at: u64, n: u64, v: &mut Vec<u8>) -> io::Result<()> {
+    let k = v.len();
+    v.resize(k + n as usize, 0);
+    f.seek(SeekFrom::Start(at))?;
+    f.read_exact(&mut v[k..])
 }
 
-fn need<'a>(d: &'a [u8], name: &[u8; 4]) -> io::Result<&'a [u8]> {
-    find(d, name).map(|b| b.1).ok_or_else(|| bad(&format!("no {}", String::from_utf8_lossy(name))))
+/// Only the tracks for which this is true stay.
+#[inline(never)]
+fn only(t: &mut Vec<Track>, f: &mut dyn FnMut(&Track) -> bool) {
+    t.retain(|t| f(t));
+}
+
+#[inline(never)]
+fn be32(d: &[u8], i: usize) -> Option<u32> {
+    d.get(i..i + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+}
+
+fn be64(d: &[u8], i: usize) -> Option<u64> {
+    Some((be32(d, i)? as u64) << 32 | be32(d, i + 4)? as u64)
+}
+
+/// Take the first box from `d`: name, complete box, content.
+#[inline(never)]
+fn next_box<'a>(d: &mut &'a [u8]) -> Option<([u8; 4], &'a [u8], &'a [u8])> {
+    let (mut n, mut h) = (be32(d, 0)? as usize, 8);
+    let name = be32(d, 4)?.to_be_bytes();
+    if n == 1 && d.len() >= 16 {
+        (n, h) = (be64(d, 8)? as usize, 16);
+    } else if n == 0 {
+        n = d.len();
+    }
+    let all = d.get(..n)?;
+    let inside = all.get(h..)?;
+    *d = &d[n..];
+    Some((name, all, inside))
+}
+
+/// The first box with this name in `d`: complete box, content.
+fn find<'a>(mut d: &'a [u8], name: &[u8; 4]) -> Option<(&'a [u8], &'a [u8])> {
+    while let Some(b) = next_box(&mut d) {
+        if b.0 == *name {
+            return Some((b.1, b.2));
+        }
+    }
+    None
+}
+
+fn need<'a>(d: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    find(d, name).map(|b| b.1)
+}
+
+/// The time scale in the box `name`. The first byte of a box tells how long its numbers are.
+fn scale(d: &[u8], name: &[u8; 4]) -> Option<u32> {
+    let b = need(d, name)?;
+    be32(b, if *b.first()? == 1 { 20 } else { 12 }).map(|x| x.max(1))
 }
 
 // ---------------------------------------------------------------- mkv
 
-/// One element of an mkv file: id, start of the content, length.
-fn element(f: &mut io::BufReader<&File>, at: u64, end: u64) -> io::Result<(u32, u64, u64)> {
-    let now = f.stream_position()?;
-    f.seek_relative(at as i64 - now as i64)?;
-    let mut number = |keep: bool| -> io::Result<(u64, u64)> {
-        let mut b = [0u8];
-        f.read_exact(&mut b)?;
-        let n = b[0].leading_zeros() as u64 + 1;
-        if n > 8 {
-            return Err(bad("mkv"));
-        }
-        let mut v = if keep || n == 8 { b[0] as u64 * keep as u64 } else { (b[0] & (0xff >> n)) as u64 };
-        let mut ones = b[0] | (0xffu32 << (8 - n)) as u8 == 0xff;
-        for _ in 1..n {
-            f.read_exact(&mut b)?;
-            v = v << 8 | b[0] as u64;
-            ones &= b[0] == 0xff;
-        }
-        // All ones: the length is not known. The element goes to the end.
-        Ok((if ones && !keep { u64::MAX } else { v }, n))
+fn uint(v: &[u8]) -> u64 {
+    v.iter().fold(0, |a, b| a << 8 | *b as u64)
+}
+
+/// The element of an mkv file at the start of `d`: id, start of the content, length.
+#[inline(never)]
+fn element(d: &[u8]) -> Option<(u32, usize, u64)> {
+    // The zeros at the start of a number tell how many bytes it has.
+    let number = |i: usize| {
+        let n = d.get(i)?.leading_zeros() as usize + 1;
+        d.get(i..i + n).filter(|_| n < 9).map(|b| (uint(b), n))
     };
-    let (id, a) = number(true)?;
-    let (len, b) = number(false)?;
-    let from = at + a + b;
-    Ok((id as u32, from, len.min(end.saturating_sub(from))))
+    let (id, a) = number(0)?;
+    let (len, b) = number(a)?;
+    let most = (1 << (7 * b)) - 1;
+    // All ones: the length is not known. The element goes to the end.
+    Some((id as u32, a + b, if len & most == most { u64::MAX } else { len & most }))
+}
+
+/// Take the first element from a small part that is in memory: id and content.
+fn next_element<'a>(d: &mut &'a [u8]) -> Option<(u32, &'a [u8])> {
+    let (id, from, n) = element(d)?;
+    let (x, rest) = d[from..].split_at(n.min((d.len() - from) as u64) as usize);
+    *d = rest;
+    Some((id, x))
+}
+
+/// The content of the first element with this id in `d`.
+fn sub(mut d: &[u8], id: u32) -> Option<&[u8]> {
+    while let Some(e) = next_element(&mut d) {
+        if e.0 == id {
+            return Some(e.1);
+        }
+    }
+    None
+}
+
+/// The file in pieces of 64 KB: most elements are small.
+struct Window<'a> {
+    f: &'a mut File,
+    end: u64,
+    at: u64,
+    d: Vec<u8>,
+}
+
+impl Window<'_> {
+    /// `n` bytes from the place `at`, or less at the end of the file.
+    fn get(&mut self, at: u64, n: u64) -> Option<&[u8]> {
+        if at < self.at || at + n > self.at + self.d.len() as u64 {
+            self.d.clear();
+            self.at = at;
+            load(self.f, at, n.max(1 << 16).min(self.end.saturating_sub(at)), &mut self.d).ok()?;
+        }
+        let d = &self.d[(at - self.at) as usize..];
+        Some(&d[..d.len().min(n as usize)])
+    }
+    /// One element: id, start of the content, length.
+    fn element(&mut self, at: u64, end: u64) -> Option<(u32, u64, u64)> {
+        let (id, a, n) = element(self.get(at, 16)?)?;
+        let from = at + a as u64;
+        Some((id, from, n.min(end.saturating_sub(from))))
+    }
 }
 
 /// The tracks of an mkv file, as if they came from an mp4 file.
-fn mkv(f: &File) -> io::Result<Vec<Track>> {
-    let end = f.metadata()?.len();
-    let mut rd = io::BufReader::with_capacity(1 << 16, f);
-    let (seg_id, seg, n) = {
-        let (_, a, n) = element(&mut rd, 0, end)?;
-        element(&mut rd, a + n, end)?
-    };
-    if seg_id != 0x18538067 {
-        return Err(bad("no mkv segment"));
+fn mkv(f: &mut File, end: u64) -> Option<Vec<Track>> {
+    let mut w = Window { f, end, at: 0, d: vec![] };
+    let (_, a, n) = w.element(0, end)?;
+    let (id, mut at, n) = w.element(a + n, end)?;
+    if id != 0x18538067 {
+        return None;
     }
     let mut unit = 1_000_000u64;
-    // Number of the track and what is known about it.
-    let mut list: Vec<(u64, Track)> = vec![];
-    let read = |rd: &mut io::BufReader<&File>, at: u64, n: u64| -> io::Result<Vec<u8>> {
-        let now = rd.stream_position()?;
-        rd.seek_relative(at as i64 - now as i64)?;
-        let mut v = vec![0; n.min(1 << 20) as usize];
-        rd.read_exact(&mut v)?;
-        Ok(v)
-    };
-    let uint = |v: &[u8]| v.iter().fold(0u64, |a, b| a << 8 | *b as u64);
-    // The segment, and the parents inside of it that matter, as a stack of ends.
-    let mut at = seg;
+    // The tracks and their numbers. `last` had the last block.
+    let (mut list, mut numbers, mut last): (Vec<Track>, _, _) = (vec![], vec![], 0);
     let mut cluster = 0u64;
-    let stop = seg + n;
+    let stop = at + n;
     while at + 2 < stop {
-        let Ok((id, from, n)) = element(&mut rd, at, stop) else { break };
+        let Some((id, from, n)) = w.element(at, stop) else { break };
         at = from + n;
         match id {
             // Information, cluster, group: go into them.
             0x1549A966 | 0x1F43B675 | 0xA0 => at = from,
-            0x2AD7B1 => unit = uint(&read(&mut rd, from, n)?).max(1),
-            0xE7 => cluster = uint(&read(&mut rd, from, n)?),
+            0x2AD7B1 => unit = uint(w.get(from, n.min(8))?).max(1),
+            0xE7 => cluster = uint(w.get(from, n.min(8))?),
             0x1654AE6B => {
-                let d = read(&mut rd, from, n)?;
-                for (_, t) in small(&d).into_iter().filter(|e| e.0 == 0xAE) {
-                    if let Some(t) = mkv_track(t) {
-                        list.push(t);
+                let mut d = w.get(from, n.min(1 << 20))?;
+                while let Some((id, t)) = next_element(&mut d) {
+                    if id == 0xAE {
+                        numbers.extend(mkv_track(t, &mut list));
                     }
                 }
             }
             0xA3 | 0xA1 => {
-                let h = read(&mut rd, from, n.min(8))?;
+                let h = w.get(from, n.min(8))?;
                 let k = h.first().map_or(8, |x| x.leading_zeros() as usize + 1);
                 if h.len() < k + 3 {
                     break;
                 }
                 let nr = uint(&h[..k]) & !(1 << (7 * k));
                 let time = cluster as i64 + i16::from_be_bytes([h[k], h[k + 1]]) as i64;
-                if let Some((_, t)) = list.iter_mut().find(|t| t.0 == nr) {
+                if let Some(i) = numbers.iter().position(|x| *x == nr) {
+                    let t = &mut list[i];
+                    // Several frames in one block: not possible here.
                     if h[k + 2] & 0x06 != 0 && !t.foreign() {
-                        return Err(bad("mkv lacing"));
+                        return None;
                     }
                     let head = k as u64 + 3;
                     // A block in a group is a keyframe when it has no reference. That comes after it.
                     t.samples.push(Sample { at: from + head, size: (n - head) as u32, dts: time.max(0) as u64, len: 0, shift: 0, key: id == 0xA1 || h[k + 2] & 0x80 != 0, sets: false });
+                    last = i;
                 }
             }
             0xFB => {
-                if let Some(s) = list.iter_mut().filter_map(|t| t.1.samples.last_mut()).max_by_key(|s| s.at) {
+                if let Some(s) = list.get_mut(last).and_then(|t| t.samples.last_mut()) {
                     s.key = false;
                 }
             }
             _ => {}
         }
     }
-    let mut out = vec![];
-    for (_, mut t) in list {
-        if t.samples.is_empty() {
-            continue;
-        }
+    only(&mut list, &mut |t| !t.samples.is_empty());
+    for t in &mut list {
         let scale = t.scale as u64;
+        const SECOND: u64 = 1_000_000_000;
+        for s in &mut t.samples {
+            let ns = s.dts.wrapping_mul(unit);
+            s.dts = (ns / SECOND).wrapping_mul(scale) + ns % SECOND * scale / SECOND;
+        }
         // The times are display times. The decode times are the same times in order.
-        let show: Vec<u64> = t.samples.iter().map(|s| (s.dts as u128 * unit as u128 * scale as u128 / 1_000_000_000) as u64).collect();
-        let mut dts = show.clone();
-        crate::order::sort(&mut dts, |a, b| a < b);
-        let n = dts.len();
-        for i in 0..n {
-            let s = &mut t.samples[i];
+        let dts = times(&t.samples);
+        if !t.video {
+            t.zero = -(t.samples[0].dts as i64);
+        }
+        for (i, s) in t.samples.iter_mut().enumerate() {
             if t.video {
-                let len = if i + 1 < n { dts[i + 1] - dts[i] } else if n > 1 { dts[i] - dts[i - 1] } else { scale / 60 };
-                (s.dts, s.len, s.shift) = (dts[i], len as u32, (show[i] as i64 - dts[i] as i64) as i32);
+                let len = match dts.get(i + 1) {
+                    Some(x) => x - dts[i],
+                    None if i > 0 => dts[i] - dts[i - 1],
+                    None => scale as i64 / 60,
+                };
+                (s.dts, s.len, s.shift) = (dts[i] as u64, len as u32, (s.dts as i64 - dts[i]) as i32);
             } else {
                 // Sound has frames of 1024 samples. The times in the file are rounded.
                 (s.dts, s.len, s.key) = (i as u64 * 1024, 1024, true);
             }
         }
-        if !t.video {
-            t.zero = -(show[0] as i64);
-        }
-        out.push(t);
     }
-    Ok(out)
+    Some(list)
 }
 
-/// The elements in a small part that is in memory.
-fn small(d: &[u8]) -> Vec<(u32, &[u8])> {
-    let (mut v, mut i) = (vec![], 0);
-    while i + 1 < d.len() {
-        let a = d[i].leading_zeros() as usize + 1;
-        let id = d[i..(i + a).min(d.len())].iter().fold(0u32, |x, b| x << 8 | *b as u32);
-        i += a;
-        let Some(b) = d.get(i).map(|x| x.leading_zeros() as usize + 1).filter(|b| *b <= 8 && i + b <= d.len()) else { break };
-        let n = d[i..i + b].iter().fold(0u64, |x, y| x << 8 | *y as u64) & !(1u64 << (7 * b));
-        i += b;
-        let end = i.saturating_add(n as usize).min(d.len());
-        v.push((id, &d[i..end]));
-        i = end;
-    }
-    v
-}
-
-fn mkv_track(d: &[u8]) -> Option<(u64, Track)> {
-    let e = small(d);
-    let get = |id: u32| e.iter().find(|x| x.0 == id).map(|x| x.1);
-    let uint = |v: &[u8]| v.iter().fold(0u64, |a, b| a << 8 | *b as u64);
-    let part = |outer: u32, id: u32| get(outer).and_then(|o| small(o).into_iter().find(|x| x.0 == id).map(|x| x.1.to_vec()));
-    let nr = uint(get(0xD7)?);
-    let private = get(0x63A2).unwrap_or(&[]);
-    let mut stsd = vec![];
-    let mut head = vec![];
-    let mut hdlr = vec![];
-    let (video, sample, config) = match get(0x86)? {
-        // Each other sound: a track without a header, see `Track::foreign`.
-        _ if get(0x83) == Some(&[2]) && get(0x86) != Some(b"A_AAC") => (false, b"none", b"none"),
-        b"V_AV1" => (true, b"av01", b"av1C"),
-        b"V_MPEG4/ISO/AVC" => (true, b"avc1", b"avcC"),
-        b"V_MPEGH/ISO/HEVC" => (true, b"hvc1", b"hvcC"),
-        b"A_AAC" => (false, b"mp4a", b"esds"),
-        _ => return None,
-    };
-    bx(&mut hdlr, b"hdlr", |m| {
-        zeros(m, 8);
-        m.extend_from_slice(if video { b"vide" } else { b"soun" });
-        zeros(m, 13);
-    });
-    let (mut scale, mut size) = (90000, (0, 0));
-    if video {
-        let (w, h) = (uint(&part(0xE0, 0xB0)?) as u32, uint(&part(0xE0, 0xBA)?) as u32);
-        size = (w << 16, h << 16);
-        bx(&mut head, b"vmhd", |m| {
-            u32b(m, 1);
-            zeros(m, 8);
-        });
-        bx(&mut stsd, b"stsd", |m| {
-            u32b(m, 0);
-            u32b(m, 1);
-            bx(m, sample, |m| {
-                zeros(m, 6);
-                u16b(m, 1);
-                zeros(m, 16);
-                u16b(m, w as u16);
-                u16b(m, h as u16);
-                u32b(m, 0x480000);
-                u32b(m, 0x480000);
-                u32b(m, 0);
-                u16b(m, 1);
-                zeros(m, 32);
-                u16b(m, 24);
-                u16b(m, 0xffff);
-                bx(m, config, |m| m.extend_from_slice(private));
-            });
-        });
-    } else {
-        let rate = match part(0xE1, 0xB5) {
+/// Put one track into `list`. Returns its number.
+fn mkv_track(d: &[u8], list: &mut Vec<Track>) -> Option<u64> {
+    let nr = uint(sub(d, 0xD7)?);
+    let data = sub(d, 0x63A2).unwrap_or(&[]);
+    let codec = sub(d, 0x86)?;
+    let sound = sub(d, 0x83) == Some(&[2]);
+    let (mut place, mut scale) = (mp4::place(0, 0), 90000);
+    let stsd = if sound || codec == b"A_AAC" {
+        let e = sub(d, 0xE1).unwrap_or(&[]);
+        let rate = match sub(e, 0xB5) {
             Some(v) if v.len() == 8 => f64::from_be_bytes(v.try_into().unwrap()),
             Some(v) if v.len() == 4 => f32::from_be_bytes(v.try_into().unwrap()) as f64,
             _ => 8000.0,
         };
         scale = rate as u32;
-        let channels = part(0xE1, 0x9F).map_or(1, |v| uint(&v));
-        bx(&mut head, b"smhd", |m| zeros(m, 8));
-        if sample != b"none" { bx(&mut stsd, b"stsd", |m| {
-            u32b(m, 0);
-            u32b(m, 1);
-            bx(m, sample, |m| {
-                zeros(m, 6);
-                u16b(m, 1);
-                zeros(m, 8);
-                u16b(m, channels as u16);
-                u16b(m, 16);
-                u32b(m, 0);
-                u32b(m, scale << 16);
-                bx(m, config, |m| {
-                    let n = private.len() as u8;
-                    u32b(m, 0);
-                    m.extend_from_slice(&[3, 23 + n, 0, 1, 0, 4, 15 + n, 0x40, 0x15, 0, 0, 0]);
-                    zeros(m, 8);
-                    m.extend_from_slice(&[5, n]);
-                    m.extend_from_slice(private);
-                    m.extend_from_slice(&[6, 1, 2]);
-                });
-            });
-        }) }
-    }
-    Some((nr, Track { video, part: None, scale: scale.max(1), size, hdlr, head, stsd, tkhd_matrix: MATRIX, samples: vec![], zero: 0, own: vec![], sets: vec![] }))
+        // Each other sound: a track without a header, see `Track::foreign`.
+        if codec == b"A_AAC" { mp4::aac(scale, sub(e, 0x9F).map_or(1, uint) as u8, 0, data) } else { vec![] }
+    } else {
+        let (name, config) = match codec {
+            b"V_AV1" => (b"av01", b"av1C"),
+            b"V_MPEG4/ISO/AVC" => (b"avc1", b"avcC"),
+            b"V_MPEGH/ISO/HEVC" => (b"hvc1", b"hvcC"),
+            _ => return None,
+        };
+        let e = sub(d, 0xE0)?;
+        let (w, h) = (uint(sub(e, 0xB0)?) as u32, uint(sub(e, 0xBA)?) as u32);
+        place = mp4::place(w, h);
+        mp4::picture(name, w, h, config, data)
+    };
+    let video = !sound && codec != b"A_AAC";
+    let (kind, head) = if video { (b"vide", mp4::PICTURE) } else { (b"soun", mp4::SOUND) };
+    list.push(Track { video, part: None, scale: scale.max(1), place, hdlr: mp4::hdlr(kind, ""), head: head.to_vec(), stsd, samples: vec![], zero: 0, own: vec![], sets: vec![] });
+    Some(nr)
 }
+
+// ---------------------------------------------------------------- mp4
 
 /// Read the index of a file: the `ftyp` box and all sound and picture tracks.
 fn index(f: &mut File) -> io::Result<(Vec<u8>, Vec<Track>)> {
     let end = f.metadata()?.len();
-    let mut four = [0u8; 4];
-    f.read_exact(&mut four)?;
-    if four == [0x1A, 0x45, 0xDF, 0xA3] {
-        let mut ftyp = vec![];
-        bx(&mut ftyp, b"ftyp", |m| {
-            m.extend_from_slice(b"isom");
-            u32b(m, 0x200);
-            m.extend_from_slice(b"isomiso2mp41");
-        });
-        return Ok((ftyp, mkv(f)?));
-    }
-    let (mut at, mut ftyp, mut moov) = (0u64, vec![], None);
+    let (mut at, mut ftyp, mut moov, mut h) = (0u64, vec![], vec![], vec![]);
     while at + 8 <= end {
-        let mut h = [0u8; 16];
-        f.seek(SeekFrom::Start(at))?;
-        f.read_exact(&mut h[..8])?;
-        let mut n = u32::from_be_bytes(h[..4].try_into().unwrap()) as u64;
-        if n == 1 {
-            f.read_exact(&mut h[8..])?;
-            n = u64::from_be_bytes(h[8..].try_into().unwrap());
-        } else if n == 0 {
-            n = end - at;
+        h.clear();
+        load(f, at, 16.min(end - at), &mut h)?;
+        if at == 0 && h.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+            return Ok((mp4::FTYP.to_vec(), mkv(f, end).ok_or_else(damaged)?));
         }
+        let n = match uint(&h[..4]) {
+            0 => end - at,
+            1 => be64(&h, 8).ok_or_else(damaged)?,
+            n => n,
+        };
         if n < 8 || n > end - at {
             break;
         }
-        match &h[4..8] {
-            b"moof" => return Err(bad("fragmented file")),
-            b"ftyp" | b"moov" if n < 1 << 28 => {
-                let mut b = vec![0; n as usize];
-                f.seek(SeekFrom::Start(at))?;
-                f.read_exact(&mut b)?;
-                if &h[4..8] == b"ftyp" { ftyp = b } else { moov = Some(b) }
-            }
-            _ => {}
+        let to = match &h[4..8] {
+            // The index is in many pieces.
+            b"moof" => return Err(damaged()),
+            b"ftyp" => Some(&mut ftyp),
+            b"moov" => Some(&mut moov),
+            _ => None,
+        };
+        if let Some(to) = to.filter(|_| n < 1 << 28) {
+            to.clear();
+            load(f, at, n, to)?;
         }
         at += n;
     }
-    let moov = moov.ok_or(bad("no index"))?;
-    let moov = need(&moov, b"moov")?;
-    let mvhd = need(moov, b"mvhd")?;
-    let movie = be32(mvhd, if version(mvhd)? == 1 { 20 } else { 12 })?.max(1);
+    let mut d = need(&moov, b"moov").ok_or_else(damaged)?;
+    let movie = scale(d, b"mvhd").ok_or_else(damaged)?;
     let mut v = vec![];
-    for t in boxes(moov).into_iter().filter(|b| &b.0 == b"trak") {
-        if let Some(t) = track(t.2, movie, end)? {
-            v.push(t);
+    while let Some(b) = next_box(&mut d) {
+        if b.0 == *b"trak" {
+            track(b.2, movie, end, &mut v).ok_or_else(damaged)?;
         }
     }
     Ok((ftyp, v))
 }
 
+fn open(src: &Path) -> io::Result<(File, Vec<u8>, Vec<Track>)> {
+    let mut f = File::open(src)?;
+    let (ftyp, tracks) = index(&mut f)?;
+    Ok((f, ftyp, tracks))
+}
+
 /// The table `b` has (count, value): give each sample its value.
-fn spread(b: &[u8], samples: &mut [Sample], mut f: impl FnMut(&mut Sample, u32)) -> io::Result<()> {
+fn spread(b: &[u8], samples: &mut [Sample], f: &mut dyn FnMut(&mut Sample, u32)) -> Option<()> {
     let mut s = samples.iter_mut();
     for k in 0..be32(b, 4)? as usize {
         let (n, x) = (be32(b, 8 + 8 * k)?, be32(b, 12 + 8 * k)?);
         s.by_ref().take(n as usize).for_each(|s| f(s, x));
     }
-    Ok(())
+    Some(())
 }
 
-/// `size` = the length of the file.
-fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
+/// Put one track into `list`, when it has sound or pictures. `size` = the length of the file. None: damaged.
+fn track(t: &[u8], movie: u32, size: u64, list: &mut Vec<Track>) -> Option<()> {
     let mdia = need(t, b"mdia")?;
-    let (hdlr, h) = find(mdia, b"hdlr").ok_or(bad("no hdlr"))?;
+    let (hdlr, h) = find(mdia, b"hdlr")?;
     let video = match h.get(8..12) {
         Some(b"vide") => true,
         Some(b"soun") => false,
-        _ => return Ok(None),
+        _ => return Some(()),
     };
-    let mdhd = need(mdia, b"mdhd")?;
-    let scale = be32(mdhd, if version(mdhd)? == 1 { 20 } else { 12 })?.max(1);
+    let scale = scale(mdia, b"mdhd")?;
     let minf = need(mdia, b"minf")?;
-    let head = find(minf, if video { b"vmhd" } else { b"smhd" }).ok_or(bad("no media header"))?.0.to_vec();
+    let head = find(minf, if video { b"vmhd" } else { b"smhd" })?.0.to_vec();
     let stbl = need(minf, b"stbl")?;
-    let stsd = find(stbl, b"stsd").ok_or(bad("no stsd"))?.0.to_vec();
+    let stsd = find(stbl, b"stsd")?.0.to_vec();
     let tkhd = need(t, b"tkhd")?;
-    let m = if version(tkhd)? == 1 { 52 } else { 40 };
-    let mut tkhd_matrix = MATRIX;
-    for (i, x) in tkhd_matrix.iter_mut().enumerate() {
-        *x = be32(tkhd, m + 4 * i)?;
+    let m = if *tkhd.first()? == 1 { 52 } else { 40 };
+    let mut place: [u8; 44] = tkhd.get(m..m + 44)?.try_into().unwrap();
+    if !video {
+        place[36..].fill(0);
     }
 
     // Sizes, then the place of each sample by its chunk.
     let z = need(stbl, b"stsz")?;
     let (same, count) = (be32(z, 4)?, be32(z, 8)? as usize);
     if count == 0 {
-        return Ok(None);
+        return Some(());
     }
     // A damaged file can tell any number here. Each sample has at least one byte in the file.
     if same as u64 * count as u64 > size {
-        return Err(bad("more samples than data"));
+        return None;
     }
     let mut samples = Vec::with_capacity(count.min(z.len() / 4 + 1));
     for i in 0..count {
         let size = if same > 0 { same } else { be32(z, 12 + 4 * i)? };
         samples.push(Sample { at: 0, size, dts: 0, len: 0, shift: 0, key: true, sets: false });
     }
-    let (co, wide) = match find(stbl, b"stco") {
-        Some(b) => (b.1, false),
+    let (co, wide) = match need(stbl, b"stco") {
+        Some(b) => (b, false),
         None => (need(stbl, b"co64")?, true),
     };
     let sc = need(stbl, b"stsc")?;
@@ -450,26 +442,25 @@ fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
         for _ in 0..be32(sc, 8 + 12 * run + 4)? {
             let Some(s) = samples.get_mut(i) else { break };
             s.at = at;
-            at += s.size as u64;
+            // Not after the end of the file.
+            at = at.checked_add(s.size as u64).filter(|x| *x <= size)?;
             i += 1;
         }
     }
+    // Some have no place.
     if i < count {
-        return Err(bad("samples without a place"));
-    }
-    if samples.iter().any(|s| s.at.saturating_add(s.size as u64) > size) {
-        return Err(bad("samples after the end of the file"));
+        return None;
     }
     // Times
     let mut dts = 0u64;
-    spread(need(stbl, b"stts")?, &mut samples, |s, d| {
+    spread(need(stbl, b"stts")?, &mut samples, &mut |s, d| {
         (s.dts, s.len) = (dts, d);
         dts += d as u64;
     })?;
-    if let Some((_, ct)) = find(stbl, b"ctts") {
-        spread(ct, &mut samples, |s, d| s.shift = d as i32)?;
+    if let Some(ct) = need(stbl, b"ctts") {
+        spread(ct, &mut samples, &mut |s, d| s.shift = d as i32)?;
     }
-    if let Some((_, ss)) = find(stbl, b"stss") {
+    if let Some(ss) = need(stbl, b"stss") {
         samples.iter_mut().for_each(|s| s.key = false);
         for k in 0..be32(ss, 4)? as usize {
             if let Some(s) = samples.get_mut((be32(ss, 8 + 4 * k)? as usize).wrapping_sub(1)) {
@@ -479,8 +470,8 @@ fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
     }
     // The edit list: empty time at the start, then the first place that is played.
     let mut zero = 0i64;
-    if let Some((_, e)) = find(t, b"edts").and_then(|b| find(b.1, b"elst")) {
-        let long = version(e)? == 1;
+    if let Some(e) = need(t, b"edts").and_then(|b| need(b, b"elst")) {
+        let long = *e.first()? == 1;
         let step = if long { 20 } else { 12 };
         for k in 0..be32(e, 4)? as usize {
             let p = 8 + step * k;
@@ -492,112 +483,125 @@ fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
             zero -= (len as f64 * scale as f64 / movie as f64) as i64;
         }
     }
-    let frame = if video { (be32(tkhd, m + 36)?, be32(tkhd, m + 40)?) } else { (0, 0) };
     // Only OpenClip has tracks with these names that are off.
     let name = h.get(24..).unwrap_or(&[]).split(|b| *b == 0).next().unwrap_or(&[]);
-    let part = PARTS.iter().position(|p| p.as_bytes() == name).filter(|_| !video && be32(tkhd, 0).map_or(false, |f| f & 1 == 0));
-    Ok(Some(Track { video, part, scale, size: frame, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: vec![], sets: vec![] }))
-}
-
-impl Track {
-    /// Sound that OpenClip cannot take over as it is, for example Opus in an mkv file.
-    fn foreign(&self) -> bool {
-        !self.video && self.stsd.is_empty()
-    }
-    /// Display time of a sample in seconds of the clip.
-    fn time(&self, s: &Sample) -> f64 {
-        (s.dts as i64 + s.shift as i64 - self.zero) as f64 / self.scale as f64
-    }
+    let part = PARTS.iter().position(|p| p.as_bytes() == name).filter(|_| !video && tkhd[3] & 1 == 0);
+    list.push(Track { video, part, scale, place, hdlr: hdlr.to_vec(), head, stsd, samples, zero, own: vec![], sets: vec![] });
+    Some(())
 }
 
 /// The parameter sets of an H.264 track, as they are in the data: each one after its length in 4 bytes.
-fn sets(stsd: &[u8]) -> io::Result<Vec<u8>> {
-    let short = || bad("short avcC");
-    let i = stsd.windows(4).position(|w| w == b"avcC").ok_or(bad("no avcC"))? + 4;
-    let c = &stsd[i..];
+fn sets(stsd: &[u8]) -> Option<Vec<u8>> {
+    let c = &stsd[stsd.windows(4).position(|w| w == b"avcC")? + 4..];
     // The new pictures have lengths of 4 bytes, so the old ones must have them too.
-    if c.get(4).ok_or_else(short)? & 3 != 3 {
-        return Err(bad("short lengths"));
+    if c.get(4)? & 3 != 3 {
+        return None;
     }
     let (mut out, mut i) = (vec![], 5);
     for mask in [0x1f, 0xff] {
-        let count = c.get(i).ok_or_else(short)? & mask;
+        let count = c.get(i)? & mask;
         i += 1;
         for _ in 0..count {
-            let n = c.get(i..i + 2).map(|n| u16::from_be_bytes([n[0], n[1]]) as usize).ok_or_else(short)?;
+            let n = uint(c.get(i..i + 2)?) as usize;
             u32b(&mut out, n as u32);
-            out.extend_from_slice(c.get(i + 2..i + 2 + n).ok_or_else(short)?);
+            out.extend_from_slice(c.get(i + 2..i + 2 + n)?);
             i += 2 + n;
         }
     }
-    Ok(out)
+    Some(out)
 }
 
 /// Encodes the pictures between two seconds of the clip to a new file: each one, in the same size, and no others.
 pub type Encode<'a> = &'a dyn Fn(f64, f64, &Path) -> io::Result<()>;
 
 impl Track {
-    /// The part from sample `first` to `last` and from second `a` to `b`, without the pictures before `a`.
-    /// None: there are none, or it is not possible for this file.
-    fn clean_start(&self, f: &mut File, (first, last): (usize, usize), a: f64, b: f64, step: &Path, encode: Encode) -> io::Result<Option<Track>> {
+    /// Sound that OpenClip cannot take over as it is, for example Opus in an mkv file.
+    fn foreign(&self) -> bool {
+        !self.video && self.stsd.is_empty()
+    }
+    fn h264(&self) -> bool {
+        self.stsd.get(20..24) == Some(b"avc1")
+    }
+    /// Display time of a sample in seconds of the clip.
+    #[inline(never)]
+    fn time(&self, s: &Sample) -> f64 {
+        (shown(s) - self.zero) as f64 / self.scale as f64
+    }
+    /// How long it is, in its time scale. Only after `hide_outside`: the first sample starts at 0.
+    fn length(&self) -> u64 {
+        self.samples.last().map_or(0, |s| s.dts + s.len as u64)
+    }
+    /// Only the samples after second `a` and before second `b` stay.
+    fn keep(&mut self, a: f64, b: f64) {
+        let mut n = 0;
+        for i in 0..self.samples.len() {
+            let s = self.samples[i];
+            let t = self.time(&s);
+            if t > a && t < b {
+                self.samples[n] = s;
+                n += 1;
+            }
+        }
+        self.samples.truncate(n);
+    }
+
+    /// Only the part from sample `first` to `last` and from second `a` to `b` stays, without the pictures before `a`.
+    /// False: there are none, or it is not possible for this file. After that, and after an error, nothing is different.
+    fn clean_start(&mut self, f: &mut File, (first, last): (usize, usize), a: f64, b: f64, step: &Path, encode: Encode) -> io::Result<bool> {
         let v = &self.samples[first..=last];
-        let shown = |s: &Sample| s.dts as i64 + s.shift as i64;
         let place = |t: f64| (t * self.scale as f64).round() as i64 + self.zero;
         // The same first picture as in `hide_outside`.
         let from = place(a) - v[0].len as i64 / 2;
-        if self.stsd.get(20..24) != Some(b"avc1") || self.tkhd_matrix != MATRIX || !v.iter().any(|s| shown(s) <= from) {
-            return Ok(None);
+        let all = times(v);
+        if !self.h264() || self.place[..36] != mp4::MATRIX || all[0] > from {
+            return Ok(false);
         }
-        let old_sets = sets(&self.stsd)?;
-        let start = v.iter().map(shown).filter(|t| *t > from).min().ok_or(bad("no picture"))?;
+        let old_sets = sets(&self.stsd).ok_or_else(damaged)?;
+        let early = all.partition_point(|t| *t <= from);
+        let start = *all.get(early).ok_or_else(damaged)?;
         // The next keyframe at which a decoder can start with other parameter sets.
-        let mut next = None;
+        let (mut next, mut end) = (v.len(), place(b));
+        let mut d = vec![];
         for (i, s) in v.iter().enumerate().filter(|(_, s)| s.key && shown(s) > start) {
-            let mut d = vec![0; s.size as usize];
-            f.seek(SeekFrom::Start(s.at))?;
-            f.read_exact(&mut d)?;
+            d.clear();
+            load(f, s.at, s.size as u64, &mut d)?;
             let mut k = 0;
             while let Some(n) = d.get(k..k + 5).filter(|n| n[4] & 0x1f != 5) {
-                k = k.saturating_add(4 + u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize);
+                k = k.saturating_add(4 + uint(&n[..4]) as usize);
             }
             if k + 5 <= d.len() {
-                next = Some(i);
+                (next, end) = (i, shown(s));
                 break;
             }
         }
-        let end = next.map_or(place(b), |i| shown(&v[i]));
-        let mut times: Vec<i64> = v.iter().map(shown).filter(|t| (start..end).contains(t)).collect();
-        crate::order::sort(&mut times, |a, b| a < b);
+        let late = all.partition_point(|t| *t < end).max(early);
+        let times_ = &all[early..late];
         let sec = |t: i64| (t - self.zero) as f64 / self.scale as f64;
         encode(sec(start), sec(end), step)?;
 
-        let mut g = File::open(step)?;
-        let new = index(&mut g)?.1.into_iter().find(|t| t.video).ok_or(bad("no new picture"))?;
-        if new.samples.len() != times.len() || new.size != self.size {
-            return Err(bad(&format!("{} new pictures, not {}", new.samples.len(), times.len())));
+        let (mut g, _, list) = open(step)?;
+        let new = list.iter().find(|t| t.video).ok_or_else(damaged)?;
+        if new.samples.len() != times_.len() || new.place[36..] != self.place[36..] {
+            return Err(bad(&format!("{} new pictures, not {}", new.samples.len(), times_.len())));
         }
-        let new_sets = sets(&new.stsd)?;
-        let mut order: Vec<i64> = new.samples.iter().map(shown).collect();
-        crate::order::sort(&mut order, |a, b| a < b);
+        let new_sets = sets(&new.stsd).ok_or_else(damaged)?;
+        let order = times(&new.samples);
         let (mut own, mut out, mut dts) = (vec![], vec![], 0u64);
         for (i, s) in new.samples.iter().enumerate() {
             let at = own.len();
             if s.key {
                 own.extend_from_slice(&new_sets);
             }
-            let data = own.len();
-            own.resize(data + s.size as usize, 0);
-            g.seek(SeekFrom::Start(s.at))?;
-            g.read_exact(&mut own[data..])?;
+            load(&mut g, s.at, s.size as u64, &mut own)?;
             // Each new picture gets the time of the old one that it shows.
-            let time = times[order.binary_search(&shown(s)).unwrap_or(i)] - start;
-            let len = (times.get(i + 1).copied().unwrap_or(end) - times[i]).max(1) as u32;
+            let time = times_[order.binary_search(&shown(s)).unwrap_or(i)] - start;
+            let len = (times_.get(i + 1).copied().unwrap_or(end) - times_[i]).max(1) as u32;
             out.push(Sample { at: at as u64 | OWN, size: (own.len() - at) as u32, dts, len, shift: (time - dts as i64) as i32, key: s.key, sets: false });
             dts += len as u64;
         }
         // Pictures after the keyframe that are shown before it need the ones that are gone. The new ones show them.
         let mut gone = 0;
-        for s in v.iter().skip(next.unwrap_or(v.len())) {
+        for s in &v[next..] {
             if shown(s) < end {
                 gone += s.len;
                 continue;
@@ -610,7 +614,9 @@ impl Track {
             dts += n.len as u64;
             out.push(n);
         }
-        Ok(Some(Track { samples: out, zero: self.zero - start, own, sets: old_sets, ..self.clone() }))
+        (self.samples, self.own, self.sets) = (out, own, old_sets);
+        self.zero -= start;
+        Ok(true)
     }
 
     /// Frames before second `a` and from second `b` get a length of one tick, and all others keep their place.
@@ -622,31 +628,51 @@ impl Track {
         for s in &mut self.samples {
             (s.dts, s.len, s.shift) = (s.dts * fine as u64, s.len * fine, s.shift * fine as i32);
         }
-        let shown = |s: &Sample| s.dts as i64 + s.shift as i64;
-        let start = (a * self.scale as f64).round() as i64 + self.zero;
+        let all = times(&self.samples);
+        let from = (a * self.scale as f64).round() as i64;
+        let start = from + self.zero;
         // Half a frame of room: the start is on a frame, not a little after it.
-        let start = self.samples.iter().map(shown).filter(|t| *t > start - self.samples[0].len as i64 / 2).min().unwrap_or(start);
-        let mut early: Vec<i64> = self.samples.iter().map(shown).filter(|t| *t < start).collect();
-        crate::order::sort(&mut early, |a, b| a < b);
+        let early = all.partition_point(|t| *t <= start - self.samples[0].len as i64 / 2);
+        let start = all.get(early).copied().unwrap_or(start);
         // Files with B frames: the last frames can need one that is shown after the end.
         let end = (b * self.scale as f64).round() as i64 + self.zero;
-        let mut late: Vec<i64> = self.samples.iter().map(shown).filter(|t| *t >= end).collect();
-        crate::order::sort(&mut late, |a, b| a < b);
+        let late = all.partition_point(|t| *t < end);
         // New decode times one after the other, and display times that keep the order.
         let mut dts = 0u64;
         for s in &mut self.samples {
             let t = shown(s);
-            let at = match early.binary_search(&t) {
-                Ok(i) => i as i64,
-                Err(_) => early.len() as i64 + late.binary_search(&t).map_or(t - start, |i| end - start + i as i64),
-            };
+            let i = all.partition_point(|x| *x < t);
+            let mut at = (early as i64) + t - start;
             if t < start || t >= end {
                 s.len = 1;
+                at = if t < start { i as i64 } else { early as i64 + end - start + (i - late) as i64 };
             }
             (s.dts, s.shift) = (dts, (at - dts as i64) as i32);
             dts += s.len as u64;
         }
-        self.zero = early.len() as i64 - (a * self.scale as f64).round() as i64;
+        self.zero = early as i64 - from;
+    }
+
+    /// Put another part of the same picture track after this one.
+    fn append(&mut self, mut t: Track) {
+        // The part before can end with other parameter sets, see `clean_start`.
+        let s = &mut t.samples[0];
+        if s.at & OWN == 0 && !s.sets && t.stsd.get(20..24) == Some(b"avc1") {
+            if let Some(x) = sets(&t.stsd) {
+                s.sets = true;
+                s.size += x.len() as u32;
+                self.sets = x;
+            }
+        }
+        if !t.sets.is_empty() {
+            self.sets = t.sets;
+        }
+        let room = self.own.len() as u64;
+        self.own.extend_from_slice(&t.own);
+        for s in &t.samples {
+            let at = if s.at & OWN != 0 { s.at + room } else { s.at };
+            self.samples.push(Sample { at, dts: self.length(), ..*s });
+        }
     }
 }
 
@@ -677,80 +703,96 @@ impl Sound {
 
 /// Compares sound tracks: which ones are also inside of another track? Many programs write a mix and its parts,
 /// others write only the parts, and nothing in the file tells which.
-pub struct Overlap(Vec<Vec<f64>>);
+/// The number of tracks, and for each two of them how much they have in common.
+pub struct Overlap(usize, Vec<f64>);
 
 impl Overlap {
     pub fn new(n: usize) -> Overlap {
-        Overlap(vec![vec![0.0; n]; n])
+        Overlap(n, vec![0.0; n * n])
     }
     /// The next piece of all tracks. A shorter track is silent at its end.
     pub fn add(&mut self, v: &[Vec<f32>]) {
-        for i in 0..v.len() {
-            for j in 0..=i {
-                let x: f64 = v[i].iter().zip(&v[j]).map(|(a, b)| (a * b) as f64).sum();
-                self.0[i][j] += x;
-                if i != j {
-                    self.0[j][i] += x;
-                }
+        for (i, sum) in self.1.iter_mut().enumerate() {
+            for (a, b) in v[i / v.len()].iter().zip(&v[i % v.len()]) {
+                *sum += (a * b) as f64;
             }
         }
     }
+    fn same(&self, i: usize, j: usize) -> f64 {
+        self.1[i * self.0 + j]
+    }
+    fn quiet(&self, i: usize) -> bool {
+        self.same(i, i) < 1e-6
+    }
     /// More sound does not change the result: no track is silent, or there is a mix in the file.
     pub fn sure(&self) -> bool {
-        let loud = (0..self.0.len()).filter(|i| self.0[*i][*i] >= 1e-6).count();
-        loud == self.0.len() || loud > self.needed().len()
+        let loud = (0..self.0).filter(|i| !self.quiet(*i)).count();
+        loud == self.0 || loud > self.needed().len()
     }
     /// The tracks that together are the complete sound, each sound only once.
     pub fn needed(&self) -> Vec<usize> {
-        let g = &self.0;
-        let quiet = |i: usize| g[i][i] < 1e-6;
-        let mut keep: Vec<usize> = (0..g.len()).collect();
+        let mut keep: Vec<usize> = (0..self.0).collect();
         // The quietest first. Of two equal tracks the first one stays.
-        let mut order: Vec<usize> = (0..g.len()).rev().filter(|i| !quiet(*i)).collect();
-        crate::order::sort(&mut order, |a, b| g[*a][*a].total_cmp(&g[*b][*b]).is_lt());
+        let order = crate::order::places(self.0, &|a, b| {
+            let (x, y) = (self.same(a, a), self.same(b, b));
+            x < y || (x == y && a > b)
+        });
         for i in order {
             // How much of track `i` is in the other one? 1 = all of it, 0 = nothing.
-            if keep.iter().any(|j| *j != i && g[i][*j] > 0.4 * g[i][i]) {
+            if !self.quiet(i) && keep.iter().any(|j| *j != i && self.same(i, *j) > 0.4 * self.same(i, i)) {
                 keep.retain(|k| *k != i);
             }
         }
         // With a mix in the file, a silent track is one of its parts.
-        if keep.len() < g.len() && keep.iter().any(|i| !quiet(*i)) {
-            keep.retain(|i| !quiet(*i));
+        if keep.len() < self.0 && keep.iter().any(|i| !self.quiet(*i)) {
+            keep.retain(|i| !self.quiet(*i));
         }
         keep
     }
 }
 
+/// Add sound to a sum, which gets longer when it is too short.
+#[inline(never)]
+pub fn add(sum: &mut Vec<f32>, v: &[f32], level: f32) {
+    sum.resize(sum.len().max(v.len()), 0.0);
+    sum.iter_mut().zip(v).for_each(|(o, x)| *o += x * level);
+}
+
 /// Which separate sounds the clip has, and how long one picture is in seconds (0 = not known).
 pub fn parts(src: &Path) -> ([bool; 3], f64) {
-    let list = File::open(src).and_then(|mut f| index(&mut f)).map_or(vec![], |x| x.1);
-    let step = list.iter().find(|t| t.video).map_or(0.0, |t| {
-        let mut v: Vec<u64> = t.samples.windows(2).map(|s| s[1].dts.saturating_sub(s[0].dts) as u64).collect();
-        crate::order::sort(&mut v, |a, b| a < b);
-        v.get(v.len() / 2).map_or(0.0, |d| *d as f64 / t.scale.max(1) as f64)
-    });
-    ([0, 1, 2].map(|i| list.iter().any(|t| t.part == Some(i))), step)
+    let list = open(src).map_or(vec![], |x| x.2);
+    let (mut has, mut step) = ([false; 3], 0.0);
+    for t in list.iter().rev() {
+        if let Some(p) = t.part {
+            has[p] = true;
+        }
+        if t.video {
+            // The length in the middle of all lengths.
+            let mut s = t.samples.clone();
+            for i in 1..s.len() {
+                (s[i - 1].dts, s[i - 1].shift) = (s[i].dts.saturating_sub(s[i - 1].dts), 0);
+            }
+            s.pop();
+            step = times(&s).get(s.len() / 2).map_or(0.0, |d| *d as f64 / t.scale as f64);
+        }
+    }
+    (has, step)
 }
 
 /// Write one separate sound of a clip from `a` to `b` seconds to its own file. Returns the place of `a` in that file.
 pub fn take_part(src: &Path, out: &Path, part: usize, a: f64, b: f64) -> io::Result<f64> {
-    let mut f = File::open(src)?;
-    let (ftyp, mut tracks) = index(&mut f)?;
-    tracks.retain(|t| t.part == Some(part));
-    let t = tracks.first_mut().ok_or(bad("no such sound"))?;
+    let (mut f, ftyp, mut tracks) = open(src)?;
+    only(&mut tracks, &mut |t| t.part == Some(part));
+    tracks.truncate(1);
+    let t = tracks.first_mut().ok_or_else(damaged)?;
     // A little more on both sides: the decoder needs it to start clean.
-    let keep: Vec<Sample> = t.samples.iter().filter(|s| t.time(s) > a - 0.2 && t.time(s) < b + 0.1).copied().collect();
-    let first = keep.first().ok_or(bad("no sound here"))?.dts as i64;
-    // Without an edit list, see `source` in `cut`.
-    let start = a - (first - t.zero) as f64 / t.scale as f64;
-    (t.samples, t.zero) = (keep, first);
-    write(&mut f, out, &ftyp, &tracks[..1], 0.0, b - a + start)?;
+    t.keep(a - 0.2, b + 0.1);
+    let start = t.alone(a).ok_or_else(damaged)?;
+    write(&mut f, out, &ftyp, &tracks, 0.0, b - a + start)?;
     Ok(start)
 }
 
 /// Sound for a new track: a file, the second in it where the clip starts, and how loud it is.
-#[derive(Clone)]
 struct Source {
     file: PathBuf,
     start: f64,
@@ -781,93 +823,54 @@ pub struct Joint {
 /// Fade in and out where two parts meet, and at the end, in samples (5 ms). Without it the sound clicks.
 const FADE: usize = 240;
 
-/// The sound of several parts, one after the other. `len` samples from sample `from` of the new clip. `starts` are the first
-/// samples of the parts and the end of the last one. `get(part, from, to)` gives the sound of one part, in seconds from its start.
-fn joined(starts: &[usize], from: usize, len: usize, get: &mut dyn FnMut(usize, f64, f64) -> io::Result<Vec<f32>>) -> io::Result<Vec<f32>> {
-    let mut out = vec![0f32; len * 2];
-    for (k, w) in starts.windows(2).enumerate() {
-        let (x, y) = (w[0].max(from), w[1].min(from + len));
-        if x >= y {
-            continue;
-        }
-        let v = get(k, (x - w[0]) as f64 / RATE as f64, (y - w[0]) as f64 / RATE as f64)?;
-        for (i, s) in v.chunks_exact(2).take(y - x).enumerate() {
-            let at = x + i;
-            let up = if k > 0 { ((at - w[0]) as f32 / FADE as f32).min(1.0) } else { 1.0 };
-            let down = ((w[1] - at) as f32 / FADE as f32).min(1.0);
-            let o = (at - from) * 2;
-            out[o] = s[0] * up * down;
-            out[o + 1] = s[1] * up * down;
-        }
-    }
-    Ok(out)
-}
-
-/// The same picture track again and again, each time with another part: one track with all of them.
-fn chain(list: Vec<Track>) -> Track {
-    let mut list = list.into_iter();
-    let mut all = list.next().unwrap();
-    let mut dts = all.samples.iter().map(|s| s.len as u64).sum::<u64>();
-    for mut t in list {
-        // The part before can end with other parameter sets, see `clean_start`.
-        if t.samples[0].at & OWN == 0 && !t.samples[0].sets && t.stsd.get(20..24) == Some(b"avc1") {
-            if let Ok(x) = sets(&t.stsd) {
-                t.samples[0].sets = true;
-                t.samples[0].size += x.len() as u32;
-                all.sets = x;
-            }
-        }
-        if !t.sets.is_empty() {
-            all.sets = t.sets;
-        }
-        let room = all.own.len() as u64;
-        all.own.extend(t.own);
-        for mut s in t.samples {
-            if s.at & OWN != 0 {
-                s.at += room;
-            }
-            s.dts = dts;
-            dts += s.len as u64;
-            all.samples.push(s);
-        }
-    }
-    all
-}
-
-/// The picture track from `a` to `b` seconds of the file. Also its start, the time of its first picture, its end, and see
-/// `Joint::test`.
+/// Only the part from `a` to `b` seconds of the file stays in the picture track. Returns its start, the time of its
+/// first picture, its end, and see `Joint::test`.
 /// `late`: how much later the player shows the pictures.
-fn picture(f: &mut File, v: &Track, (a, b): (f64, f64), late: f64, out: &Path, how: &Sound, encode: Encode) -> io::Result<(Track, (f64, f64), f64, f64)> {
+fn picture(f: &mut File, v: &mut Track, (a, b): (f64, f64), late: f64, out: &Path, how: &Sound, encode: Encode) -> io::Result<[f64; 4]> {
+    let time = |s: &Sample| v.time(s);
     // The keyframe before the start. The data starts there.
-    let first = v.samples.iter().rposition(|s| s.key && v.time(s) <= a + 0.001).or_else(|| v.samples.iter().position(|s| s.key)).ok_or(bad("no keyframe"))?;
-    let from = v.time(&v.samples[first]);
+    let first = v.samples.iter().rposition(|s| s.key && time(s) <= a + 0.001).or_else(|| v.samples.iter().position(|s| s.key)).ok_or_else(damaged)?;
+    let from = time(&v.samples[first]);
     let a = a.max(from);
-    let last = v.samples.iter().rposition(|s| v.time(s) < b - 0.001).filter(|l| *l > first).ok_or(bad("nothing to cut"))?;
-    let b = v.samples[first..=last].iter().map(|s| v.time(s) + s.len as f64 / v.scale as f64).fold(0.0, f64::max).min(b);
+    let last = v.samples.iter().rposition(|s| time(s) < b - 0.001).filter(|l| *l > first).ok_or_else(damaged)?;
+    let s = &v.samples[first..=last];
+    let long = |s: &Sample| s.len as f64 / v.scale as f64;
+    let (mut end, mut real) = (0f64, f64::MAX);
+    for s in s {
+        let t = time(s);
+        end = end.max(t + long(s));
+        if t > a - long(&v.samples[first]) / 2.0 {
+            real = real.min(t);
+        }
+    }
+    let (b, real) = (end.min(b), real.max(from));
     if a >= b {
-        return Err(bad("a part after the end"));
+        return Err(damaged());
+    }
+    // Of the keyframes, the one next to the middle.
+    let (mut test, mut best) = (0.0, f64::MAX);
+    for t in s.iter().filter(|s| s.key).map(|s| time(s) - a) {
+        let far = (t - (b - a) / 2.0).abs();
+        if t >= 0.0 && far < best {
+            (test, best) = (t, far);
+        }
     }
 
-    let test = v.samples[first..=last].iter().filter(|s| s.key).map(|s| v.time(s) - a).filter(|t| *t >= 0.0).min_by(|x, y| (x - (b - a) / 2.0).abs().total_cmp(&(y - (b - a) / 2.0).abs())).unwrap_or(0.0);
-    let half = v.samples[first].len as f64 / v.scale as f64 / 2.0;
-    let real = v.samples[first..=last].iter().map(|s| v.time(s)).filter(|t| *t > a - half).fold(f64::MAX, f64::min).max(from);
-    let mut t = v.clone();
     let step = Steps(vec![out.with_extension("openclip-start.mp4")]);
-    let clean = if how.no_video { Ok(None) } else { t.clean_start(f, (first, last), a, b, &step.0[0], &|x, y, p| encode(x + late, y + late, p)) };
+    let clean = if how.no_video { Ok(false) } else { v.clean_start(f, (first, last), a, b, &step.0[0], &|x, y, p| encode(x + late, y + late, p)) };
     if let Err(e) = &clean {
         #[cfg(test)]
         println!("no clean start: {e}");
         crate::log::note(format!("The pictures before the start of a cut stay in the file: {e}"));
     }
-    if let Ok(Some(n)) = clean {
-        t = n;
-        let first = t.time(&t.samples[0]);
-        t.hide_outside(first, b);
+    let mut start = a;
+    if let Ok(true) = clean {
+        start = v.time(&v.samples[0]);
     } else {
-        t.samples = t.samples[first..=last].to_vec();
-        t.hide_outside(a, b);
+        v.samples = v.samples[first..=last].to_vec();
     }
-    Ok((t, (a, real), b, test))
+    v.hide_outside(start, b);
+    Ok([a, real, b, test])
 }
 
 /// Write these parts of `src` (from and to, in seconds) one after the other to `out`.
@@ -876,215 +879,241 @@ fn picture(f: &mut File, v: &Track, (a, b): (f64, f64), late: f64, out: &Path, h
 /// `pcm(file, from, to)` gives a part of the complete sound of a file as 48 kHz stereo. Called only for a changed sound.
 /// `encode` works with times of the player too. After an error the pictures before the start stay in the file, hidden.
 pub fn cut(src: &Path, out: &Path, parts: &[(f64, f64)], how: &Sound, player: &dyn Fn(f64) -> f64, pcm: &dyn Fn(&Path, f64, f64) -> io::Result<Vec<f32>>, encode: Encode) -> io::Result<Vec<Joint>> {
-    let mut f = File::open(src)?;
-    let (ftyp, mut tracks) = index(&mut f)?;
+    let (mut f, ftyp, mut tracks) = open(src)?;
     // Of several pictures the first one stays: Windows plays that one too.
     let mut one = false;
-    tracks.retain(|t| !t.video || !std::mem::replace(&mut one, true));
-    let video = tracks.iter().position(|t| t.video).ok_or(bad("no video"))?;
+    only(&mut tracks, &mut |t| !t.video || !std::mem::replace(&mut one, true));
+    let video = tracks.iter().position(|t| t.video).ok_or_else(damaged)?;
 
     let v = tracks[video].clone();
     let late = player(v.time(&v.samples[0]));
-    // The picture of each part, and where it starts and ends in the old clip.
-    let mut pictures = vec![];
     let many = parts.len() > 1;
     let mut joints: Vec<Joint> = vec![];
+    // The start of each part in the old clip, and its first sound sample in the new one. At the end the length of the new clip.
     let mut range = vec![];
-    let mut now = 0.0;
+    let sample = |t: f64| (t * RATE as f64).round() as usize;
+    let (mut now, mut b) = (0.0, 0f64);
     for (old, end) in parts {
-        let (t, (a, real), b, test) = picture(&mut f, &v, (old - late, end - late), late, out, how, encode)?;
+        let mut t = v.clone();
+        let [a, real, end, test] = picture(&mut f, &mut t, (old - late, end - late), late, out, how, encode)?;
         // The pictures say how long a part is, and its sound follows them.
         let (old, test) = if many { (real + late, (test - (real - a)).max(0.0)) } else { (*old, test) };
-        let (a, len) = if many { (real, t.samples.iter().map(|s| s.len as u64).sum::<u64>() as f64 / t.scale as f64) } else { (a, b - a) };
+        let (a, len) = if many { (real, t.length() as f64 / t.scale as f64) } else { (a, end - a) };
+        if joints.is_empty() { tracks[video] = t } else { tracks[video].append(t) }
         joints.push(Joint { old, new: now, test });
-        range.push((a, len));
+        range.push((a, sample(now)));
+        b = b.max(a + len);
         now += len;
-        pictures.push(t);
     }
-    if pictures.is_empty() {
-        return Err(bad("no parts"));
-    }
-    tracks[video] = chain(pictures);
     if many {
         // Second 0 of the new clip is its first picture.
         tracks[video].zero = 0;
     }
     // From the start of the first part to the end of the last one.
-    let (a, b) = (range[0].0, range.iter().map(|r| r.0 + r.1).fold(0.0, f64::max));
-    let starts: Vec<usize> = (0..=range.len()).map(|i| (range[..i].iter().map(|r| r.1).sum::<f64>() * RATE as f64).round() as usize).collect();
+    let a = range.first().ok_or_else(damaged)?.0;
+    range.push((b, sample(now)));
     for t in tracks.iter_mut().filter(|t| !t.video && !t.foreign()) {
         // One more frame at the start: the decoder needs it to start clean.
-        let room = 1.5 * t.samples[0].len as f64 / t.scale as f64;
-        let keep: Vec<Sample> = t.samples.iter().filter(|s| t.time(s) > a - room && t.time(s) < b).copied().collect();
-        t.samples = keep;
+        t.keep(a - 1.5 * t.samples[0].len as f64 / t.scale as f64, b);
     }
-    tracks.retain(|t| !t.samples.is_empty());
     // Sound that cannot go into the new file as it is: Windows decodes the complete sound, and it becomes one track.
     let foreign = tracks.iter().any(|t| t.foreign());
-    if foreign {
-        let mut one = false;
-        tracks.retain(|t| t.video || !std::mem::replace(&mut one, true));
-    }
+    let mut one = false;
+    only(&mut tracks, &mut |t| !t.samples.is_empty() && (t.video || !foreign || !std::mem::replace(&mut one, true)));
     let mut steps = Steps(vec![]);
     let mut source = |t: &Track, level: f32| -> io::Result<Source> {
         if foreign {
             return Ok(Source { file: src.to_path_buf(), start: a + late, level });
         }
         // Windows has its own order of the tracks. A file with one track leaves no doubt.
-        // Windows also moves the sound in the wrong direction for an edit list. So this file starts with its first
-        // sample and has no list, and `start` is the place of `a` in it.
-        let start = ((a - (t.samples[0].dts as i64 - t.zero) as f64 / t.scale as f64) * RATE as f64).round() / RATE as f64;
         let mut t = t.clone();
-        t.zero = t.samples[0].dts as i64;
+        let start = t.alone(a).map_or(0.0, |s| (s * RATE as f64).round() / RATE as f64);
         let file = out.with_extension(format!("openclip-sound{}", steps.0.len()));
         steps.0.push(file.clone());
-        write(&mut f, &file, &ftyp, std::slice::from_ref(&t), 0.0, b - a + start)?;
+        write(&mut f, &file, &ftyp, &[t], 0.0, b - a + start)?;
         Ok(Source { file, start, level })
     };
     // A block of the new sound. A long recording has too much sound for the RAM.
     let total = if many { now } else { b - a };
     let read = |from: &[Source], x: f64, y: f64| -> io::Result<Vec<f32>> {
         let mut sum: Vec<f32> = vec![];
-        for s in from {
-            let v = if many {
-                let (x, y) = ((x * RATE as f64).round() as usize, (y * RATE as f64).round() as usize);
-                joined(&starts, x, y - x, &mut |k, x, y| {
-                    let at = s.start + range[k].0 - a;
-                    pcm(&s.file, at + x, at + y)
-                })?
-            } else {
-                pcm(&s.file, s.start + x, s.start + y)?
-            };
-            sum.resize(sum.len().max(v.len()), 0.0);
-            sum.iter_mut().zip(v).for_each(|(o, x)| *o += x * s.level);
+        for s in from.iter().filter(|s| s.level > 0.0) {
+            if !many {
+                add(&mut sum, &pcm(&s.file, s.start + x, s.start + y)?, s.level);
+                continue;
+            }
+            // The sound of the parts, one after the other.
+            let (x, y) = (sample(x), sample(y));
+            let mut all = vec![0f32; (y - x) * 2];
+            for (k, w) in range.windows(2).enumerate() {
+                let (from, to) = (w[0].1.max(x), w[1].1.min(y));
+                if from >= to {
+                    continue;
+                }
+                let at = |i: usize| s.start + w[0].0 - a + (i - w[0].1) as f64 / RATE as f64;
+                let v = pcm(&s.file, at(from), at(to))?;
+                for (i, s) in v.chunks_exact(2).take(to - from).enumerate() {
+                    let i = from + i;
+                    let up = if k > 0 { ((i - w[0].1) as f32 / FADE as f32).min(1.0) } else { 1.0 };
+                    let down = ((w[1].1 - i) as f32 / FADE as f32).min(1.0);
+                    let o = (i - x) * 2;
+                    all[o] = s[0] * up * down;
+                    all[o + 1] = s[1] * up * down;
+                }
+            }
+            add(&mut sum, &all, s.level);
         }
         Ok(sum)
     };
     // Second 0 of the new clip, in the times of the tracks.
     let start = if many { 0.0 } else { a };
+    let level = |t: &Track| t.part.map_or(1.0, |p| how.parts[p]);
     // Other levels for the parts: the mix is made again from them.
     let mut mix: Option<Vec<Source>> = None;
-    if tracks.iter().any(|t| t.part.map_or(false, |p| how.parts[p] != 1.0)) {
-        mix = Some(tracks.iter().filter_map(|t| t.part.map(|p| (t, how.parts[p]))).filter(|x| x.1 > 0.0).map(|(t, l)| source(t, l)).collect::<io::Result<_>>()?);
+    if tracks.iter().any(|t| level(t) != 1.0) {
+        let mut m = vec![];
+        for t in tracks.iter().filter(|t| t.part.is_some() && level(t) > 0.0) {
+            m.push(source(t, level(t))?);
+        }
+        mix = Some(m);
     }
     // Another program wrote several tracks, and only one can stay: it gets the complete sound.
-    if how.only_mix && tracks.iter().filter(|t| !t.video && t.part.is_none()).count() > 1 {
-        let all = tracks.iter().filter(|t| !t.video && t.part.is_none()).map(|t| source(t, 1.0)).collect::<io::Result<Vec<_>>>()?;
+    let other = |t: &&Track| !t.video && t.part.is_none();
+    if how.only_mix && tracks.iter().filter(other).count() > 1 {
+        let mut all = vec![];
+        for t in tracks.iter().filter(other) {
+            all.push(source(t, 1.0)?);
+        }
         let mut same = Overlap::new(all.len());
         let mut at = 0.0;
         while at < total {
             let to = (at + 30.0).min(total);
-            same.add(&all.iter().map(|s| read(std::slice::from_ref(s), at, to)).collect::<io::Result<Vec<_>>>()?);
+            let mut v = vec![];
+            for s in &all {
+                v.push(read(std::slice::from_ref(s), at, to)?);
+            }
+            same.add(&v);
             at = to;
         }
         let need = same.needed();
         if need.len() > 1 {
-            mix = Some(all.into_iter().enumerate().filter(|x| need.contains(&x.0)).map(|x| x.1).collect());
+            for (i, s) in all.iter_mut().enumerate() {
+                s.level = need.contains(&i) as u32 as f32;
+            }
+            mix = Some(all);
         }
         let mut nr = 0;
-        tracks.retain(|t| t.video || t.part.is_some() || { nr += 1; nr - 1 == need[0] });
+        only(&mut tracks, &mut |t| !other(&t) || { nr += 1; nr - 1 == need[0] });
     }
-    tracks.retain(|t| t.part.map_or(true, |p| how.parts[p] > 0.0 && !how.only_mix));
     // One part alone is the same as the mix.
-    if tracks.iter().filter(|t| t.part.is_some()).count() < 2 {
-        tracks.retain(|t| t.part.is_none());
-    }
+    let stay = |t: &Track| t.part.is_none() || level(t) > 0.0 && !how.only_mix;
+    let alone = tracks.iter().filter(|t| t.part.is_some() && stay(t)).count() < 2;
+    only(&mut tracks, &mut |t| stay(t) && !(alone && t.part.is_some()));
     for t in tracks.iter_mut().filter(|t| !t.video) {
-        let gain = how.gain * t.part.map_or(1.0, |p| how.parts[p]);
+        let gain = how.gain * level(t);
+        let new;
         // Only the mix of OpenClip is made again. It is the only track that is not a part.
-        let from = match (&mix, t.part) {
-            (Some(m), None) => m.clone(),
+        let from: &[Source] = match (&mix, t.part) {
+            (Some(m), None) => m,
             // Frames of sound do not end where a part ends, so the sound of several parts is encoded again.
-            _ if gain != 1.0 || how.bitrate > 0 || foreign || many => vec![source(t, 1.0)?],
+            _ if gain != 1.0 || how.bitrate > 0 || foreign || many => {
+                new = [source(t, 1.0)?];
+                &new
+            }
             _ => continue,
         };
-        own_sound(t, &mut |x, y| read(&from, x, y), total, gain, start, how.bitrate)?;
+        own_sound(t, &mut |x, y| read(from, x, y), total, gain, start, how.bitrate)?;
     }
     if how.no_video {
-        tracks.retain(|t| !t.video);
+        only(&mut tracks, &mut |t| !t.video);
         if tracks.is_empty() {
-            return Err(bad("no sound"));
+            return Err(damaged());
         }
     }
     // Windows reads an edit list that starts inside of the sound in the wrong direction: the sound comes late.
     // So the sound starts with the first complete frame, and up to 21 ms before it are silent.
     for t in tracks.iter_mut().filter(|t| !t.video && t.own.is_empty()) {
-        let from = (a * t.scale as f64).round() as i64 + t.zero;
-        let keep: Vec<Sample> = t.samples.iter().filter(|s| s.dts as i64 >= from).copied().collect();
-        if !keep.is_empty() {
-            t.samples = keep;
+        let from = ((a * t.scale as f64).round() - 0.5) / t.scale as f64;
+        if t.samples.iter().any(|s| t.time(s) > from) {
+            t.keep(from, f64::MAX);
         }
     }
     write(&mut f, out, &ftyp, &tracks, start, start + total)?;
     Ok(joints)
 }
 
+impl Track {
+    /// Get a sound track ready for its own file. Returns the place of second `a` in that file.
+    /// Windows moves the sound in the wrong direction for an edit list. So the file starts with the first sample
+    /// and has no list.
+    fn alone(&mut self, a: f64) -> Option<f64> {
+        let first = self.samples.first()?.dts as i64;
+        let start = a - (first - self.zero) as f64 / self.scale as f64;
+        self.zero = first;
+        Some(start)
+    }
+}
+
 /// One file from the picture of `video` and the first sound track of `sound`.
 pub fn join(video: &Path, sound: Option<&Path>, out: &Path) -> io::Result<()> {
-    let mut f = File::open(video)?;
-    let (ftyp, mut tracks) = index(&mut f)?;
-    tracks.retain(|t| t.video);
-    let v = tracks.first().ok_or(bad("no video"))?;
+    let (mut f, ftyp, mut tracks) = open(video)?;
+    only(&mut tracks, &mut |t| t.video);
+    let v = tracks.first().ok_or_else(damaged)?;
     let end = v.samples.iter().map(|s| v.time(s) + s.len as f64 / v.scale as f64).fold(0.0, f64::max);
     if let Some(p) = sound {
-        let mut s = File::open(p)?;
-        if let Some(mut t) = index(&mut s)?.1.into_iter().find(|t| !t.video) {
-            let mut data = vec![];
+        let (mut s, _, list) = open(p)?;
+        if let Some(mut t) = list.into_iter().find(|t| !t.video) {
             for x in &mut t.samples {
-                s.seek(SeekFrom::Start(x.at))?;
-                x.at = data.len() as u64 | OWN;
-                let n = data.len() + x.size as usize;
-                data.resize(n, 0);
-                s.read_exact(&mut data[n - x.size as usize..])?;
+                let at = t.own.len() as u64;
+                load(&mut s, x.at, x.size as u64, &mut t.own)?;
+                x.at = at | OWN;
             }
-            t.samples.retain(|x| (x.dts as i64 - t.zero) as f64 / (t.scale as f64) < end);
-            t.own = data;
+            t.keep(f64::MIN, end);
             tracks.push(t);
         }
     }
-    tracks.retain(|t| !t.samples.is_empty());
+    only(&mut tracks, &mut |t| !t.samples.is_empty());
     write(&mut f, out, &ftyp, &tracks, 0.0, end)
 }
 
 /// Is this true for a picture track of the file?
-fn any_picture(src: &Path, f: impl Fn(&Track) -> bool) -> bool {
-    File::open(src).and_then(|mut x| index(&mut x)).map_or(false, |x| x.1.iter().any(|t| t.video && f(t)))
+fn any_picture(src: &Path, f: &dyn Fn(&Track) -> bool) -> bool {
+    open(src).map_or(false, |x| x.2.iter().any(|t| t.video && f(t)))
 }
 
 /// OpenClip wrote this file: its picture track has that name.
 pub fn is_ours(src: &Path) -> bool {
-    any_picture(src, |t| t.hdlr.windows(9).any(|w| w == b"OpenClip\0"))
+    any_picture(src, &|t| t.hdlr.windows(9).any(|w| w == b"OpenClip\0"))
 }
 
 /// Are there pictures in the file that no player shows? See the top of this file. `start`: only those before the first
 /// one that the player shows. After the end there can be up to three.
 pub fn hides(src: &Path, start: bool) -> bool {
     let most = if start { 1 } else { usize::MAX };
-    any_picture(src, |t| t.samples.iter().take(most).any(|s| (s.len as f64 / t.scale as f64) < 0.0005))
+    any_picture(src, &|t| t.samples.iter().take(most).any(|s| (s.len as f64 / t.scale as f64) < 0.0005))
 }
 
 /// Is the picture H.264?
 pub fn is_h264(src: &Path) -> bool {
-    any_picture(src, |t| t.stsd.get(20..24) == Some(b"avc1"))
+    any_picture(src, &Track::h264)
 }
 
 /// Replace the sound of a track by newly encoded sound that starts at second `from`.
 /// `read(x, y)` gives the sound between these seconds, and `len` is the length of all of it.
 fn own_sound(t: &mut Track, read: &mut dyn FnMut(f64, f64) -> io::Result<Vec<f32>>, len: f64, gain: f32, from: f64, bitrate: u32) -> io::Result<()> {
     let bitrate = if bitrate > 0 { bitrate } else { crate::audio::AAC_BITRATE };
-    let fail = |e: windows::core::Error| bad(&e.message());
-    let mut aac = Aac::new(bitrate).map_err(fail)?;
-    let mut data = vec![];
-    let mut sizes = vec![];
+    let mut aac = Aac::new(bitrate)?;
+    let (own, samples) = (&mut t.own, &mut t.samples);
+    samples.clear();
     let mut put = |f: &[u8]| {
-        sizes.push(f.len() as u32);
-        data.extend_from_slice(f);
+        samples.push(Sample { at: own.len() as u64 | OWN, size: f.len() as u32, dts: samples.len() as u64 * FRAME as u64, len: FRAME as u32, shift: 0, key: true, sets: false });
+        own.extend_from_slice(f);
     };
-    let n = FRAME as usize * 2;
-    let mut block = vec![0i16; n];
+    const N: usize = FRAME as usize * 2;
+    let mut block = [0i16; N];
     // About 30 s at a time.
     const MANY: usize = 1400;
-    let count = ((len * RATE as f64) as usize * 2).div_ceil(n);
+    let count = ((len * RATE as f64) as usize * 2).div_ceil(N);
     let mut pcm = vec![];
     // Two more blocks: the encoder gives its last frames only after new input.
     for i in 0..count + 2 {
@@ -1093,168 +1122,132 @@ fn own_sound(t: &mut Track, read: &mut dyn FnMut(f64, f64) -> io::Result<Vec<f32
             pcm = if i < count { read(at(i), at(i + MANY))? } else { vec![] };
         }
         block.fill(0);
-        for (o, x) in block.iter_mut().zip(pcm.get(i % MANY * n..).unwrap_or(&[])) {
+        for (o, x) in block.iter_mut().zip(pcm.get(i % MANY * N..).unwrap_or(&[])) {
             *o = (louder(*x, gain) * 32767.0) as i16;
         }
-        aac.encode(&block, &mut put).map_err(fail)?;
+        aac.encode(&block, &mut put)?;
     }
-    let mut at = 0;
-    t.samples = sizes.iter().enumerate().map(|(i, s)| {
-        at += *s as u64;
-        Sample { at: (at - *s as u64) | OWN, size: *s, dts: i as u64 * FRAME as u64, len: FRAME as u32, shift: 0, key: true, sets: false }
-    }).collect();
-    t.samples.truncate(count + 1);
+    samples.truncate(count + 1);
     t.scale = RATE as u32;
     t.zero = crate::audio::AAC_DELAY - (from * RATE as f64) as i64;
-    t.stsd.clear();
-    mp4a(&mut t.stsd, bitrate);
-    t.own = data;
+    t.stsd = mp4::mp4a(bitrate);
     Ok(())
-}
-
-/// Samples of one track that lie together in the new file.
-struct Part {
-    track: usize,
-    first: usize,
-    count: usize,
-    at: u64,
 }
 
 /// The time scale of the clip: fine enough for the edit lists.
 const MOVIE: u32 = 48000;
 
+/// What the index of the new file tells about the samples of one track, see `mp4::Trak`.
+#[derive(Default)]
+struct Tables {
+    lengths: Vec<(u32, u32)>,
+    shifts: Vec<(u32, u32)>,
+    keys: Vec<u32>,
+    data: mp4::Track,
+}
+
 fn write(f: &mut File, out: &Path, ftyp: &[u8], tracks: &[Track], a: f64, b: f64) -> io::Result<()> {
-    // The tracks alternate in parts of about 0.5 s.
-    let mut parts: Vec<Part> = vec![];
+    let mut tables = vec![];
+    let mut end = a;
+    for t in tracks {
+        end = end.min(t.time(&t.samples[0]));
+        let mut x = Tables::default();
+        for (i, s) in (1..).zip(&t.samples) {
+            add_run(&mut x.lengths, s.len);
+            add_run(&mut x.shifts, s.shift as u32);
+            if s.key {
+                x.keys.push(i);
+            }
+            x.data.sizes.push(s.size);
+        }
+        tables.push(x);
+    }
+    // The tracks alternate in parts of about 0.5 s: the track, and its first and last sample.
+    let mut parts: Vec<(usize, usize, usize)> = vec![];
     let mut next = vec![0usize; tracks.len()];
-    let mut end = a.min(tracks.iter().map(|t| t.time(&t.samples[0])).fold(f64::MAX, f64::min)) + 0.5;
-    while next.iter().zip(tracks).any(|(n, t)| *n < t.samples.len()) {
+    let (mut data, mut more) = (0u64, true);
+    while more {
+        end += 0.5;
+        more = false;
         for (i, t) in tracks.iter().enumerate() {
-            let first = next[i];
-            while next[i] < t.samples.len() && (t.samples[next[i]].dts as i64 - t.zero) as f64 / t.scale as f64 <= end {
+            let (first, at) = (next[i], data);
+            while let Some(s) = t.samples.get(next[i]).filter(|s| (s.dts as i64 - t.zero) as f64 / t.scale as f64 <= end) {
+                data += s.size as u64;
                 next[i] += 1;
             }
             if next[i] > first {
-                parts.push(Part { track: i, first, count: next[i] - first, at: 0 });
+                parts.push((i, first, next[i]));
+                tables[i].data.runs.push((at, (next[i] - first) as u32));
             }
+            more |= next[i] < t.samples.len();
         }
-        end += 0.5;
     }
-    let data: u64 = tracks.iter().flat_map(|t| &t.samples).map(|s| s.size as u64).sum();
-    let mut head = ftyp.to_vec();
     let long = data > 0xf000_0000;
-    // The size of the index does not depend on the places in it.
-    let start = (head.len() + moov(tracks, &parts, a, b, long).len() + if long { 16 } else { 8 }) as u64;
-    let mut at = start;
-    for p in &mut parts {
-        p.at = at;
-        at += tracks[p.track].samples[p.first..p.first + p.count].iter().map(|s| s.size as u64).sum::<u64>();
-    }
-    head.extend(moov(tracks, &parts, a, b, long));
-    if long {
-        u32b(&mut head, 1);
-        head.extend_from_slice(b"mdat");
-        head.extend_from_slice(&(data + 16).to_be_bytes());
-    } else {
-        u32b(&mut head, data as u32 + 8);
-        head.extend_from_slice(b"mdat");
-    }
-    let mut w = BufWriter::with_capacity(1 << 20, File::create(out)?);
-    w.write_all(&head)?;
-    let mut buf = vec![];
-    for p in &parts {
-        let t = &tracks[p.track];
-        let s = &t.samples[p.first..p.first + p.count];
-        let mut i = 0;
-        while i < s.len() {
-            // Read what lies together in one step.
-            let (from, mut n) = (s[i].at, s[i].size as u64);
-            if s[i].sets {
-                w.write_all(&t.sets)?;
-                n -= t.sets.len() as u64;
-            }
-            i += 1;
-            while i < s.len() && !s[i].sets && s[i].at == from + n && n < 1 << 26 {
-                n += s[i].size as u64;
-                i += 1;
-            }
-            if from & OWN != 0 {
-                let from = (from ^ OWN) as usize;
-                w.write_all(&t.own[from..from + n as usize])?;
-            } else {
-                buf.resize(n as usize, 0);
-                f.seek(SeekFrom::Start(from))?;
-                f.read_exact(&mut buf)?;
-                w.write_all(&buf)?;
-            }
-        }
-    }
-    w.flush()?;
-    w.get_ref().sync_all()
-}
-
-/// Equal values one after the other, as (count, value).
-fn runs(v: impl Iterator<Item = u32>) -> Vec<(u32, u32)> {
-    let mut r = vec![];
-    v.for_each(|x| add_run(&mut r, x));
-    r
-}
-
-fn moov(tracks: &[Track], parts: &[Part], a: f64, b: f64, long: bool) -> Vec<u8> {
     let len = ((b - a) * MOVIE as f64) as u32;
-    let mut m = vec![];
-    bx(&mut m, b"moov", |m| {
-        mvhd(m, MOVIE, len, tracks.len() as u32 + 1);
-        for (i, t) in tracks.iter().enumerate() {
-            let s = &t.samples;
-            let first = s[0].dts;
+    let index = |tables: &[Tables]| {
+        let mut list = vec![];
+        for (t, x) in tracks.iter().zip(tables) {
+            let first = t.samples[0].dts;
             // Seconds from the start of the cut to the first sound of this track: silence.
             let place = (a * t.scale as f64).round() as i64 + t.zero - first as i64;
             let gap = if place < 0 { ((-place) as f64 * MOVIE as f64 / t.scale as f64) as u32 } else { 0 };
-            let total = s.last().unwrap().dts + s.last().unwrap().len as u64 - first;
-            bx(m, b"trak", |m| {
-                bx(m, b"tkhd", |m| {
-                    // A part is off, but not when it is alone in the file.
-                    u32b(m, if t.part.is_some() && tracks.len() > 1 { 2 } else { 3 });
-                    zeros(m, 8);
-                    u32b(m, i as u32 + 1);
-                    u32b(m, 0);
-                    u32b(m, len);
-                    zeros(m, 10);
-                    u16b(m, !t.video as u16);
-                    u16b(m, if t.video { 0 } else { 0x0100 });
-                    u16b(m, 0);
-                    t.tkhd_matrix.iter().for_each(|x| u32b(m, *x));
-                    u32b(m, t.size.0);
-                    u32b(m, t.size.1);
-                });
-                if !t.video {
-                    edts(m, gap, len.saturating_sub(gap), place.max(0) as u32);
-                }
-                bx(m, b"mdia", |m| {
-                    mdhd(m, t.scale, total as u32);
-                    m.extend_from_slice(&t.hdlr);
-                    bx(m, b"minf", |m| {
-                        m.extend_from_slice(&t.head);
-                        mp4::dinf(m);
-                        bx(m, b"stbl", |m| {
-                            m.extend_from_slice(&t.stsd);
-                            table(m, b"stts", 0, &runs(s.iter().map(|x| x.len)));
-                            if s.iter().any(|x| x.shift != 0) {
-                                table(m, b"ctts", s.iter().any(|x| x.shift < 0) as u32, &runs(s.iter().map(|x| x.shift as u32)));
-                            }
-                            if s.iter().any(|x| !x.key) {
-                                stss(m, &(1..).zip(s).filter(|x| x.1.key).map(|x| x.0).collect::<Vec<_>>());
-                            }
-                            let places = parts.iter().filter(|p| p.track == i).map(|p| (p.at, p.count as u32)).collect();
-                            mp4::Track { sizes: s.iter().map(|x| x.size).collect(), runs: places }.tables(m, long);
-                        });
-                    });
-                });
+            list.push(Trak {
+                // A part is off, but not when it is alone in the file.
+                on: t.part.is_none() || tracks.len() == 1,
+                id: list.len() as u32 + 1,
+                len,
+                edit: (!t.video).then(|| (gap, len.saturating_sub(gap), place.max(0) as u32)),
+                place: &t.place,
+                scale: t.scale,
+                total: (t.length() - first) as u32,
+                hdlr: &t.hdlr,
+                head: &t.head,
+                stsd: &t.stsd,
+                lengths: &x.lengths,
+                shifts: &x.shifts,
+                keys: (x.keys.len() < t.samples.len()).then_some(&x.keys),
+                data: &x.data,
             });
         }
-    });
-    m
+        mp4::index(MOVIE, len, &list, long)
+    };
+    let mut buf = ftyp.to_vec();
+    // The size of the index does not depend on the places in it.
+    let start = (buf.len() + index(&tables).len() + if long { 16 } else { 8 }) as u64;
+    tables.iter_mut().flat_map(|x| &mut x.data.runs).for_each(|r| r.0 += start);
+    buf.extend(index(&tables));
+    mp4::mdat(&mut buf, data, long);
+
+    let mut w = File::create(out)?;
+    for (i, first, last) in parts {
+        let t = &tracks[i];
+        let mut s = &t.samples[first..last];
+        while let Some((x, rest)) = s.split_first() {
+            s = rest;
+            // Read what lies together in one step.
+            let (from, mut n) = (x.at, x.size as u64);
+            if x.sets {
+                buf.extend_from_slice(&t.sets);
+                n -= t.sets.len() as u64;
+            }
+            while let Some(x) = s.first().filter(|x| !x.sets && x.at == from + n && n < 1 << 26) {
+                n += x.size as u64;
+                s = &s[1..];
+            }
+            if from & OWN != 0 {
+                let from = (from ^ OWN) as usize;
+                buf.extend_from_slice(&t.own[from..from + n as usize]);
+            } else {
+                load(f, from, n, &mut buf)?;
+            }
+            if buf.len() > 1 << 20 {
+                w.write_all(&buf)?;
+                buf.clear();
+            }
+        }
+    }
+    w.write_all(&buf)?;
+    w.sync_all()
 }
 
 /// The samples of the picture and of the mix, for tests: data, keyframe, frame number. And the box with the headers.
@@ -1281,6 +1274,10 @@ pub mod tests {
     use super::*;
     use crate::audio::{Coder, AAC_BITRATE, PARTS};
     use crate::mp4::{self, AudioInfo, Frame, VideoInfo};
+
+    fn size(t: &Track) -> (u32, u32) {
+        (uint(&t.place[36..38]) as u32, uint(&t.place[40..42]) as u32)
+    }
 
     /// A tone for each part of the sound.
     pub const TONES: [f32; 3] = [440.0, 1000.0, 3000.0];
@@ -1324,7 +1321,7 @@ pub mod tests {
             }
             AudioInfo { frames, lead_ms: 0, bitrate: AAC_BITRATE, name: if t == 0 { "OpenClip" } else { PARTS[t - 1] } }
         }).collect();
-        mp4::write(out, &VideoInfo { width: v.size.0 >> 16, height: v.size.1 >> 16, fps, sps, pps, pps2: None }, &frames, &sound).unwrap();
+        mp4::write(out, &VideoInfo { width: size(v).0, height: size(v).1, fps, sps, pps, pps2: None }, &frames, &sound).unwrap();
         len
     }
 
@@ -1415,7 +1412,7 @@ pub mod tests {
             assert_eq!(data, 200 * size as u64 + 150 * 9);
             let end = head.len() as u64 + data;
             let moov = need(&head, b"moov").unwrap();
-            let mut all: Vec<(u64, u64)> = boxes(moov).iter().filter(|b| b.0 == *b"trak").flat_map(|t| track(t.2, 1000, end).unwrap().unwrap().samples).map(|s| (s.at, s.at + s.size as u64)).collect();
+            let mut all: Vec<(u64, u64)> = { let mut d = moov; std::iter::from_fn(move || next_box(&mut d)) }.filter(|b| b.0 == *b"trak").flat_map(|t| { let mut v = vec![]; track(t.2, 1000, end, &mut v).unwrap(); v.remove(0).samples }).map(|s| (s.at, s.at + s.size as u64)).collect();
             all.sort();
             assert!(all.len() == 350 && all[0].0 == head.len() as u64 && all[349].1 == end && all.windows(2).all(|w| w[0].1 == w[1].0));
             // The box with the data tells its length in one of two ways.
@@ -1480,7 +1477,7 @@ pub mod tests {
     fn b_frames_keep_their_time() {
         let show = [0, 3, 1, 2, 6, 4, 5];
         let samples = show.iter().enumerate().map(|(i, s)| Sample { at: 0, size: 1, dts: i as u64 * 1000, len: 1000, shift: (s + 2 - i as i32) * 1000, key: i == 0, sets: false }).collect();
-        let mut t = Track { video: true, part: None, scale: 60000, size: (0, 0), hdlr: vec![], head: vec![], stsd: vec![], tkhd_matrix: MATRIX, samples, zero: 2000, own: vec![], sets: vec![] };
+        let mut t = Track { video: true, part: None, scale: 60000, place: [0; 44], hdlr: vec![], head: vec![], stsd: vec![], samples, zero: 2000, own: vec![], sets: vec![] };
         // From picture 2 to the end of picture 5. Two early pictures, one late picture, one tick each.
         t.hide_outside(2.0 / 60.0, 6.0 / 60.0);
         let at: Vec<i64> = t.samples.iter().map(|s| s.dts as i64 + s.shift as i64).collect();

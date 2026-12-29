@@ -105,7 +105,14 @@ pub fn zeros(o: &mut Vec<u8>, n: usize) {
     o.resize(o.len() + n, 0);
 }
 
-pub const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
+/// The picture as it is: not turned, not moved.
+pub const MATRIX: [u8; 36] = *b"\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x40\0\0\0";
+
+/// The first box of a file.
+pub const FTYP: &[u8] = b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41";
+/// The boxes `vmhd` and `smhd`.
+pub const PICTURE: &[u8] = b"\0\0\0\x14vmhd\0\0\0\x01\0\0\0\0\0\0\0\0";
+pub const SOUND: &[u8] = b"\0\0\0\x10smhd\0\0\0\0\0\0\0\0";
 
 pub struct VideoInfo<'a> {
     pub width: u32,
@@ -225,7 +232,7 @@ pub fn add_run(r: &mut Vec<(u32, u32)>, x: u32) {
 }
 
 /// A table of `add_run`.
-pub fn table(m: &mut Vec<u8>, name: &[u8; 4], version: u32, r: &[(u32, u32)]) {
+fn table(m: &mut Vec<u8>, name: &[u8; 4], version: u32, r: &[(u32, u32)]) {
     bx(m, name, |m| {
         u32b(m, version << 24);
         u32b(m, r.len() as u32);
@@ -236,32 +243,22 @@ pub fn table(m: &mut Vec<u8>, name: &[u8; 4], version: u32, r: &[(u32, u32)]) {
     });
 }
 
-/// The numbers of the keyframes, from 1.
-pub fn stss(m: &mut Vec<u8>, keys: &[u32]) {
-    bx(m, b"stss", |m| {
-        u32b(m, 0);
-        u32b(m, keys.len() as u32);
-        keys.iter().for_each(|k| u32b(m, *k));
-    });
-}
-
 /// `scale` units are one second. `len` is the length of the movie, `next` a free track number.
-pub fn mvhd(m: &mut Vec<u8>, scale: u32, len: u32, next: u32) {
+fn mvhd(m: &mut Vec<u8>, scale: u32, len: u32, next: u32) {
     bx(m, b"mvhd", |m| {
         zeros(m, 12);
         u32b(m, scale);
         u32b(m, len);
-        u32b(m, 0x10000); // rate 1.0
-        u16b(m, 0x0100); // volume 1.0
+        m.extend_from_slice(&[0, 1, 0, 0, 1, 0]); // rate 1.0, volume 1.0
         zeros(m, 10);
-        MATRIX.iter().for_each(|x| u32b(m, *x));
+        m.extend_from_slice(&MATRIX);
         zeros(m, 24);
         u32b(m, next);
     });
 }
 
 /// The edit list tells the player the exact start of the sound: silence for `gap`, then `play` from the place `from`.
-pub fn edts(m: &mut Vec<u8>, gap: u32, play: u32, from: u32) {
+fn edts(m: &mut Vec<u8>, gap: u32, play: u32, from: u32) {
     bx(m, b"edts", |m| {
         bx(m, b"elst", |m| {
             u32b(m, 0);
@@ -278,118 +275,173 @@ pub fn edts(m: &mut Vec<u8>, gap: u32, play: u32, from: u32) {
     });
 }
 
-pub fn dinf(m: &mut Vec<u8>) {
-    bx(m, b"dinf", |m| {
-        bx(m, b"dref", |m| {
-            u32b(m, 0);
-            u32b(m, 1);
-            bx(m, b"url ", |m| u32b(m, 1));
-        });
-    });
+/// The end of the box `tkhd`: matrix and size.
+pub fn place(w: u32, h: u32) -> [u8; 44] {
+    let mut p = [0; 44];
+    p[..36].copy_from_slice(&MATRIX);
+    p[36..38].copy_from_slice(&(w as u16).to_be_bytes());
+    p[40..42].copy_from_slice(&(h as u16).to_be_bytes());
+    p
 }
 
-fn tkhd(m: &mut Vec<u8>, id: u32, group: u16, duration_ms: u32, volume: u16, width: u32, height: u32) {
-    bx(m, b"tkhd", |m| {
-        // In the movie. Only the picture and the mix are on: players must not play the parts too.
-        u32b(m, if id <= 2 { 3 } else { 2 });
-        u32b(m, 0);
-        u32b(m, 0);
-        u32b(m, id);
-        u32b(m, 0);
-        u32b(m, duration_ms);
-        zeros(m, 8);
-        u16b(m, 0);
-        u16b(m, group);
-        u16b(m, volume);
-        u16b(m, 0);
-        for x in MATRIX {
-            u32b(m, x);
+/// One track of the index.
+pub struct Trak<'a> {
+    /// Players play only the tracks that are on.
+    pub on: bool,
+    /// Its number, from 1.
+    pub id: u32,
+    /// Its length in the movie.
+    pub len: u32,
+    /// Only sound has it, see `edts`.
+    pub edit: Option<(u32, u32, u32)>,
+    pub place: &'a [u8],
+    /// The time scale, and the length in it.
+    pub scale: u32,
+    pub total: u32,
+    /// Complete boxes.
+    pub hdlr: &'a [u8],
+    pub head: &'a [u8],
+    pub stsd: &'a [u8],
+    /// The length of the samples, see `add_run`.
+    pub lengths: &'a [(u32, u32)],
+    /// Display time minus decode time, the same way.
+    pub shifts: &'a [(u32, u32)],
+    /// The numbers of the keyframes, from 1. None: each sample is one.
+    pub keys: Option<&'a [u32]>,
+    pub data: &'a Track,
+}
+
+/// The index of a file. `scale` units are one second, and `len` is the length of the movie.
+/// `long` = places with 64 bits in any case.
+pub fn index(scale: u32, len: u32, tracks: &[Trak], long: bool) -> Vec<u8> {
+    let mut m = vec![];
+    bx(&mut m, b"moov", |m| {
+        mvhd(m, scale, len, tracks.len() as u32 + 1);
+        for t in tracks {
+            bx(m, b"trak", |m| {
+                bx(m, b"tkhd", |m| {
+                    u32b(m, if t.on { 3 } else { 2 });
+                    zeros(m, 8);
+                    u32b(m, t.id);
+                    u32b(m, 0);
+                    u32b(m, t.len);
+                    zeros(m, 10);
+                    // Tracks of one group replace each other. Sound has the volume 1.0.
+                    m.extend_from_slice(if t.edit.is_some() { &[0, 1, 1, 0, 0, 0] } else { &[0; 6] });
+                    m.extend_from_slice(t.place);
+                });
+                if let Some((gap, play, from)) = t.edit {
+                    edts(m, gap, play, from);
+                }
+                bx(m, b"mdia", |m| {
+                    bx(m, b"mdhd", |m| {
+                        zeros(m, 12);
+                        u32b(m, t.scale);
+                        u32b(m, t.total);
+                        u32b(m, 0x55c4_0000); // language: undetermined
+                    });
+                    m.extend_from_slice(t.hdlr);
+                    bx(m, b"minf", |m| {
+                        m.extend_from_slice(t.head);
+                        // The data is in the same file.
+                        m.extend_from_slice(b"\0\0\0\x24dinf\0\0\0\x1cdref\0\0\0\0\0\0\0\x01\0\0\0\x0curl \0\0\0\x01");
+                        bx(m, b"stbl", |m| {
+                            m.extend_from_slice(t.stsd);
+                            table(m, b"stts", 0, t.lengths);
+                            if t.shifts.iter().any(|x| x.1 != 0) {
+                                table(m, b"ctts", t.shifts.iter().any(|x| (x.1 as i32) < 0) as u32, t.shifts);
+                            }
+                            if let Some(keys) = t.keys {
+                                bx(m, b"stss", |m| {
+                                    u32b(m, 0);
+                                    u32b(m, keys.len() as u32);
+                                    keys.iter().for_each(|k| u32b(m, *k));
+                                });
+                            }
+                            t.data.tables(m, long);
+                        });
+                    });
+                });
+            });
         }
-        u32b(m, width << 16);
-        u32b(m, height << 16);
     });
+    m
 }
 
-pub fn mdhd(m: &mut Vec<u8>, timescale: u32, duration: u32) {
-    bx(m, b"mdhd", |m| {
-        zeros(m, 12);
-        u32b(m, timescale);
-        u32b(m, duration);
-        u16b(m, 0x55c4); // language: undetermined
-        u16b(m, 0);
-    });
-}
-
-fn hdlr(m: &mut Vec<u8>, kind: &[u8; 4], name: &str) {
-    bx(m, b"hdlr", |m| {
-        u32b(m, 0);
-        u32b(m, 0);
+/// The box that tells what is in a track, `vide` or `soun`.
+pub fn hdlr(kind: &[u8; 4], name: &str) -> Vec<u8> {
+    let mut m = vec![];
+    bx(&mut m, b"hdlr", |m| {
+        zeros(m, 8);
         m.extend_from_slice(kind);
         zeros(m, 12);
         m.extend_from_slice(name.as_bytes());
         m.push(0);
     });
+    m
 }
 
-/// The header of a sound track: AAC-LC, 48 kHz, stereo.
-pub fn mp4a(m: &mut Vec<u8>, bitrate: u32) {
-    bx(m, b"stsd", |m| {
-        u32b(m, 0);
-        u32b(m, 1);
-        bx(m, b"mp4a", |m| {
-            zeros(m, 6);
-            u16b(m, 1); // data reference index
-            zeros(m, 8);
-            u16b(m, 2); // channels
-            u16b(m, 16);
-            u32b(m, 0);
-            u32b(m, A_RATE << 16);
-            bx(m, b"esds", |m| {
-                u32b(m, 0);
-                m.extend_from_slice(&[0x03, 25, 0, 0, 0]); // ES descriptor
-                m.extend_from_slice(&[0x04, 17, 0x40, 0x15, 0, 0, 0]); // AAC, audio stream
-                u32b(m, bitrate);
-                u32b(m, bitrate);
-                m.extend_from_slice(&[0x05, 2, 0x11, 0x90]); // AAC-LC, 48 kHz, stereo
-                m.extend_from_slice(&[0x06, 1, 0x02]);
-            });
+/// The box with the format of a track: its name, the fixed part, and the box with the parameters of the decoder.
+fn stsd(name: &[u8; 4], fixed: &[u8], config: &[u8; 4], f: &mut dyn FnMut(&mut Vec<u8>)) -> Vec<u8> {
+    let mut m = vec![];
+    bx(&mut m, b"stsd", |m| {
+        m.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        bx(m, name, |m| {
+            m.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]); // data reference index
+            m.extend_from_slice(fixed);
+            bx(m, config, f);
         });
     });
+    m
 }
 
-/// The header of the video track: H.264.
-fn avc1(m: &mut Vec<u8>, v: &VideoInfo) {
-    bx(m, b"avc1", |m| {
-        zeros(m, 6);
-        u16b(m, 1); // data reference index
-        zeros(m, 16);
-        u16b(m, v.width as u16);
-        u16b(m, v.height as u16);
-        u32b(m, 0x0048_0000); // 72 dpi
-        u32b(m, 0x0048_0000);
-        u32b(m, 0);
-        u16b(m, 1); // frames per sample
-        zeros(m, 32); // compressor name
-        u16b(m, 0x0018);
-        u16b(m, 0xffff);
-        bx(m, b"avcC", |m| {
-            m.push(1);
-            m.push(v.sps[1]);
-            m.push(v.sps[2]);
-            m.push(v.sps[3]);
-            m.push(0xff); // 4-byte NAL lengths
-            m.push(0xe1); // 1 SPS
-            u16b(m, v.sps.len() as u16);
-            m.extend_from_slice(v.sps);
-            m.push(if v.pps2.is_some() { 2 } else { 1 });
-            u16b(m, v.pps.len() as u16);
-            m.extend_from_slice(v.pps);
-            if let Some(p) = v.pps2 {
-                u16b(m, p.len() as u16);
-                m.extend_from_slice(p);
-            }
-        });
-    });
+/// The format of a picture track: H.264, or another one that looks the same.
+pub fn picture(name: &[u8; 4], w: u32, h: u32, config: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut b = [0; 70];
+    b[16..18].copy_from_slice(&(w as u16).to_be_bytes());
+    b[18..20].copy_from_slice(&(h as u16).to_be_bytes());
+    (b[21], b[25]) = (72, 72); // dpi
+    b[33] = 1; // frames per sample
+    b[66..].copy_from_slice(&[0, 24, 255, 255]);
+    stsd(name, &b, config, &mut |m| m.extend_from_slice(data))
+}
+
+/// The format of an AAC track. `data` = the parameters of the decoder.
+pub fn aac(rate: u32, channels: u8, bitrate: u32, data: &[u8]) -> Vec<u8> {
+    let mut b = [0; 20];
+    (b[9], b[11]) = (channels, 16);
+    b[16..18].copy_from_slice(&(rate as u16).to_be_bytes());
+    let n = data.len() as u8;
+    stsd(b"mp4a", &b, b"esds", &mut |m| {
+        // ES descriptor. In it: AAC, audio stream.
+        m.extend_from_slice(&[0, 0, 0, 0, 3, 23 + n, 0, 0, 0, 4, 15 + n, 0x40, 0x15, 0, 0, 0]);
+        u32b(m, bitrate);
+        u32b(m, bitrate);
+        m.extend_from_slice(&[5, n]);
+        m.extend_from_slice(data);
+        m.extend_from_slice(&[6, 1, 2]);
+    })
+}
+
+/// The format of the sound of OpenClip: AAC-LC, 48 kHz, stereo.
+pub fn mp4a(bitrate: u32) -> Vec<u8> {
+    aac(A_RATE, 2, bitrate, &[0x11, 0x90])
+}
+
+/// The format of the picture of OpenClip: H.264.
+fn avc1(v: &VideoInfo) -> Vec<u8> {
+    fn put(m: &mut Vec<u8>, p: &[u8]) {
+        u16b(m, p.len() as u16);
+        m.extend_from_slice(p);
+    }
+    let mut m = vec![1, v.sps[1], v.sps[2], v.sps[3], 0xff, 0xe1]; // 4-byte NAL lengths, 1 SPS
+    put(&mut m, v.sps);
+    m.push(1 + v.pps2.is_some() as u8);
+    put(&mut m, v.pps);
+    if let Some(p) = v.pps2 {
+        put(&mut m, p);
+    }
+    picture(b"avc1", v.width, v.height, b"avcC", &m)
 }
 
 /// One sound track of the index.
@@ -408,59 +460,23 @@ pub fn moov(v: &VideoInfo, video: &Track, lengths: &[(u32, u32)], keys: &[u32], 
     let ms = (span * 1000 / v.fps as u64) as u32;
     // A very long recording needs larger units.
     let unit = if span * 1000 > u32::MAX as u64 { 1 } else { 1000 };
-    let mut m = Vec::new();
-    bx(&mut m, b"moov", |m| {
-        mvhd(m, 1000, ms, sound.len() as u32 + 2);
-        bx(m, b"trak", |m| {
-            tkhd(m, 1, 0, ms, 0, v.width, v.height);
-            bx(m, b"mdia", |m| {
-                mdhd(m, v.fps * unit, (span as u32).wrapping_mul(unit));
-                hdlr(m, b"vide", "OpenClip");
-                bx(m, b"minf", |m| {
-                    bx(m, b"vmhd", |m| {
-                        u32b(m, 1);
-                        zeros(m, 8);
-                    });
-                    dinf(m);
-                    bx(m, b"stbl", |m| {
-                        bx(m, b"stsd", |m| {
-                            u32b(m, 0);
-                            u32b(m, 1);
-                            avc1(m, v);
-                        });
-                        // With no missing frame this is one entry: constant frame rate.
-                        table(m, b"stts", 0, &lengths.iter().map(|l| (l.0, l.1.wrapping_mul(unit))).collect::<Vec<_>>());
-                        stss(m, keys);
-                        video.tables(m, long);
-                    });
-                });
-            });
-        });
-        // The mix is the first one in `sound`, but the last one in the file. Windows plays the last track, whatever
-        // the flags say. Browsers, Discord and ffmpeg look at the flags. So all of them play the mix.
-        for (i, s) in sound.iter().enumerate().skip(1).chain(sound.iter().enumerate().take(1)) {
-            let count = s.track.sizes.len() as u32;
-            let play = ((count as u64 * A_FRAME as u64 * 1000 / A_RATE as u64) as u32).min(ms.saturating_sub(s.lead));
-            bx(m, b"trak", |m| {
-                tkhd(m, i as u32 + 2, 1, s.lead + play, 0x0100, 0, 0);
-                edts(m, s.lead, play, 0);
-                bx(m, b"mdia", |m| {
-                    mdhd(m, A_RATE, count.wrapping_mul(A_FRAME));
-                    hdlr(m, b"soun", s.name);
-                    bx(m, b"minf", |m| {
-                        bx(m, b"smhd", |m| zeros(m, 8));
-                        dinf(m);
-                        bx(m, b"stbl", |m| {
-                            mp4a(m, s.bitrate);
-                            table(m, b"stts", 0, &[(count, A_FRAME)]);
-                            s.track.tables(m, long);
-                        });
-                    });
-                });
-            });
-        }
-    });
-    m
+    let (kind, format, size) = (hdlr(b"vide", "OpenClip"), avc1(v), place(v.width, v.height));
+    // With no missing frame this is one entry: constant frame rate.
+    let lengths: Vec<_> = lengths.iter().map(|l| (l.0, l.1.wrapping_mul(unit))).collect();
+    let mut list = vec![Trak { on: true, id: 1, len: ms, edit: None, place: &size, scale: v.fps * unit, total: (span as u32).wrapping_mul(unit), hdlr: &kind, head: PICTURE, stsd: &format, lengths: &lengths, shifts: &[], keys: Some(keys), data: video }];
+    let boxes: Vec<_> = sound.iter().map(|s| (hdlr(b"soun", s.name), mp4a(s.bitrate), [(s.track.sizes.len() as u32, A_FRAME)])).collect();
+    let none = place(0, 0);
+    // The mix is the first one in `sound`, but the last one in the file. Windows plays the last track, whatever
+    // the flags say. Browsers, Discord and ffmpeg look at the flags. So all of them play the mix.
+    for i in 1..=sound.len() {
+        let i = i % sound.len();
+        let (s, b) = (&sound[i], &boxes[i]);
+        let count = b.2[0].0;
+        let play = ((count as u64 * A_FRAME as u64 * 1000 / A_RATE as u64) as u32).min(ms.saturating_sub(s.lead));
+        // Only the picture and the mix are on: players must not play the parts too.
+        list.push(Trak { on: i == 0, id: i as u32 + 2, len: s.lead + play, edit: Some((s.lead, play, 0)), place: &none, scale: A_RATE, total: count.wrapping_mul(A_FRAME), hdlr: &b.0, head: SOUND, stsd: &b.1, lengths: &b.2, shifts: &[], keys: None, data: &s.track });
+    }
+    index(1000, ms, &list, long)
 }
 
 /// All that is in the file before the data, and the length of the data.
@@ -485,24 +501,24 @@ pub fn header(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) -> (Vec<u8>,
         add_run(&mut lengths, frames.get(i + 1).map_or(1, |n| n.index - f.index) as u32);
     }
     let keys: Vec<u32> = (1..).zip(frames).filter(|(_, f)| f.key).map(|(i, _)| i).collect();
-    let mut head = Vec::new();
-    bx(&mut head, b"ftyp", |m| {
-        m.extend_from_slice(b"isom");
-        u32b(m, 0x200);
-        m.extend_from_slice(b"isomiso2avc1mp41");
-    });
+    let mut head = FTYP.to_vec();
     // The index size does not depend on the offsets. Build it one time to learn its size.
     let start = (head.len() + moov(v, &video, &lengths, &keys, &sound, long).len() + if long { 16 } else { 8 }) as u64;
     for t in std::iter::once(&mut video).chain(sound.iter_mut().map(|s| &mut s.track)) {
         t.runs.iter_mut().for_each(|r| r.0 += start);
     }
     head.extend(moov(v, &video, &lengths, &keys, &sound, long));
-    u32b(&mut head, if long { 1 } else { data_len as u32 + 8 });
-    head.extend_from_slice(b"mdat");
-    if long {
-        head.extend_from_slice(&(data_len + 16).to_be_bytes());
-    }
+    mdat(&mut head, data_len, long);
     (head, data_len)
+}
+
+/// The start of the box with the data.
+pub fn mdat(m: &mut Vec<u8>, len: u64, long: bool) {
+    u32b(m, if long { 1 } else { len as u32 + 8 });
+    m.extend_from_slice(b"mdat");
+    if long {
+        m.extend_from_slice(&(len + 16).to_be_bytes());
+    }
 }
 
 /// Write a clip. `frames` must start with a keyframe.
@@ -561,8 +577,7 @@ pub fn settle_well(from: &Path, to: &Path) -> io::Result<std::path::PathBuf> {
 pub fn settle(from: &Path, to: &Path) -> io::Result<std::path::PathBuf> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
-    use std::os::windows::ffi::OsStrExt;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    use crate::app::wide_path as wide;
     let (a, stem) = (wide(from), to.file_stem().unwrap_or_default().to_string_lossy().into_owned());
     let mut at = to.to_path_buf();
     for i in 2.. {

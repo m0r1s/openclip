@@ -3,7 +3,7 @@
 //! The picture goes through the decoder, the scaler and the encoder of the graphics card. The sound and the
 //! final file come from `cut.rs`, so the index is at the start of the file and Discord can play it at once.
 
-use crate::app::wide;
+use crate::app::wide_path;
 use crate::cut::{self, Sound};
 use crate::mf::{self, pack, VIDEO};
 use crate::media::{loud, make_cut, no_video, own_name, same_pictures, seconds};
@@ -97,7 +97,7 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         to.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, m)?;
         to.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
     }
-    let name = wide(&out.display().to_string());
+    let name = wide_path(out);
     let rd = mf::reader(src, Some(&at))?;
     mf::only(&rd, VIDEO)?;
     // Players guess the colours of small pictures wrongly when the file does not tell them.
@@ -268,11 +268,7 @@ pub unsafe fn small(src: &Path, parts: &[(f64, f64)], how: &Sound, mb: u32, step
             continue;
         }
         if pid == std::process::id() || !crate::games::runs(pid) {
-            for x in std::fs::read_dir(f.path()).into_iter().flatten().flatten().filter(|x| x.path().extension().map_or(false, |e| e == "mp4" || e == "part")) {
-                let _ = std::fs::remove_file(x.path());
-            }
-            // Works only for an empty folder.
-            let _ = std::fs::remove_dir(f.path());
+            clear(&f.path());
         }
     }
     // A program that still reads the old copy keeps its file. So each copy has its own folder.
@@ -289,9 +285,18 @@ pub unsafe fn small(src: &Path, parts: &[(f64, f64)], how: &Sound, mb: u32, step
         }
     };
     if r.is_err() {
-        let _ = std::fs::remove_dir_all(&dir);
+        clear(&dir);
     }
     r
+}
+
+/// Remove a folder with a copy, and nothing that is not from here.
+fn clear(dir: &Path) {
+    for x in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|x| x.path().extension().map_or(false, |e| e == "mp4" || e == "part")) {
+        let _ = std::fs::remove_file(x.path());
+    }
+    // Works only for an empty folder.
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// `clip` gives the name.

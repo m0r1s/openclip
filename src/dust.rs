@@ -72,11 +72,15 @@ impl Dust {
         }
         let cell = (all / MOST).sqrt().ceil().max(1.0);
         // The grains need room around the pictures, most of it where the wind goes.
-        let far = |f: fn(&Piece) -> f32, max: bool| pieces.iter().map(f).fold(if max { f32::MIN } else { f32::MAX }, if max { f32::max } else { f32::min });
-        let x0 = (far(|p| p.x, false) - 60.0 * scale).max(0.0).floor();
-        let y0 = (far(|p| p.y, false) - 220.0 * scale).max(0.0).floor();
-        let x1 = (far(|p| p.x + p.w as f32, true) + 330.0 * scale).min(win.0);
-        let y1 = (far(|p| p.y + p.h as f32, true) + 90.0 * scale).min(win.1);
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for p in &pieces {
+            (x0, y0) = (x0.min(p.x), y0.min(p.y));
+            (x1, y1) = (x1.max(p.x + p.w as f32), y1.max(p.y + p.h as f32));
+        }
+        let x0 = (x0 - 60.0 * scale).max(0.0).floor();
+        let y0 = (y0 - 220.0 * scale).max(0.0).floor();
+        let x1 = (x1 + 330.0 * scale).min(win.0);
+        let y1 = (y1 + 90.0 * scale).min(win.1);
         let (w, h) = (((x1 - x0) / cell).ceil().max(1.0) as usize, ((y1 - y0) / cell).ceil().max(1.0) as usize);
         let mut grains = Vec::with_capacity((all / (cell * cell)) as usize);
         let step = cell as usize;

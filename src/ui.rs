@@ -1886,31 +1886,38 @@ impl Ui {
         // The parts that stay, and what is between them.
         let kept = self.kept();
         let place = |t: f64| ((t / len).within(0.0, 1.0) * w as f64).round() as usize;
-        let stay: Vec<(usize, usize)> = kept.iter().map(|p| (place(p.0), place(p.1))).collect();
-        let mut off = vec![];
-        let mut x = 0;
-        for s in stay.iter().chain([&(w, w)]) {
-            off.push((x, s.0));
-            x = s.1;
+        let part = |x0: usize, x1: usize| {
+            let mut v = vec![];
+            for l in px.chunks_exact(w * 4) {
+                v.extend_from_slice(&l[x0 * 4..x1 * 4]);
+            }
+            v
+        };
+        let (mut pieces, mut rest) = (vec![], vec![]);
+        let mut gone = |x: usize, a: usize| {
+            if a > x + 1 {
+                pieces.push(Piece { px: part(x, a), w: a - x, h, x: (t.x * k).round() + x as f32, y: (t.y * k).round() });
+            }
+        };
+        let (mut x, mut now, all) = (0, 0.0, long(&kept));
+        for p in &kept {
+            let (a, b) = (place(p.0), place(p.1));
+            if b <= a + 1 {
+                return;
+            }
+            gone(x, a);
+            let to = now;
+            now += p.1 - p.0;
+            rest.push(Rest { px: part(a, b), w: b - a, from: (a as f32 / w as f32, b as f32 / w as f32), to: ((to / all) as f32, (now / all) as f32) });
+            x = b;
         }
-        let part = |x0: usize, x1: usize| -> Vec<u8> { px.chunks_exact(w * 4).flat_map(|l| l[x0 * 4..x1 * 4].iter().copied()).collect() };
-        let pieces: Vec<Piece> = off
-            .into_iter()
-            .filter(|p| p.1 > p.0 + 1)
-            .map(|(x0, x1)| Piece { px: part(x0, x1), w: x1 - x0, h, x: (t.x * k).round() + x0 as f32, y: (t.y * k).round() })
-            .collect();
-        if stay.iter().any(|s| s.1 <= s.0 + 1) || pieces.is_empty() {
+        gone(x, w);
+        if pieces.is_empty() {
             return;
         }
         let all = r(0.0, 0.0, self.w * k, self.h * k);
         self.dust = Dust::new(pieces, (all.w, all.h), all, k).map(|d| Ash { d, clips: vec![], size: (self.w, self.h), page: Page::Editor, scroll: 0.0, back: false });
-        let (all, mut now) = (long(&kept), 0.0);
-        let rest = kept.iter().zip(&stay).map(|(p, s)| {
-            let to = now;
-            now += p.1 - p.0;
-            Rest { px: part(s.0, s.1), w: s.1 - s.0, from: (s.0 as f32 / w as f32, s.1 as f32 / w as f32), to: ((to / all) as f32, (now / all) as f32) }
-        });
-        self.snip = Some(Snip { rest: rest.collect(), h, t: 0.0 });
+        self.snip = Some(Snip { rest, h, t: 0.0 });
         self.redraw();
     }
 
@@ -1959,7 +1966,7 @@ impl Ui {
         // With the old names?
         let ok = u.files.iter().zip(&back).all(|(f, b)| b.as_ref() == Some(&f.0));
         let favs: Vec<PathBuf> = u.favs.iter().filter_map(now).collect();
-        let starred = favs.is_empty() || self.set_favs(|f| f.extend(favs));
+        let starred = favs.is_empty() || self.set_favs(&mut |f| f.extend(favs.iter().cloned()));
         self.rescan();
         self.hold = None;
         if starred {
@@ -2028,7 +2035,7 @@ impl Ui {
         // Cards that left the list fade out at their last place.
         self.ghost = true;
         for (clip, b) in std::mem::take(&mut self.gone) {
-            let k = self.mo.to(("gone", &clip.path), 1.0, 0.0, 55.0);
+            let k = self.mo.to(("gone", clip.path.as_os_str()), 1.0, 0.0, 55.0);
             if k > 0.0 {
                 let q = r(b.x, zero + b.y, b.w, b.h);
                 c.group(k, 0.0, 0.94 + 0.06 * k, q, || self.card(c, q, &clip));
@@ -2064,13 +2071,13 @@ impl Ui {
             let i = self.slot(&clip.path, i);
             last = last.max(i);
             let (col, row) = ((i % cols as usize) as f32, (i / cols as usize) as f32);
-            let x = self.mo.px(("cx", &clip.path), p.x + pad + col * (cw + gap), 44.0);
-            let cy = self.mo.px(("cy", &clip.path), 20.0 + row * (ch + gap), 44.0);
+            let x = self.mo.px(("cx", clip.path.as_os_str()), p.x + pad + col * (cw + gap), 44.0);
+            let cy = self.mo.px(("cy", clip.path.as_os_str()), 20.0 + row * (ch + gap), 44.0);
             let b = r(x, zero + cy, cw, ch);
             let seen = b.bottom() > p.y - 20.0 && b.y < p.bottom() + 20.0;
             // The cards come in one after the other.
             // Only when the view opens. While the user scrolls, they are there at once.
-            let a = self.mo.enter(("card", &clip.path), if seen && coming { 5.0 * order as f32 } else { -1.0 }, 34.0);
+            let a = self.mo.enter(("card", clip.path.as_os_str()), if seen && coming { 5.0 * order as f32 } else { -1.0 }, 34.0);
             if seen {
                 order += 1;
                 if self.hidden(&clip.path) {
@@ -2248,7 +2255,7 @@ impl Ui {
         let mine = self.down.as_ref().map_or(true, |d| matches!(&d.0, Act::Open(p) | Act::Menu(p) if *p == clip.path));
         let h = !self.ghost && self.menu.is_none() && mine && b.has(self.mouse.0, self.mouse.1);
         let up = h || menu_here;
-        let k = self.mo.on(("up", &clip.path), up, 30.0);
+        let k = self.mo.on(("up", clip.path.as_os_str()), up, 30.0);
         c.shadow(b, CARD, 5.0 + 5.0 * k, 0.5);
         self.thumb(c, clip, b, CARD);
         c.shade(b, CARD, b.bottom() - 92.0);
@@ -2256,7 +2263,7 @@ impl Ui {
         c.edge(b, CARD, wa(0.45 * k), wa(0.10 + 0.35 * k));
         // The mark for the selection.
         let m = self.mo.on("picking", !self.picked.is_empty(), 34.0);
-        let o = self.mo.on(("picked", &clip.path), self.picked.contains(&clip.path), 30.0);
+        let o = self.mo.on(("picked", clip.path.as_os_str()), self.picked.contains(&clip.path), 30.0);
         if m > 0.0 {
             let q = r(b.x + 10.0, b.y + 10.0, 22.0, 22.0);
             c.group(m, 0.0, 0.7 + 0.3 * m, q, || {
@@ -2271,7 +2278,7 @@ impl Ui {
         }
 
         // A favorite has a white star. It is only a sign, not a button.
-        let f = self.mo.on(("full", &clip.path), self.favs.contains(&clip.path), 36.0);
+        let f = self.mo.on(("full", clip.path.as_os_str()), self.favs.contains(&clip.path), 36.0);
         if f > 0.0 {
             let q = r(b.right() - 32.0, b.y + 8.0, 24.0, 24.0);
             c.group(f, 0.0, 0.5 + 0.5 * f, q, || {
@@ -2878,7 +2885,7 @@ impl Ui {
         self.pick_at.clear();
         for (i, clip) in clips.iter().enumerate() {
             let slot = self.slot(&clip.path, i);
-            let y = zero + self.mo.px(("py", &clip.path), slot as f32 * step, 44.0);
+            let y = zero + self.mo.px(("py", clip.path.as_os_str()), slot as f32 * step, 44.0);
             if y > p.bottom() || y + step < p.y {
                 // The next ones above and below are ready before they are visible.
                 if y < p.bottom() + 1.5 * p.h && y + step > p.y - 1.5 * p.h {
@@ -2886,11 +2893,11 @@ impl Ui {
                 }
                 continue;
             }
-            let a = self.mo.enter(("pick", &clip.path), if self.is_new() { 6.0 * ((y - p.y) / step).max(0.0) } else { -1.0 }, 32.0);
+            let a = self.mo.enter(("pick", clip.path.as_os_str()), if self.is_new() { 6.0 * ((y - p.y) / step).max(0.0) } else { -1.0 }, 32.0);
             let t = r(p.x + 2.0 - 24.0 * (1.0 - a), y, w - 4.0, th);
             let on = now == Some(i);
             let k = self.lit(r(t.x, t.y, t.w, th + 22.0), &Act::Edit(clip.path.clone())).min(1.0);
-            let o = self.mo.on(("pon", &clip.path), on, 36.0);
+            let o = self.mo.on(("pon", clip.path.as_os_str()), on, 36.0);
             self.pick_at.push((clip.path.clone(), t));
             if self.hidden(&clip.path) {
                 self.ask_thumb(&clip.path, false);
@@ -3139,28 +3146,28 @@ impl Ui {
             let (x0, x1) = (b.x + b.w * self.seen.0 as f32, b.x + b.w * self.seen.1 as f32);
             c.fill(r(x0, b.y, (x1 - x0).max(12.0), b.h), 1.5, wa((0.45 + 0.4 * l) * k));
         }
+        // A small text over the timeline, at `x`.
+        let label = |x: f32, w: f32, y: f32, k: f32, s: &str| {
+            let q = r((x - w / 2.0).min(t.right() - w).max(t.x), y, w, 26.0);
+            c.group(k, 5.0 * (1.0 - k), 1.0, q, || {
+                c.fill(q, 7.0, C(0x1b1b1b, 1.0));
+                c.ring(q.grow(-0.5), 6.5, wa(0.2), 1.0);
+                c.text(s, r(q.x, q.y - 0.5, q.w, q.h), 12.5, true, Al::C, WHITE);
+            });
+        };
         // How long the part is that the user pulls.
         if let Some((i, end)) = pull {
             let p = self.pieces[i];
             let s = format!("{:.2} s", F(p.b - p.a));
             let w = c.g.text_width(&s, 12.5, true) + 18.0;
-            let x = fx(((if end { p.b } else { p.a }) / len) as f32);
-            let q = r((x - w / 2.0).min(t.right() - w).max(t.x), t.y - 38.0, w, 26.0);
-            c.fill(q, 7.0, C(0x1b1b1b, 1.0));
-            c.ring(q.grow(-0.5), 6.5, wa(0.2), 1.0);
-            c.text(&s, r(q.x, q.y - 0.5, q.w, q.h), 12.5, true, Al::C, WHITE);
+            label(fx(((if end { p.b } else { p.a }) / len) as f32), w, t.y - 38.0, 1.0, &s);
         }
 
         // The loudness at the mouse.
         if l > 0.0 {
             let s = format!("{:.0} %", F(self.gain as f64 * 100.0));
             let w = c.g.text_width("200 %", 12.5, true) + 18.0;
-            let q = r((self.mouse.0 - w / 2.0).min(t.right() - w).max(t.x), t.y - 36.0, w, 26.0);
-            c.group(l, 5.0 * (1.0 - l), 1.0, q, || {
-                c.fill(q, 7.0, C(0x1b1b1b, 1.0));
-                c.ring(q.grow(-0.5), 6.5, wa(0.2), 1.0);
-                c.text(&s, r(q.x, q.y - 0.5, q.w, q.h), 12.5, true, Al::C, WHITE);
-            });
+            label(self.mouse.0, w, t.y - 36.0, l, &s);
         }
 
         let y = p.bottom() - 16.0 - 34.0;
@@ -3171,9 +3178,10 @@ impl Ui {
         let now = clock(pos.min(len).floor());
         let nw = c.g.text_width(&now, 13.0, true);
         c.text(&now, r(p.x + pad + 46.0, y - 0.5, nw + 4.0, 34.0), 13.0, true, Al::L, TEXT);
-        c.text(&format!("/ {}", clock(self.length())), r(p.x + pad + 52.0 + nw, y - 0.5, 90.0, 34.0), 13.0, false, Al::L, SUB);
+        let all = format!("/ {}", clock(self.length()));
+        c.text(&all, r(p.x + pad + 52.0 + nw, y - 0.5, 90.0, 34.0), 13.0, false, Al::L, SUB);
         // The loudness of each sound. The icon is white when something is changed.
-        let b = r(p.x + pad + 58.0 + nw + c.g.text_width(&format!("/ {}", clock(self.length())), 13.0, false), y, 34.0, 34.0);
+        let b = r(p.x + pad + 58.0 + nw + c.g.text_width(&all, 13.0, false), y, 34.0, 34.0);
         self.sound_at = b;
         self.icon_button(c, b, icons::VOLUME, Act::SoundMenu);
         // Another loudness than the original. A click sets it back.
@@ -4225,7 +4233,7 @@ impl Ui {
     }
 
     /// Change the favorites. The window shows only what is in the file: the storage limit reads the file.
-    fn set_favs(&mut self, f: impl FnOnce(&mut HashSet<PathBuf>)) -> bool {
+    fn set_favs(&mut self, f: &mut dyn FnMut(&mut HashSet<PathBuf>)) -> bool {
         if !self.read_favs() {
             self.fail("Favorites cannot be read");
             return false;
@@ -4370,7 +4378,7 @@ impl Ui {
                                 self.imgs.remove(&old);
                                 self.asked.remove(&old);
                                 if self.favs.contains(&old) && old != p {
-                                    starred = self.set_favs(|f| {
+                                    starred = self.set_favs(&mut |f| {
                                         f.remove(&old);
                                         f.insert(p.clone());
                                     });
@@ -4762,7 +4770,7 @@ impl Ui {
         self.player.take().map(Player::close);
         if new.exists() {
             self.fail("Name is in use");
-        } else if self.favs.contains(&old) && !self.set_favs(|f| _ = f.insert(new.clone())) {
+        } else if self.favs.contains(&old) && !self.set_favs(&mut |f| _ = f.insert(new.clone())) {
             // Without the star the storage limit could delete it.
         } else if std::fs::rename(&old, &new).is_ok() {
             if let Some(i) = self.imgs.remove(&old) {
@@ -4773,12 +4781,12 @@ impl Ui {
                     v.clip = Some(new.clone());
                 }
             }
-            self.favs.contains(&old).then(|| self.set_favs(|f| _ = f.remove(&old)));
+            self.favs.contains(&old).then(|| self.set_favs(&mut |f| _ = f.remove(&old)));
             self.rescan();
             self.show(View { page: self.view.page, clip: Some(new) });
             return;
         } else {
-            self.favs.contains(&old).then(|| self.set_favs(|f| _ = f.remove(&new)));
+            self.favs.contains(&old).then(|| self.set_favs(&mut |f| _ = f.remove(&new)));
             self.fail("Not renamed");
         }
         self.show(View { page: self.view.page, clip: Some(old) });
@@ -4797,11 +4805,12 @@ impl Ui {
         // A clip that does not fit in the recycle bin needs one more question. For the storage limit it stays.
         let (files, stay) = media::recycle(&list, self.forever.is_none());
         let gone: Vec<&PathBuf> = list.iter().filter(|p| !p.exists()).collect();
-        self.back.retain(|v| v.clip.as_ref().map_or(true, |p| !gone.contains(&p)));
-        self.forward.retain(|v| v.clip.as_ref().map_or(true, |p| !gone.contains(&p)));
+        for way in [&mut self.back, &mut self.forward] {
+            way.retain(|v| v.clip.as_ref().map_or(true, |p| !gone.contains(&p)));
+        }
         let favs: Vec<PathBuf> = self.favs.iter().filter(|p| gone.contains(p)).cloned().collect();
         if !favs.is_empty() {
-            self.set_favs(|f| f.retain(|p| !gone.contains(&p)));
+            self.set_favs(&mut |f| f.retain(|p| !gone.contains(&p)));
         }
         self.picked.clear();
         self.rescan();
@@ -4821,15 +4830,11 @@ impl Ui {
         // After the second question, those from the first one can still come back.
         let before = self.undo.take().filter(|_| self.forever.is_some());
         let n = before.as_ref().map_or(0, |u| u.files.len());
-        self.undo = match before {
-            Some(mut u) => {
-                u.files.extend(files);
-                u.favs.extend(favs);
-                u.then = self.view.clone();
-                Some(u)
-            }
-            None => (!files.is_empty()).then(|| Undo { files, favs, view, pos, then: self.view.clone() }),
-        };
+        let mut u = before.unwrap_or(Undo { files: vec![], favs: vec![], view, pos, then: self.view.clone() });
+        u.files.extend(files);
+        u.favs.extend(favs);
+        u.then = self.view.clone();
+        self.undo = Some(u).filter(|u| !u.files.is_empty());
         if !stay.is_empty() && self.limit_ask.is_none() {
             (self.confirm, self.forever, self.focus) = (Some(stay), Some(Instant::now()), Some(Act::No));
         } else if gone.len() < list.len() {
@@ -5066,9 +5071,9 @@ impl Ui {
                 self.scroll_to = 0.0;
             }
             Act::Fav(p) => {
-                self.set_favs(|f| {
+                self.set_favs(&mut |f| {
                     if !f.remove(&p) {
-                        f.insert(p);
+                        f.insert(p.clone());
                     }
                 });
             }
@@ -5331,7 +5336,7 @@ impl Ui {
             Act::Browse => return self.browse(),
             Act::Folder => {
                 let _ = std::fs::create_dir_all(&self.s.folder);
-                let t = wide(&self.s.folder.display().to_string());
+                let t = crate::app::wide_path(&self.s.folder);
                 ShellExecuteW(self.hwnd, w!("open"), PCWSTR(t.as_ptr()), None, None, SW_SHOWNORMAL);
             }
             Act::Nothing | Act::CloseMenu | Act::Span(_) | Act::Quality | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) | Act::Pan | Act::Gain | Act::PartLevel(_) => {}
@@ -5360,29 +5365,30 @@ impl Ui {
     unsafe fn drag(&mut self) {
         let Some((a, b, ..)) = self.down.clone() else { return };
         let (x, y) = self.mouse;
+        // The place on a slider.
+        let part = ((x - b.x - 9.0) / (b.w - 18.0)).within(0.0, 1.0);
         match a {
             Act::Quality => {
-                let t = ((x - b.x - 9.0) / (b.w - 18.0)).within(0.0, 1.0);
                 // Written to the file when the mouse button goes up.
-                self.s.quality = (30.0 + 70.0 * t).round() as u32;
+                self.s.quality = (30.0 + 70.0 * part).round() as u32;
             }
             Act::Span(i) if self.field.map_or(false, |f| f.1 == Field::Length(i)) => {
                 let s = settings::stops();
-                let v = s[(((x - b.x - 9.0) / (b.w - 18.0)).within(0.0, 1.0) * (s.len() - 1) as f32).round() as usize];
+                let v = s[(part * (s.len() - 1) as f32).round() as usize];
                 self.set_span(v);
             }
             Act::MicVolume => {
-                let v = ((x - b.x - 9.0) / (b.w - 18.0)).within(0.0, 1.0) * 200.0;
+                let v = part * 200.0;
                 // 100 % is easy to hit.
                 self.s.mic_volume = if (v - 100.0).abs() < 4.0 { 100 } else { v.round() as u32 };
             }
             Act::Volume => {
-                self.s.volume = (((x - b.x - 9.0) / (b.w - 18.0)).within(0.0, 1.0) * 100.0).round() as u32;
+                self.s.volume = (part * 100.0).round() as u32;
                 if let Some(p) = &self.player {
                     p.volume(self.s.volume);
                 }
             }
-            Act::PartLevel(i) => self.set_part(i, ((x - b.x - 9.0) / (b.w - 18.0)).within(0.0, 1.0)),
+            Act::PartLevel(i) => self.set_part(i, part),
             Act::Gain => {
                 let t = self.wave_box;
                 // A click is no pull, see `WM_LBUTTONUP`.
@@ -7885,7 +7891,7 @@ mod tests {
             settle();
             assert!(!ui.hits.iter().any(|x| matches!(&x.1, Act::Fav(_) | Act::Play)), "only the menu button on a card");
             let m = place(|a| matches!(a, Act::Menu(_)));
-            let up = |ui: &mut Ui| ui.mo.value(("up", &first));
+            let up = |ui: &mut Ui| ui.mo.value(("up", first.as_os_str()));
             let (mx, my) = (m.x + 12.0, m.y + 12.0);
             for w in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
                 mouse(h, w, mx, my);
@@ -8254,7 +8260,7 @@ mod tests {
             ui.full_screen();
             ui.paint();
             assert_eq!((ui.w, ui.h), was);
-            assert!((ui.turn, ui.open_nr) == nr && ui.mo.value((ui.mo.hash(("pick", &new)), "enter")) == 1.0);
+            assert!((ui.turn, ui.open_nr) == nr && ui.mo.value((ui.mo.hash(("pick", new.as_os_str())), "enter")) == 1.0);
             settle();
 
             // Delete in the editor: ask first, then the next clip opens.

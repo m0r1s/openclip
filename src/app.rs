@@ -126,7 +126,14 @@ struct App {
 static mut APP: *mut App = std::ptr::null_mut();
 
 pub fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+    wide_path(s.as_ref())
+}
+
+/// A path for Windows.
+pub fn wide_path(p: &std::path::Path) -> Vec<u16> {
+    let mut v: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).collect();
+    v.push(0);
+    v
 }
 
 pub unsafe fn load_icon(mark: Mark, n: i32) -> HICON {
@@ -666,7 +673,7 @@ impl App {
     }
 
     unsafe fn open(&self, target: &std::path::Path) {
-        let t = wide(&target.display().to_string());
+        let t = wide_path(&target);
         ShellExecuteW(self.hwnd, w!("open"), PCWSTR(t.as_ptr()), None, None, SW_SHOWNORMAL);
     }
 

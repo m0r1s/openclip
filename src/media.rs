@@ -1,11 +1,12 @@
 //! Clips on the disk: list, thumbnails, playback and trim. All decoding is done by Windows.
 
-use crate::app::wide;
+use crate::app::{wide, wide_path};
 use crate::cut::{Joint, Sound};
 use crate::gfx::Img;
 use crate::mf::{self, VIDEO};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -85,13 +86,13 @@ pub unsafe fn thumb(path: &Path, width: u32) -> (Option<Img>, Option<f64>) {
             let (mut w, mut h) = (0, 0);
             b.GetSize(&mut w, &mut h)?;
             // Windows often gives a much larger picture. A small one needs less RAM and is faster to draw.
-            let small = wic.CreateBitmapScaler()?;
+            let mut b: IWICBitmapSource = b.cast()?;
             if w > width {
-                let to = (width, (h * width / w).max(1));
-                small.Initialize(&b, to.0, to.1, WICBitmapInterpolationModeFant)?;
-                (w, h) = to;
+                (w, h) = (width, (h * width / w).max(1));
+                let small = wic.CreateBitmapScaler()?;
+                small.Initialize(&b, w, h, WICBitmapInterpolationModeFant)?;
+                b = small.cast()?;
             }
-            let b: IWICBitmapSource = if (w, h) == (width, h) && small.GetSize(&mut 0, &mut 0).is_ok() { small.cast()? } else { b.cast()? };
             let mut px = vec![0u8; (w * h * 4) as usize];
             b.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
             Ok(Img { w, h, px })
@@ -116,13 +117,25 @@ unsafe fn frames(path: &Path, n: usize, width: u32) -> Result<Vec<Img>> {
     Ok(v)
 }
 
-/// Decode `n` pictures at equal distances, `width` pixels wide. For the timeline.
-/// `sink` gets each picture at once. When it returns false, the work stops.
-pub unsafe fn each_frame(path: &Path, n: usize, width: u32, sink: &mut dyn FnMut(usize, Img) -> bool) -> Result<()> {
+/// Read the pictures of a file. Windows changes them to the format that the caller wants. Also their size.
+unsafe fn picture_reader(path: &Path) -> Result<(IMFSourceReader, u32, u32)> {
     let attr = mf::attributes(1)?;
     attr.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
     let rd = mf::reader(path, Some(&attr))?;
     mf::only(&rd, VIDEO)?;
+    let size = rd.GetNativeMediaType(VIDEO, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+    Ok((rd, (size >> 32) as u32, size as u32))
+}
+
+/// How long the rows of the decoded picture are.
+unsafe fn row(rd: &IMFSourceReader) -> Result<usize> {
+    Ok((rd.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)? >> 32) as usize)
+}
+
+/// Decode `n` pictures at equal distances, `width` pixels wide. For the timeline.
+/// `sink` gets each picture at once. When it returns false, the work stops.
+pub unsafe fn each_frame(path: &Path, n: usize, width: u32, sink: &mut dyn FnMut(usize, Img) -> bool) -> Result<()> {
+    let rd = picture_reader(path)?.0;
     rd.SetCurrentMediaType(VIDEO, None, &mf::media_type(&MFMediaType_Video, &MFVideoFormat_RGB32)?)?;
     let size = rd.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
     let (w, h) = ((size >> 32) as u32, size as u32);
@@ -146,19 +159,18 @@ pub unsafe fn each_frame(path: &Path, n: usize, width: u32, sink: &mut dyn FnMut
         }
         let Some(s) = sample else { continue };
         let mut px = vec![255u8; (ow * oh * 4) as usize];
-        mf::bytes(&s.ConvertToContiguousBuffer()?, |src| {
+        mf::data(&s, &mut |src| {
             if src.len() < (w * h * 4) as usize {
                 return;
             }
             // Mean of 2x2 source points for each output point: good enough for small pictures.
-            for y in 0..oh {
-                for x in 0..ow {
-                    let (sx, sy) = ((x * w / ow).min(w - 2), (y * h / oh).min(h - 2));
-                    let (dx, dy) = ((w / ow / 2).clamp(1, w - 1 - sx), (h / oh / 2).clamp(1, h - 1 - sy));
-                    for c in 0..3 {
-                        let g = |xx: u32, yy: u32| src[((yy * w + xx) * 4 + c) as usize] as u32;
-                        px[((y * ow + x) * 4 + c) as usize] = ((g(sx, sy) + g(sx + dx, sy) + g(sx, sy + dy) + g(sx + dx, sy + dy)) / 4) as u8;
-                    }
+            for (i, p) in px.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (i as u32 % ow, i as u32 / ow);
+                let (sx, sy) = ((x * w / ow).min(w - 2), (y * h / oh).min(h - 2));
+                let (dx, dy) = ((w / ow / 2).clamp(1, w - 1 - sx), (h / oh / 2).clamp(1, h - 1 - sy) * w);
+                for (c, p) in p[..3].iter_mut().enumerate() {
+                    let sum: u32 = [0, dx, dy, dx + dy].iter().map(|d| src[(sy * w + sx + d) as usize * 4 + c] as u32).sum();
+                    *p = (sum / 4) as u8;
                 }
             }
         })?;
@@ -186,24 +198,28 @@ pub unsafe fn levels(path: &Path, n: usize, go_on: &dyn Fn() -> bool) -> Result<
         }
         i += 1;
     }
-    let mut sum = vec![vec![(0f64, 0u32); n]; tracks.len()];
+    // For each track: the sum and the count of each part.
+    let mut sum = vec![(0f64, 0u32); n * tracks.len()];
     let mut left = tracks.len();
     while left > 0 && go_on() {
         let r = mf::read(&rd, mf::ANY)?;
         left -= r.end() as usize;
         let (Some(s), Some(k)) = (r.sample, tracks.iter().position(|t| *t == r.track)) else { continue };
-        mf::bytes(&s.ConvertToContiguousBuffer()?, |b| {
+        mf::data(&s, &mut |b| {
             let pcm = std::slice::from_raw_parts(b.as_ptr() as *const i16, b.len() / 2);
-            let cell = &mut sum[k][((r.time.max(0) as f64 / total as f64 * n as f64) as usize).min(n - 1)];
+            let cell = &mut sum[k * n + ((r.time.max(0) as f64 / total as f64 * n as f64) as usize).min(n - 1)];
             // Each third value is enough for a line of some pixels.
             cell.0 += pcm.iter().step_by(3).map(|v| (*v as f64 / 32768.0).powi(2)).sum::<f64>();
             cell.1 += pcm.len().div_ceil(3) as u32;
         })?;
     }
     // The root makes quiet parts visible, as the ear hears them.
-    let level = |c: (f64, u32)| if c.1 == 0 { 0.0 } else { ((c.0 / c.1 as f64).sqrt() as f32).sqrt() };
-    let mut v: Vec<f32> = (0..n).map(|i| sum.iter().map(|t| level(t[i])).fold(0.0, f32::max)).collect();
-    let top = v.iter().fold(0f32, |a, b| a.max(*b));
+    let (mut v, mut top) = (vec![0f32; n], 0f32);
+    for (i, c) in sum.iter().enumerate() {
+        let level = ((c.0 / c.1.max(1) as f64).sqrt() as f32).sqrt();
+        v[i % n] = v[i % n].max(level);
+        top = top.max(level);
+    }
     if top > 0.05 {
         v.iter_mut().for_each(|x| *x /= top);
     }
@@ -226,11 +242,7 @@ unsafe fn exact(path: &Path, t: f64) -> Result<Vec<u8>> {
 
 /// Decode from the keyframe before `t`. `f` gets the last picture before `t`, and all until `end`.
 unsafe fn pictures(path: &Path, t: f64, end: f64, f: &mut dyn FnMut(f64, Vec<u8>)) -> Result<()> {
-    let attr = mf::attributes(1)?;
-    attr.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
-    let rd = mf::reader(path, Some(&attr))?;
-    mf::only(&rd, VIDEO)?;
-    let size = rd.GetNativeMediaType(VIDEO, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+    let (rd, w, h) = picture_reader(path)?;
     // The decoder gives NV12 at once. Most of the time would go into the change to colours.
     let mut plain = false;
     for sub in [&MFVideoFormat_NV12, &MFVideoFormat_RGB32] {
@@ -242,10 +254,9 @@ unsafe fn pictures(path: &Path, t: f64, end: f64, f: &mut dyn FnMut(f64, Vec<u8>
         }
     }
     mf::seek(&rd, (t * 1e7) as i64)?;
-    let row = Cell::new((rd.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)? >> 32) as usize);
-    let (w, h) = ((size >> 32) as usize, size as u32 as usize);
+    let width = Cell::new(row(&rd)?);
     let mut give = |time: f64, s: &IMFSample| {
-        mf::bytes(&s.ConvertToContiguousBuffer()?, |px| f(time, if plain { bright(px, w, h, row.get()) } else { small(px, w, h) }))
+        mf::data(s, &mut |px| f(time, if plain { small(px, w as usize, h as usize, width.get(), 1) } else { small(px, w as usize, h as usize, w as usize, 4) }))
     };
     let mut before: Option<(f64, IMFSample)> = None;
     let mut any = false;
@@ -253,7 +264,7 @@ unsafe fn pictures(path: &Path, t: f64, end: f64, f: &mut dyn FnMut(f64, Vec<u8>
         let r = mf::read(&rd, VIDEO)?;
         if r.new_type() {
             // Now the decoder knows how long its rows are.
-            row.set((rd.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)? >> 32) as usize);
+            width.set(row(&rd)?);
         }
         let (time, over, sample) = (r.time as f64 / 1e7, r.end(), r.sample);
         if over || (sample.is_some() && time > t) {
@@ -279,14 +290,13 @@ unsafe fn pictures(path: &Path, t: f64, end: f64, f: &mut dyn FnMut(f64, Vec<u8>
     }
 }
 
-/// The same as `small` for an NV12 picture with rows of `row` bytes.
-fn bright(px: &[u8], w: usize, h: usize, row: usize) -> Vec<u8> {
-    let at = |i: usize| px.get((i / 64 * h / 36) * row + i % 64 * w / 64).copied().unwrap_or(16);
-    (0..36 * 64).map(|i| ((at(i) as i32 - 16) * 255 / 219).clamp(0, 255) as u8).collect()
-}
-
-fn small(px: &[u8], w: usize, h: usize) -> Vec<u8> {
-    (0..36 * 64).map(|i| px.get(((i / 64 * h / 36) * w + i % 64 * w / 64) * 4 + 1).copied().unwrap_or(0)).collect()
+/// 64 x 36 points of a picture, how bright each one is. `row` = points in a row. `n` = bytes of a point: 4, or 1 for NV12.
+fn small(px: &[u8], w: usize, h: usize, row: usize, n: usize) -> Vec<u8> {
+    (0..36 * 64).map(|i| {
+        let x = px.get(((i / 64 * h / 36) * row + i % 64 * w / 64) * n + n / 4).copied();
+        // The green is as good as the brightness. NV12 has it from 16 to 235.
+        if n > 1 { x.unwrap_or(0) } else { ((x.unwrap_or(16) as i32 - 16) * 255 / 219).clamp(0, 255) as u8 }
+    }).collect()
 }
 
 fn differ(a: &[u8], b: &[u8]) -> f64 {
@@ -304,10 +314,8 @@ pub unsafe fn trim(path: &Path, parts: &[(f64, f64)], how: &Sound, over: bool) -
     let label = crate::games::label(path);
     // An mkv file becomes an mp4 file.
     let mut out = path.with_extension("mp4");
-    let mut i = 1;
-    while out.exists() && !(over && out == path) {
-        out = path.with_file_name(format!("{base} cut{}.mp4", if i > 1 { format!(" {i}") } else { String::new() }));
-        i += 1;
+    if out.exists() && !(over && out == path) {
+        out = free_name(path, &format!("{base} cut"), "mp4");
     }
     // Not a clip name: the library does not show it.
     let tmp = path.with_file_name(own_name("openclip-part"));
@@ -318,10 +326,10 @@ pub unsafe fn trim(path: &Path, parts: &[(f64, f64)], how: &Sound, over: bool) -
         }
         let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         // The old clip gets another name first. Only when the new one is in its place, the old one goes away.
-        let mut old = path.with_file_name(format!("{stem} old"));
+        let mut old = PathBuf::new();
         if over {
             let ext = path.extension().unwrap_or_default().to_string_lossy();
-            old = (1..).map(|i| path.with_file_name(format!("{stem} old{}.{ext}", if i > 1 { format!(" {i}") } else { String::new() }))).find(|p| !p.exists()).unwrap();
+            old = free_name(path, &format!("{stem} old"), &ext);
             std::fs::rename(path, &old)?;
         }
         // Another program can take the name while the cut runs. Then this one gets a number.
@@ -351,6 +359,18 @@ pub unsafe fn trim(path: &Path, parts: &[(f64, f64)], how: &Sound, over: bool) -
     r.map(|_| out)
 }
 
+/// A file next to `path` that is not there yet: "name.ext", then "name 2.ext".
+fn free_name(path: &Path, name: &str, ext: &str) -> PathBuf {
+    let mut p = path.with_file_name(format!("{name}.{ext}"));
+    for i in 2.. {
+        if !p.exists() {
+            break;
+        }
+        p.set_file_name(format!("{name} {i}.{ext}"));
+    }
+    p
+}
+
 /// A name for a file that is only there for a moment. Two processes can work in the same folder.
 pub fn own_name(ext: &str) -> String {
     static NR: AtomicU32 = AtomicU32::new(0);
@@ -363,14 +383,14 @@ pub unsafe fn make_cut(path: &Path, out: &Path, parts: &[(f64, f64)], how: &Soun
         let list = std::cell::OnceCell::new();
         let sound = |q: &Path, x: f64, y: f64| {
             let list: &[u32] = if q == p { list.get_or_init(|| tracks_to_play(p, &|| true).unwrap_or_default()) } else { &[] };
-            complete(q, list, x, y).map_err(|e| std::io::Error::other(e.message()))
+            Ok(complete(q, list, x, y)?)
         };
         let run = |encode: crate::cut::Encode| crate::cut::cut(p, out, parts, how, &|t| first_picture(p).map_or(0.0, |w| w - t), &sound, encode);
         // The places where new and old pictures meet. They must show the same as the old clip.
         let seams = std::cell::RefCell::new(vec![]);
         let t = run(&|x, y, to| {
             seams.borrow_mut().push((x, y));
-            crate::share::again(p, to, x, y).map_err(|e| std::io::Error::other(e.message()))
+            Ok(crate::share::again(p, to, x, y)?)
         })?;
         let end = seconds(p).unwrap_or(f64::MAX);
         let good = seams.borrow().iter().all(|(x, y)| {
@@ -444,7 +464,7 @@ unsafe fn pcm_of(path: &Path, i: u32, a: f64, b: f64) -> Result<Vec<f32>> {
         } else {
             off = (off.0 + at, off.1 + 1);
         }
-        mf::bytes(&s.ConvertToContiguousBuffer()?, |b| {
+        mf::data(&s, &mut |b| {
             let all = std::slice::from_raw_parts(b.as_ptr() as *const f32, b.len() / 4);
             run.extend(all.chunks_exact(ch).map(|f| [f[0], f[1.min(ch - 1)]]));
         })?;
@@ -464,10 +484,12 @@ unsafe fn pcm_of(path: &Path, i: u32, a: f64, b: f64) -> Result<Vec<f32>> {
 
 /// The sum of the streams in `list`. Empty: the first sound of the file.
 unsafe fn complete(path: &Path, list: &[u32], a: f64, b: f64) -> Result<Vec<f32>> {
-    let Some((first, more)) = list.split_first() else { return pcm(path, a, b) };
-    let mut sum = pcm_of(path, *first, a, b)?;
-    for i in more {
-        sum.iter_mut().zip(pcm_of(path, *i, a, b)?).for_each(|(o, x)| *o += x);
+    if list.is_empty() {
+        return pcm(path, a, b);
+    }
+    let mut sum = vec![];
+    for i in list {
+        crate::cut::add(&mut sum, &pcm_of(path, *i, a, b)?, 1.0);
     }
     Ok(sum)
 }
@@ -504,7 +526,7 @@ pub unsafe fn seconds(path: &Path) -> Result<f64> {
 
 /// Returns the time of the keyframe at which the new file starts.
 unsafe fn trim_to(path: &Path, out: &Path, a: f64, b: f64) -> Result<f64> {
-    let dst = wide(&out.display().to_string());
+    let dst = wide_path(out);
     let rd = mf::reader(path, None)?;
     let wr = MFCreateSinkWriterFromURL(PCWSTR(dst.as_ptr()), None, None)?;
     let mut map = vec![];
@@ -682,42 +704,37 @@ impl Tracks {
     /// The longest time that the player waits for a piece. It has more sound than this ready.
     const WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-    fn start(self: &Arc<Self>, path: &Path) {
+    /// `parts`: the separate sounds, game, voice and microphone. If not: the complete sound.
+    fn start(self: &Arc<Self>, path: &Path, parts: bool) {
         let (me, path) = (self.clone(), path.to_path_buf());
         crate::go(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let list = tracks_to_play(&path, &|| !me.now.lock().unwrap().quit).unwrap_or_default();
-            me.now.lock().unwrap().on = Some(!list.is_empty());
-            me.news.notify_all();
-            if !list.is_empty() {
+            let mut list = vec![];
+            if !parts {
+                list = tracks_to_play(&path, &|| !me.now.lock().unwrap().quit).unwrap_or_default();
+                me.now.lock().unwrap().on = Some(!list.is_empty());
+                me.news.notify_all();
+            }
+            if parts || !list.is_empty() {
                 me.serve(&|from| {
-                    let mut sum = vec![0f32; Self::PIECE * 2];
+                    let mut out = vec![];
+                    let mut sum = vec![];
                     for i in &list {
-                        let v = pcm_of(&path, *i, from, from + 10.0).unwrap_or_default();
-                        sum.iter_mut().zip(v).for_each(|(o, x)| *o += x);
+                        crate::cut::add(&mut sum, &pcm_of(&path, *i, from, from + 10.0).unwrap_or_default(), 1.0);
                     }
-                    vec![Self::short(&sum)]
+                    if !parts {
+                        out.push(Self::short(&sum));
+                    }
+                    for i in 0..if parts { 3 } else { 0 } {
+                        let step = std::env::temp_dir().join(own_name("part"));
+                        let v = crate::cut::take_part(&path, &step, i, from, from + 10.0).ok().and_then(|at| pcm(&step, at, at + 10.0).ok());
+                        let _ = std::fs::remove_file(&step);
+                        // A clip does not need to have all three.
+                        out.push(Self::short(&v.unwrap_or_default()));
+                    }
+                    out
                 });
             }
-            CoUninitialize();
-        });
-    }
-
-    /// The same for the separate sounds: game, voice and microphone.
-    fn start_parts(self: &Arc<Self>, path: &Path) {
-        let (me, path) = (self.clone(), path.to_path_buf());
-        crate::go(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            me.serve(&|from| {
-                let one = |i| {
-                    let step = std::env::temp_dir().join(own_name("part"));
-                    let v = crate::cut::take_part(&path, &step, i, from, from + 10.0).ok().and_then(|at| pcm(&step, at, at + 10.0).ok());
-                    let _ = std::fs::remove_file(&step);
-                    // A clip does not need to have all three.
-                    Self::short(&v.unwrap_or_default())
-                };
-                (0..3).map(one).collect()
-            });
             CoUninitialize();
         });
     }
@@ -1131,7 +1148,7 @@ impl Player {
         let gain = Arc::new(AtomicU32::new(1000));
         let parts = Arc::new(Parts { level: [1000, 1000, 1000].map(AtomicU32::new), ..Default::default() });
         let tracks = Arc::new(Tracks::default());
-        tracks.start(path);
+        tracks.start(path, false);
         let start = Arc::new(Start::default());
         let (me, file, h) = (start.clone(), path.to_path_buf(), hwnd.0 as isize);
         let (g, p, t) = (gain.clone(), parts.clone(), tracks.clone());
@@ -1223,7 +1240,7 @@ impl Player {
     pub unsafe fn load_parts(&self) {
         if !self.loading.replace(true) {
             self.parts.sound.go(self.pos());
-            self.parts.sound.start_parts(&self.path);
+            self.parts.sound.start(&self.path, true);
         }
     }
     /// Game, voice and microphone. 1.0 = no change.
@@ -1291,20 +1308,18 @@ pub type Binned = (PathBuf, IShellItem);
 /// Windows tells here where a deleted file is in the recycle bin.
 #[implement(IFileOperationProgressSink)]
 struct Bin {
-    out: std::rc::Rc<RefCell<Vec<Binned>>>,
+    out: Rc<RefCell<Option<IShellItem>>>,
     /// Never delete a file for ever: a drive without a recycle bin, or a file that is too large for it.
     safe: bool,
-    /// The files that stay because of `safe`.
-    stay: std::rc::Rc<RefCell<Vec<PathBuf>>>,
+    /// The file stays because of `safe`.
+    stay: Rc<Cell<bool>>,
 }
 
 #[allow(non_snake_case)]
 impl IFileOperationProgressSink_Impl for Bin_Impl {
-    fn PostDeleteItem(&self, _: u32, item: Option<&IShellItem>, hr: HRESULT, new: Option<&IShellItem>) -> Result<()> {
-        if let (true, Some(item), Some(new)) = (hr.is_ok(), item, new) {
-            if let Some(p) = unsafe { place(item) } {
-                self.out.borrow_mut().push((p, new.clone()));
-            }
+    fn PostDeleteItem(&self, _: u32, _: Option<&IShellItem>, hr: HRESULT, new: Option<&IShellItem>) -> Result<()> {
+        if hr.is_ok() {
+            self.out.replace(new.cloned());
         }
         Ok(())
     }
@@ -1313,19 +1328,16 @@ impl IFileOperationProgressSink_Impl for Bin_Impl {
     fn PreRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
     fn PostRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
     fn PreMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
-    /// A file that comes back: the first part is empty.
-    fn PostMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, hr: HRESULT, new: Option<&IShellItem>) -> Result<()> {
-        if let (true, Some(new)) = (hr.is_ok(), new) {
-            self.out.borrow_mut().push((PathBuf::new(), new.clone()));
-        }
-        Ok(())
+    /// A file that comes back.
+    fn PostMoveItem(&self, a: u32, b: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, hr: HRESULT, new: Option<&IShellItem>) -> Result<()> {
+        self.PostDeleteItem(a, b, hr, new)
     }
     fn PreCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
     fn PostCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
-    fn PreDeleteItem(&self, flags: u32, item: Option<&IShellItem>) -> Result<()> {
+    fn PreDeleteItem(&self, flags: u32, _: Option<&IShellItem>) -> Result<()> {
         // Windows tells here if the file goes to the recycle bin.
         if self.safe && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
-            self.stay.borrow_mut().extend(item.and_then(|i| unsafe { place(i) }));
+            self.stay.set(true);
             return Err(E_ABORT.into());
         }
         Ok(())
@@ -1345,80 +1357,66 @@ unsafe fn place(i: &IShellItem) -> Option<PathBuf> {
     p.map(PathBuf::from)
 }
 
-unsafe fn file_operation(flags: FILEOPERATION_FLAGS) -> Result<IFileOperation> {
-    let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-    op.SetOperationFlags(flags | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI)?;
-    Ok(op)
+/// One operation of Windows with one file. Gives the file at its new place, and true when it stays because of `safe`.
+unsafe fn file_operation(flags: FILEOPERATION_FLAGS, safe: bool, f: &dyn Fn(&IFileOperation, &IFileOperationProgressSink) -> Result<()>) -> (Option<IShellItem>, bool) {
+    let (out, stay) = (Rc::new(RefCell::new(None)), Rc::new(Cell::new(false)));
+    let run = || -> Result<()> {
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        op.SetOperationFlags(flags | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI)?;
+        f(&op, &Bin { out: out.clone(), safe, stay: stay.clone() }.into())?;
+        op.PerformOperations()
+    };
+    let _ = run();
+    (out.take(), stay.get())
 }
 
 /// Free bytes at the place of this folder.
 pub fn free_space(folder: &Path) -> Option<u64> {
     let p = folder.ancestors().find(|p| p.is_dir())?;
-    let (name, mut free) = (wide(&p.display().to_string()), 0u64);
+    let (name, mut free) = (wide_path(p), 0u64);
     unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(PCWSTR(name.as_ptr()), Some(&mut free), None, None).ok().map(|_| free) }
 }
 
 /// Move files to the recycle bin. Gives those that `restore` can bring back, and those that stay because of `safe`.
 /// `safe`: a file that cannot go to the recycle bin stays. Without it, Windows deletes such a file.
 pub unsafe fn recycle(paths: &[PathBuf], safe: bool) -> (Vec<Binned>, Vec<PathBuf>) {
-    if safe && paths.len() > 1 {
-        // One file that must stay does not stop the others.
-        let mut all = (vec![], vec![]);
-        for p in paths {
-            let (gone, stay) = recycle(std::slice::from_ref(p), true);
-            all.0.extend(gone);
-            all.1.extend(stay);
+    let mut all = (vec![], vec![]);
+    // One operation for each file: one that must stay does not stop the others.
+    for p in paths {
+        let (gone, stay) = file_operation(FOFX_RECYCLEONDELETE, safe, &|op, sink| op.DeleteItem(&shell_item(p)?, sink));
+        // Windows can write the same path in another way (`RUNNER~1`), and the caller knows only its own.
+        all.0.extend(gone.map(|i| (p.clone(), i)));
+        if stay {
+            all.1.push(p.clone());
         }
-        return all;
     }
-    // One for each file: Windows can write the same path in another way (`RUNNER~1`), and the caller knows only its own.
-    let sinks: Vec<_> = paths.iter().map(|_| (std::rc::Rc::new(RefCell::new(Vec::<Binned>::new())), std::rc::Rc::new(RefCell::new(vec![])))).collect();
-    let run = || -> Result<()> {
-        let op = file_operation(FOFX_RECYCLEONDELETE)?;
-        for (p, (out, stay)) in paths.iter().zip(&sinks) {
-            if let Ok(i) = shell_item(p) {
-                let sink: IFileOperationProgressSink = Bin { out: out.clone(), safe, stay: stay.clone() }.into();
-                op.DeleteItem(&i, &sink)?;
-            }
-        }
-        op.PerformOperations()
-    };
-    if let Err(e) = run() {
-        eprintln!("recycle: {e}");
-    }
-    let gone = paths.iter().zip(&sinks).flat_map(|(p, s)| s.0.take().into_iter().map(|b| (p.clone(), b.1))).collect();
-    (gone, paths.iter().zip(&sinks).filter(|(_, s)| !s.1.borrow().is_empty()).map(|(p, _)| p.clone()).collect())
+    all
 }
 
 /// Bring files back from the recycle bin to their old places. Gives the place of each one now: when another file has
 /// the old name, Windows gives a new one. None: it did not come back.
 pub unsafe fn restore(files: &[Binned]) -> Vec<Option<PathBuf>> {
-    let outs: Vec<_> = files.iter().map(|_| std::rc::Rc::new(RefCell::new(Vec::<Binned>::new()))).collect();
-    let run = || -> Result<()> {
-        let op = file_operation(FOF_RENAMEONCOLLISION)?;
-        for ((p, i), out) in files.iter().zip(&outs) {
-            let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { continue };
-            // The folder of a game can be gone when it was empty.
-            let _ = std::fs::create_dir_all(dir);
-            let name = wide(&name.to_string_lossy());
-            let sink: IFileOperationProgressSink = Bin { out: out.clone(), safe: false, stay: Default::default() }.into();
-            op.MoveItem(i, &shell_item(dir)?, PCWSTR(name.as_ptr()), &sink)?;
+    let mut all = vec![];
+    for (old, item) in files {
+        let bin = place(item);
+        let (Some(dir), Some(name)) = (old.parent(), old.file_name()) else {
+            all.push(None);
+            continue;
+        };
+        // The folder of a game can be gone when it was empty.
+        let _ = std::fs::create_dir_all(dir);
+        let wide = wide_path(name.as_ref());
+        let new = file_operation(FOF_RENAMEONCOLLISION, false, &|op, sink| op.MoveItem(item, &shell_item(dir)?, PCWSTR(wide.as_ptr()), sink)).0;
+        // Windows leaves its note about the old place (`$I...` for the file `$R...`). Without the file it is of no use.
+        if let Some(r) = bin.filter(|r| !r.exists()) {
+            if let Some(n) = r.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("$R")) {
+                let _ = std::fs::remove_file(r.with_file_name(format!("$I{n}")));
+            }
         }
-        op.PerformOperations()
-    };
-    let bin: Vec<Option<PathBuf>> = files.iter().map(|f| place(&f.1)).collect();
-    if let Err(e) = run() {
-        eprintln!("restore: {e}");
+        // The same name is the old place, also when Windows writes the folder in another way.
+        all.push(new.and_then(|i| place(&i)).filter(|p| p.exists()).map(|p| if p.file_name() == Some(name) { old.clone() } else { p }));
     }
-    // Windows leaves its note about the old place (`$I...` for the file `$R...`). Without the file it is of no use.
-    for r in bin.into_iter().flatten().filter(|r| !r.exists()) {
-        if let Some(n) = r.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("$R")) {
-            let _ = std::fs::remove_file(r.with_file_name(format!("$I{n}")));
-        }
-    }
-    let now = |o: &RefCell<Vec<Binned>>| o.borrow().first().and_then(|n| place(&n.1)).filter(|p| p.exists());
-    // The same name is the old place, also when Windows writes the folder in another way.
-    files.iter().zip(&outs).map(|(f, o)| now(o).map(|p| if p.file_name() == f.0.file_name() { f.0.clone() } else { p })).collect()
+    all
 }
 
 /// The mouse carries a file to another program. No picture goes with it, only the normal mouse pointer.
@@ -1840,7 +1838,7 @@ mod tests {
                     while (p.frame.is_none() || p.seeking()) && t.elapsed().as_secs() < 5 {
                         if p.update() {
                             let i = p.frame.as_ref().unwrap();
-                            *black += (small(&i.px, i.w as usize, i.h as usize).iter().all(|v| *v < 8)) as u32;
+                            *black += (small(&i.px, i.w as usize, i.h as usize, i.w as usize, 4).iter().all(|v| *v < 8)) as u32;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(4));
                     }
@@ -1854,7 +1852,7 @@ mod tests {
                     p.seek(t);
                     let ms = wait(&mut p, &mut black);
                     let i = p.frame.as_ref().unwrap();
-                    let now = small(&i.px, i.w as usize, i.h as usize);
+                    let now = small(&i.px, i.w as usize, i.h as usize, i.w as usize, 4);
                     let t = t.min(p.len() - 0.02);
                     out.push(format!("{t:.2}s {ms}ms {:.1}/{:.1}", differ(&now, &exact(path, t).unwrap()), differ(&now, &exact(path, (t - 1.0).max(0.0)).unwrap())));
                 }

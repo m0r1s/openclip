@@ -290,7 +290,7 @@ impl Encoder {
         if let Some(sample) = sample {
             self.pending = self.pending.saturating_sub(1);
             let time = sample.GetSampleTime().unwrap_or(0);
-            mf::bytes(&sample.ConvertToContiguousBuffer()?, |b| sink(b, time))?;
+            mf::data(&sample, &mut |b| sink(b, time))?;
         }
         Ok(())
     }
