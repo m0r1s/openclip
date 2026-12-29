@@ -63,6 +63,8 @@ const MIN: (f32, f32) = (1120.0, 683.0);
 const WIN: (f32, f32) = (1280.0, 773.0);
 /// Height of the title bar.
 const BAR: f32 = 44.0;
+/// How bright the outline of the window is.
+const LINE: f32 = 0.16;
 /// Top of the main panel: the same space under the title bar as at the other sides.
 const TOP: f32 = BAR + GAP;
 /// The place under the mouse, for elements without an own surface. Solid, so no grain shows through.
@@ -520,6 +522,8 @@ struct Ui {
     grow: Option<(R, Instant)>,
     /// While the picture gets smaller, it lies over the whole window. Its place now.
     on_top: Option<(R, f32)>,
+    /// The colours of the buttons close, maximize and minimize.
+    caps: [C; 3],
     /// Windows 11 draws the line around the window. Only it knows where the corners are round.
     framed: bool,
     calm: bool,
@@ -1033,6 +1037,7 @@ impl Ui {
             grow: None,
             on_top: None,
             framed: false,
+            caps: [C(0, 0.0); 3],
             calm: false,
             go_on: false,
             on_video: false,
@@ -1291,7 +1296,16 @@ impl Ui {
         }
         // A thin line around the whole window, like the one below the title bar. At the edges of the screen it is not necessary.
         if self.hwnd.is_invalid() || !(self.framed || IsZoomed(self.hwnd).as_bool()) {
-            c.ring(all.grow(-0.5), 0.0, wa(0.16), 1.0);
+            c.ring(all.grow(-0.5), 0.0, wa(LINE), 1.0);
+        }
+        // The buttons of the window go over the outlines, up to the edge. 2 and not 1: with 150 % a line ends inside a pixel.
+        for (i, col) in self.caps.into_iter().enumerate().filter(|x| x.1 .1 > 0.0) {
+            let x = self.w - 46.0 * (i + 1) as f32;
+            c.fill(r(x, 0.0, 46.0, 2.0), 0.0, col);
+            c.fill(r(x, BAR - 1.0, 46.0, 2.0), 0.0, col);
+            if i == 0 {
+                c.fill(r(self.w - 2.0, 2.0, 2.0, BAR - 3.0), 0.0, col);
+            }
         }
         self.send_wants();
     }
@@ -1409,7 +1423,9 @@ impl Ui {
         for (i, (g, a)) in [('\u{e8bb}', Act::Close), (if max { '\u{e923}' } else { '\u{e922}' }, Act::Max), ('\u{e921}', Act::Min)].into_iter().enumerate() {
             let b = r(self.w - 46.0 * (i + 1) as f32, 0.0, 46.0, BAR);
             let k = self.lit(b, &a).min(1.0);
-            c.fill(b, 0.0, C(if a == Act::Close { 0xc42b1c } else { HOVER }, k));
+            // The outlines around it are a part of the button, see `draw`. The grey is the one of the outline.
+            self.caps[i] = C(if a == Act::Close { 0xc42b1c } else { mix(FRAME, WHITE, LINE).0 }, k);
+            c.fill(b, 0.0, self.caps[i]);
             c.native_glyph(g, b, mix(C(0xd0d0d0, 1.0), WHITE, k));
         }
 
@@ -5580,7 +5596,7 @@ fn xy(lp: LPARAM) -> (i32, i32) {
 /// The line that Windows 11 draws around a window, in the colour of our own line. False: this Windows has no such line.
 unsafe fn frame_line(hwnd: HWND, on: bool) -> bool {
     // The colour is grey, so the order of red and blue does not matter. The other number means "no line".
-    let v = if on { mix(FRAME, wa(1.0), 0.16).0 } else { 0xffff_fffe };
+    let v = if on { mix(FRAME, WHITE, LINE).0 } else { 0xffff_fffe };
     DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &v as *const _ as *const _, 4).is_ok()
 }
 
@@ -6131,6 +6147,11 @@ fn shots(out: &Path, clips: &Path) {
         };
         let (w, h) = WIN;
         snap(&mut ui, "01-library.png", w, h);
+        for (i, name) in ["close", "max", "min"].iter().enumerate() {
+            ui.mouse = (w - 23.0 - 46.0 * i as f32, 20.0);
+            snap(&mut ui, &format!("01-window-{name}.png"), w, h);
+        }
+        ui.mouse = (-1.0, -1.0);
         let cards: Vec<(R, PathBuf)> = ui.hits.iter().filter_map(|x| if let Act::Open(p) = &x.1 { Some((x.0, p.clone())) } else { None }).collect();
         let Some((card, first)) = cards.get(1).cloned() else {
             println!("no clips in {}", clips.display());
