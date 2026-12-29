@@ -16,7 +16,8 @@
 //! it shows the pictures later, not earlier. So the picture never gets one. Files with B frames have
 //! negative display offsets instead, which all players read correctly.
 
-use crate::audio::{Aac, FRAME, PARTS, RATE};
+use crate::aac::Aac;
+use crate::audio::{FRAME, PARTS, RATE};
 use crate::mp4::{self, add_run, bx, edts, mdhd, mp4a, mvhd, stss, table, u16b, u32b, zeros, MATRIX};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -1072,7 +1073,7 @@ pub fn is_h264(src: &Path) -> bool {
 fn own_sound(t: &mut Track, read: &mut dyn FnMut(f64, f64) -> io::Result<Vec<f32>>, len: f64, gain: f32, from: f64, bitrate: u32) -> io::Result<()> {
     let bitrate = if bitrate > 0 { bitrate } else { crate::audio::AAC_BITRATE };
     let fail = |e: windows::core::Error| bad(&e.message());
-    let mut aac = Aac::with(bitrate).map_err(fail)?;
+    let mut aac = Aac::new(bitrate).map_err(fail)?;
     let mut data = vec![];
     let mut sizes = vec![];
     let mut put = |f: &[u8]| {

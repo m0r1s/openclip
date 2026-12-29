@@ -2,6 +2,7 @@
 //! A hotkey saves the last N seconds to an MP4 file.
 #![windows_subsystem = "windows"]
 
+mod aac;
 mod app;
 mod dust;
 mod audio;

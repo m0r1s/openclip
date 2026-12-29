@@ -9,14 +9,13 @@
 //! puts the packet at the sample position of that time. Positions without
 //! a packet stay silent. Thus silence gaps and lost devices cannot shift the sound.
 
-use crate::mf;
+use crate::aac::Aac;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::core::{implement, Interface, Result, GUID, HRESULT, PCWSTR};
+use windows::core::{implement, Interface, Result, HRESULT, PCWSTR};
 use windows::Win32::Media::Audio::*;
-use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 pub const RATE: i64 = 48000;
@@ -31,8 +30,6 @@ pub const SILENT_FRAME: [u8; 9] = [0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x2
 /// The encoder must get this number of silent frames before the audio thread stops it.
 /// Then the encoder holds no sound from before, and the change is not audible.
 const SILENT_BEFORE_SKIP: u32 = 4;
-
-const CLSID_AAC_ENCODER: GUID = GUID::from_u128(0x93AF0C51_2275_45d2_A35B_F2BA21CAED00);
 
 /// The last seconds of AAC frames. Frame k has the number `first + position`.
 pub struct AudioRing {
@@ -635,93 +632,6 @@ impl Drop for Pump {
     }
 }
 
-pub struct Aac {
-    mft: IMFTransform,
-    time: i64,
-    // One input and one output sample, used again for each frame.
-    in_buf: IMFMediaBuffer,
-    in_sample: IMFSample,
-    out_buf: IMFMediaBuffer,
-    out_sample: IMFSample,
-}
-
-impl Aac {
-    pub fn new() -> Result<Self> {
-        Self::with(AAC_BITRATE)
-    }
-
-    /// The encoder of Windows knows 96, 128, 160 and 192 kbit/s.
-    pub fn with(bitrate: u32) -> Result<Self> {
-        unsafe {
-            let mft: IMFTransform = CoCreateInstance(&CLSID_AAC_ENCODER, None, CLSCTX_INPROC_SERVER)?;
-            let kind = |sub, bytes| -> Result<IMFMediaType> {
-                let t = mf::media_type(&MFMediaType_Audio, sub)?;
-                t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-                t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
-                t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-                t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes)?;
-                Ok(t)
-            };
-            let inp = kind(&MFAudioFormat_PCM, RATE as u32 * 4)?;
-            inp.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-            mft.SetInputType(0, &inp, 0)?;
-            let out = kind(&MFAudioFormat_AAC, bitrate / 8)?;
-            out.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?; // raw AAC frames
-            out.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?; // AAC-LC
-            mft.SetOutputType(0, &out, 0)?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            let out_size = mft.GetOutputStreamInfo(0)?.cbSize.max(4096);
-            let in_buf = MFCreateMemoryBuffer(FRAME as u32 * 4)?;
-            let in_sample = MFCreateSample()?;
-            in_sample.AddBuffer(&in_buf)?;
-            let out_buf = MFCreateMemoryBuffer(out_size)?;
-            let out_sample = MFCreateSample()?;
-            out_sample.AddBuffer(&out_buf)?;
-            Ok(Aac { mft, time: 0, in_buf, in_sample, out_buf, out_sample })
-        }
-    }
-
-    /// Encode one block of 1024 stereo samples. Each finished AAC frame goes to `sink`.
-    pub fn encode(&mut self, pcm: &[i16], sink: &mut dyn FnMut(&[u8])) -> Result<()> {
-        unsafe {
-            let bytes = pcm.len() * 2;
-            let mut p = std::ptr::null_mut();
-            self.in_buf.Lock(&mut p, None, None)?;
-            std::ptr::copy_nonoverlapping(pcm.as_ptr() as *const u8, p, bytes);
-            self.in_buf.Unlock()?;
-            self.in_buf.SetCurrentLength(bytes as u32)?;
-            let dur = (pcm.len() as i64 / 2) * 10_000_000 / RATE;
-            self.in_sample.SetSampleTime(self.time)?;
-            self.in_sample.SetSampleDuration(dur)?;
-            self.time += dur;
-            self.mft.ProcessInput(0, &self.in_sample, 0)?;
-            loop {
-                self.out_buf.SetCurrentLength(0)?;
-                let mut out = [MFT_OUTPUT_DATA_BUFFER {
-                    pSample: std::mem::ManuallyDrop::new(Some(self.out_sample.clone())),
-                    ..Default::default()
-                }];
-                let mut status = 0;
-                let r = self.mft.ProcessOutput(0, &mut out, &mut status);
-                let _ = std::mem::ManuallyDrop::take(&mut out[0].pSample);
-                let _ = std::mem::ManuallyDrop::take(&mut out[0].pEvents);
-                match r {
-                    Ok(()) => {
-                        mf::bytes(&self.out_buf, |b| {
-                            if !b.is_empty() {
-                                sink(b);
-                            }
-                        })?;
-                    }
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-    }
-}
-
 /// The encoder with the silence rule: silence costs no encoder work.
 pub struct Coder {
     aac: Aac,
@@ -731,7 +641,7 @@ pub struct Coder {
 
 impl Coder {
     pub fn new() -> Result<Self> {
-        Ok(Coder { aac: Aac::new()?, silent: Arc::from(&SILENT_FRAME[..]), silent_run: 0 })
+        Ok(Coder { aac: Aac::new(AAC_BITRATE)?, silent: Arc::from(&SILENT_FRAME[..]), silent_run: 0 })
     }
     /// For a part that starts with silence. The first frames of a new encoder are not `SILENT_FRAME`.
     pub fn new_quiet() -> Result<Self> {
@@ -1026,8 +936,9 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use windows::Win32::Media::MediaFoundation::*;
 
     /// Opens the sound of each output device for a moment. No microphone.
     #[test]
@@ -1063,7 +974,7 @@ mod tests {
         }).join().unwrap();
     }
 
-    fn adts(out: &mut Vec<u8>, f: &[u8]) {
+    pub fn adts(out: &mut Vec<u8>, f: &[u8]) {
         let len = f.len() + 7;
         out.extend_from_slice(&[
             0xff,
@@ -1334,7 +1245,7 @@ mod tests {
             crate::recorder::QueryThreadCycleTime(windows::Win32::System::Threading::GetCurrentThread(), &mut c);
             c
         };
-        let mut aac = Aac::new().unwrap();
+        let mut aac = Aac::new(AAC_BITRATE).unwrap();
         let mut seed = 12345u32;
         let mut phase = 0f32;
         let mut make = |pcm: &mut [i16]| {
