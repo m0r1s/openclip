@@ -208,7 +208,7 @@ struct Source {
     dev_id: String,
     check_at: i64,
     /// The result of a device open that runs on a helper thread.
-    pending: Option<crate::queue::Receiver<Result<Opened>>>,
+    pending: Option<crate::queue::Receiver<std::result::Result<Opened, Failed>>>,
 }
 
 /// Windows tells us when the user changes the default device. Its flag goes to true then.
@@ -235,10 +235,20 @@ impl IMMNotificationClient_Impl for DeviceNews_Impl {
     }
 }
 
-/// Ends the messages also when the audio thread stops with an error.
-struct Listen<'a>(&'a IMMDeviceEnumerator, IMMNotificationClient);
+/// The list of devices with its messages. They end also when the audio thread stops with an error.
+struct Listen(IMMDeviceEnumerator, IMMNotificationClient, bool);
 
-impl Drop for Listen<'_> {
+impl Listen {
+    unsafe fn new(moved: &Arc<AtomicBool>) -> Result<Listen> {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let news = DeviceNews(moved.clone()).into();
+        // Without the messages the look at the device stays at one per second.
+        let told = en.RegisterEndpointNotificationCallback(&news).is_ok();
+        Ok(Listen(en, news, told))
+    }
+}
+
+impl Drop for Listen {
     fn drop(&mut self) {
         unsafe {
             let _ = self.0.UnregisterEndpointNotificationCallback(&self.1);
@@ -299,17 +309,25 @@ unsafe impl Send for Opened {}
 
 /// Open the device. This can take many seconds on some PCs (measured: up to 14 s).
 /// Thus it runs on a short helper thread, and the mixer continues with silence.
-fn open_device(flow: EDataFlow, want: &str) -> Result<Opened> {
+/// An error comes with the call that failed: many of them can give the same number.
+fn open_device(flow: EDataFlow, want: &str) -> std::result::Result<Opened, Failed> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let r = open_device_inner(flow, want);
+        let mut step = "MMDeviceEnumerator";
+        let r = open_device_inner(flow, want, &mut step).map_err(|e| (step, e));
         CoUninitialize();
         r
     }
 }
 
+type Failed = (&'static str, windows::core::Error);
+
+fn no_device((step, e): &Failed) -> String {
+    format!("no device works now: {step}: {e}")
+}
+
 /// For the log: the name of the device with this id, or why there is none.
-fn note_device(flow: EDataFlow, id: Result<String>) {
+fn note_device(flow: EDataFlow, id: std::result::Result<String, Failed>) {
     if !crate::log::is_on() {
         return;
     }
@@ -322,16 +340,18 @@ fn note_device(flow: EDataFlow, id: Result<String>) {
         };
         crate::log::note(match id {
             Ok(id) => format!("{what}: {}", name(&id).unwrap_or("a device without a name".into())),
-            Err(e) => format!("{what}: no device works now: {e}"),
+            Err(e) => format!("{what}: {}", no_device(&e)),
         });
         CoUninitialize();
     }
 }
 
-unsafe fn open_device_inner(flow: EDataFlow, want: &str) -> Result<Opened> {
+unsafe fn open_device_inner(flow: EDataFlow, want: &str, step: &mut &'static str) -> Result<Opened> {
     {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        *step = "GetDefaultAudioEndpoint";
         let (dev, id) = device(&en, flow, want)?;
+        *step = "Activate";
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
         // Windows converts the device format to our format.
         let wfx = FORMAT;
@@ -339,8 +359,11 @@ unsafe fn open_device_inner(flow: EDataFlow, want: &str) -> Result<Opened> {
         if flow == eRender {
             flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
         }
+        *step = "Initialize";
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10_000_000, 0, &wfx, None)?;
+        *step = "GetService";
         let cap: IAudioCaptureClient = client.GetService()?;
+        *step = "Start";
         client.Start()?;
         Ok(Opened(client, cap, id))
     }
@@ -709,12 +732,11 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
     println!("thread audio {}", unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
     unsafe {
         let freq = frequency();
-        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         *sh.waker.lock().unwrap() = Some(std::thread::current());
         let moved = Arc::new(AtomicBool::new(false));
-        let news = Listen(&en, DeviceNews(moved.clone()).into());
-        // Without the messages the look at the device stays at one per second.
-        let told = en.RegisterEndpointNotificationCallback(&news.1).is_ok();
+        let mut list = Listen::new(&moved)?;
+        // No device worked. When Windows starts its audio service again, the list from before can stay dead.
+        let mut stale = false;
         let mut coder = Coder::new()?;
         // The game or all desktop sound, and the microphone, with their lanes. Lane 1 is the voice chat.
         let mut sources: Vec<(Source, usize)> = Vec::new();
@@ -822,17 +844,24 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
                             s.dev_id = o.2;
                             s.pending = None;
                             sh.opens.fetch_add(1, Ordering::Relaxed);
+                            // Only now: while the audio service hangs, a new list could hang too.
+                            if let Some(l) = stale.then(|| Listen::new(&moved).ok()).flatten() {
+                                (list, stale) = (l, false);
+                                // A change since the last look had no message.
+                                moved.store(true, Ordering::Relaxed);
+                            }
                         }
                         Err(crate::queue::RecvError::Empty) => {}
-                        _ => s.pending = None,
+                        _ => (s.pending, stale) = (None, true),
                     }
                 }
                 // Follow a change of the default device: after a message, and each 10 s to be sure.
                 // Each second while there is no device.
                 mark(1);
                 if now >= s.check_at && s.pending.is_none() {
-                    s.check_at = now + if told && s.client.is_some() { freq * 10 } else { freq };
-                    let current = device(&en, s.flow, &s.want).map(|d| d.1).unwrap_or_default();
+                    s.check_at = now + if list.2 && s.client.is_some() { freq * 10 } else { freq };
+                    let current = device(&list.0, s.flow, &s.want).map(|d| d.1).unwrap_or_default();
+                    stale |= current.is_empty();
                     if s.client.is_none() || current != s.dev_id {
                         let (tx, rx) = crate::queue::channel();
                         let (flow, want) = (s.flow, s.want.clone());
@@ -940,6 +969,34 @@ pub mod tests {
     use super::*;
     use windows::Win32::Media::MediaFoundation::*;
 
+    /// The log tells which call failed. On 2026-12-29 it had only the number.
+    #[test]
+    fn the_failed_call_is_named() {
+        let t = no_device(&("Activate", windows::Win32::Foundation::E_INVALIDARG.into()));
+        assert!(t.starts_with("no device works now: Activate: ") && t.contains("0x80070057"), "{t}");
+    }
+
+    /// A new list of devices takes the place of the old one, as after a time without sound. Opens no device.
+    #[test]
+    fn a_new_list_of_devices() {
+        std::thread::spawn(|| unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let moved = Arc::new(AtomicBool::new(false));
+            {
+                let mut list = Listen::new(&moved).unwrap();
+                let old = Arc::strong_count(&moved);
+                for _ in 0..20 {
+                    list = Listen::new(&moved).unwrap();
+                }
+                // The old ones get no messages, and nothing of them stays.
+                assert_eq!(Arc::strong_count(&moved), old);
+                drop(list);
+            }
+            assert_eq!(Arc::strong_count(&moved), 1);
+            CoUninitialize();
+        }).join().unwrap();
+    }
+
     /// Opens the sound of each output device for a moment. No microphone.
     #[test]
     #[ignore]
@@ -1010,7 +1067,7 @@ pub mod tests {
                 (*p.add(i * 2), *p.add(i * 2 + 1)) = (x, x);
             }
             r.ReleaseBuffer(n, 0).unwrap();
-            let device = open_device_inner(eRender, "").unwrap();
+            let device = open_device_inner(eRender, "", &mut "").unwrap();
             let pump = Pump::start(voice);
             let start = (qpc() as i128 * 10_000_000 / freq as i128) as i64;
             let to_pos = |ts: i64| ((ts - start) as i128 * RATE as i128 / 10_000_000) as i64;

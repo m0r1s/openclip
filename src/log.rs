@@ -84,15 +84,53 @@ pub fn last_step() -> &'static str {
     *STEP.lock().unwrap()
 }
 
-/// Does this line go into the file? A fault that comes again every two seconds must not fill it.
-fn again(last: &mut (String, u32), text: &str) -> Option<String> {
-    if last.0 == text {
-        last.1 += 1;
-        let tens = 10u32.pow(last.1.ilog10());
-        return (last.1 >= 10 && last.1 == tens).then(|| format!("The same, {} times now", last.1));
+/// A line that the file has already.
+struct Same {
+    text: String,
+    count: u32,
+    /// How often it came without a full line in the file.
+    hidden: u32,
+    at: Instant,
+}
+
+/// Does this line go into the file? A fault that comes again every two seconds must not fill it, also when
+/// the lines of two faults take turns. `list`: the last lines, the newest one at the end.
+fn again(list: &mut Vec<Same>, text: &str, now: Instant) -> Option<String> {
+    let mut count = 1;
+    if let Some(i) = list.iter().position(|s| s.text == text) {
+        // No other line came between.
+        let alone = i + 1 == list.len() && list[..i].iter().all(|s| s.hidden == 0);
+        // Two events that take turns slowly are no fault. Each one keeps its time in the file.
+        if alone || now.duration_since(list[i].at) <= Duration::from_secs(10) {
+            let s = &mut list[i];
+            (s.at, s.count) = (now, s.count + 1);
+            count = s.count;
+            if alone || count >= 10 {
+                s.hidden += 1;
+                let which = if alone { String::new() } else { format!(": {text}") };
+                return (count >= 10 && count == 10u32.pow(count.ilog10())).then(|| format!("The same, {count} times now{which}"));
+            }
+        }
     }
-    let was = std::mem::replace(last, (text.to_string(), 1));
-    Some(if was.1 > 1 { format!("(The line before came {} times)\r\n{text}", was.1) } else { text.to_string() })
+    let before: String = hidden(list).iter().map(|l| format!("{l}\r\n")).collect();
+    list.retain(|s| s.text != text);
+    if list.len() == 8 {
+        list.remove(0);
+    }
+    list.push(Same { text: text.into(), count, hidden: 0, at: now });
+    Some(before + text)
+}
+
+/// What the file does not tell yet about lines that came again.
+fn hidden(list: &mut [Same]) -> Vec<String> {
+    let last = list.len().wrapping_sub(1);
+    let alone = list.iter().filter(|s| s.hidden > 0).count() == 1;
+    let tell = |(i, s): (usize, &mut Same)| match std::mem::take(&mut s.hidden) {
+        0 => None,
+        n if alone && i == last => Some(format!("(The line before came {} times)", n + 1)),
+        n => Some(format!("(Came {n} more times: {})", s.text)),
+    };
+    list.iter_mut().enumerate().filter_map(tell).collect()
 }
 
 /// Never waits: neither the recording nor its new start after a fault may depend on the disk.
@@ -113,11 +151,11 @@ fn send(job: Job) {
 
 /// The one thread of this process that writes.
 fn writer(jobs: Receiver<Job>, path: &Path) {
-    let mut last = Default::default();
+    let mut last = vec![];
     for job in jobs {
         match job {
             Job::Line(start, text, bad) => {
-                if let Some(t) = again(&mut last, &text) {
+                if let Some(t) = again(&mut last, &text, Instant::now()) {
                     let lines: String = t.lines().map(|l| line(&start, l)).collect();
                     append(path, &lines, bad);
                 }
@@ -142,13 +180,10 @@ fn writer(jobs: Receiver<Job>, path: &Path) {
     }
 }
 
-fn repetitions(last: &mut (String, u32)) -> String {
-    let (_, count) = std::mem::take(last);
-    if count > 1 {
-        line(&stamp(false), &format!("(The line before came {count} times)"))
-    } else {
-        String::new()
-    }
+fn repetitions(last: &mut Vec<Same>) -> String {
+    let out = hidden(last).iter().map(|l| line(&stamp(false), l)).collect();
+    last.clear();
+    out
 }
 
 /// Before a process ends: waits until the lines are in the file, but not for a disk that hangs.
@@ -427,14 +462,51 @@ mod tests {
 
     #[test]
     fn the_same_line_again() {
-        let mut last = Default::default();
+        let (mut last, now) = (vec![], Instant::now());
         let mut got = vec![];
         for _ in 0..250 {
-            got.extend(again(&mut last, "a"));
+            got.extend(again(&mut last, "a", now));
         }
         assert_eq!(got, ["a", "The same, 10 times now", "The same, 100 times now"]);
-        assert_eq!(again(&mut last, "b").unwrap(), "(The line before came 250 times)\r\nb");
-        assert_eq!(again(&mut last, "c").unwrap(), "c");
+        assert_eq!(again(&mut last, "b", now).unwrap(), "(The line before came 250 times)\r\nb");
+        assert_eq!(again(&mut last, "c", now).unwrap(), "c");
+    }
+
+    /// 2026-12-29: no sound device worked for an hour. Two lines each second pushed all older lines out.
+    #[test]
+    fn two_faults_take_turns() {
+        let (mut last, start) = (vec![], Instant::now());
+        let mut got = vec![];
+        for i in 0..3400u64 {
+            let now = start + Duration::from_millis(i * 1020);
+            // Sometimes the second one is faster.
+            let two = if i % 90 == 7 { ["mic", "desktop"] } else { ["desktop", "mic"] };
+            two.iter().for_each(|t| got.extend(again(&mut last, t, now)));
+            if i == 2000 {
+                got.extend(again(&mut last, "screen 3", now));
+            }
+        }
+        let end = again(&mut last, "it works", start + Duration::from_secs(3470)).unwrap();
+        let all = got.join("\r\n");
+        assert!(all.lines().count() < 40, "{all}");
+        assert!(all.contains("The same, 1000 times now: mic"), "{all}");
+        assert!(all.ends_with("more times: mic)\r\nscreen 3"), "{all}");
+        assert_eq!(end, "(Came 1399 more times: desktop)\r\n(Came 1399 more times: mic)\r\nit works");
+    }
+
+    /// The user goes from one screen to another: each time counts.
+    #[test]
+    fn slow_events_stay() {
+        let (mut last, start) = (vec![], Instant::now());
+        for i in 0..100u64 {
+            let t = ["screen 1", "screen 2"][i as usize % 2];
+            assert_eq!(again(&mut last, t, start + Duration::from_secs(i * 6)).unwrap(), t);
+        }
+        // Many different lines: the list stays short.
+        for i in 0..100 {
+            again(&mut last, &format!("line {i}"), start + Duration::from_secs(600)).unwrap();
+        }
+        assert_eq!(last.len(), 8);
     }
 
     #[test]
