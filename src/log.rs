@@ -326,7 +326,7 @@ pub fn begin(why: &str, s: &Settings) {
     }
     let mut first = format!("OpenClip {}\r\n", crate::update::VERSION);
     let (why, s) = (line(&stamp(false), why), s.clone());
-    std::thread::spawn(move || {
+    crate::go(move || {
         for l in unsafe { pc() } {
             first.push_str(&format!("  {}\r\n", private(&l)));
         }

@@ -33,7 +33,7 @@ pub struct Status(Sender<Option<Playing>>);
 impl Status {
     pub fn new() -> Status {
         let (tx, rx) = channel();
-        std::thread::spawn(move || run(rx));
+        crate::go(move || run(rx));
         Status(tx)
     }
 

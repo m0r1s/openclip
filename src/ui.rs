@@ -999,11 +999,11 @@ impl Ui {
         let queue = Arc::new(Queue::default());
         for _ in 0..3 {
             let (q, d) = (queue.clone(), dt.clone());
-            std::thread::spawn(move || thumbs(q, d, h));
+            crate::go(move || thumbs(q, d, h));
         }
         let tell = dt.clone();
-        std::thread::spawn(move || worker(jr, dt, h, w1));
-        std::thread::spawn(move || worker(sr, dt2, h, w2));
+        crate::go(move || worker(jr, dt, h, w1));
+        crate::go(move || worker(sr, dt2, h, w2));
         let mut ui = Ui {
             hwnd,
             g: Gfx::new()?,
@@ -4874,7 +4874,7 @@ impl Ui {
 
     fn in_thread(&self, f: impl FnOnce(&dyn Fn(Done)) + Send + 'static) {
         let (done, h) = (self.tell.clone(), self.hwnd.0 as isize);
-        std::thread::spawn(move || {
+        crate::go(move || {
             f(&|d| {
                 let _ = done.send(d);
                 unsafe {

@@ -571,7 +571,7 @@ impl Pump {
     fn start(pid: u32) -> Pump {
         let p = Pump { pid, waiting: Default::default(), quit: Default::default(), state: Default::default() };
         let (waiting, quit, state) = (p.waiting.clone(), p.quit.clone(), p.state.clone());
-        std::thread::spawn(move || unsafe {
+        crate::go(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             if let Err(e) = Pump::run(pid, &waiting, &quit, &state) {
                 println!("voice chat track: {e}");
@@ -836,7 +836,7 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
                     if s.client.is_none() || current != s.dev_id {
                         let (tx, rx) = std::sync::mpsc::channel();
                         let (flow, want) = (s.flow, s.want.clone());
-                        std::thread::spawn(move || {
+                        crate::go(move || {
                             let r = open_device(flow, &want);
                             let id = r.as_ref().map(|o| o.2.clone()).map_err(|e| e.clone());
                             let _ = tx.send(r);

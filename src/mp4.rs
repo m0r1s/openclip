@@ -74,11 +74,23 @@ pub fn annexb_to_avcc(src: &[u8], out: &mut Vec<u8>, sps: &mut Vec<u8>, pps: &mu
     key
 }
 
+/// One box: its length, its name and what `f` writes. Only the two small calls are in the program for each box.
+#[inline(always)]
 pub fn bx(out: &mut Vec<u8>, name: &[u8; 4], f: impl FnOnce(&mut Vec<u8>)) {
-    let s = out.len();
+    let s = open_box(out, name);
+    f(out);
+    close_box(out, s);
+}
+
+#[inline(never)]
+fn open_box(out: &mut Vec<u8>, name: &[u8; 4]) -> usize {
     out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(name);
-    f(out);
+    out.len() - 8
+}
+
+#[inline(never)]
+fn close_box(out: &mut Vec<u8>, s: usize) {
     let n = (out.len() - s) as u32;
     out[s..s + 4].copy_from_slice(&n.to_be_bytes());
 }

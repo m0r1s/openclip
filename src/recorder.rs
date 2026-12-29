@@ -390,7 +390,7 @@ fn save_clip(cfg: &Config, shared: &Arc<Shared>, ring: &ring::Ring, from: u64, n
     let open = Open::new();
     let shared2 = shared.clone();
     let ash = sound.cloned();
-    std::thread::spawn(move || {
+    crate::go(move || {
         let t = Instant::now();
         let path = clip_path(&folder, &name, game.as_deref(), time);
         let _ = std::fs::create_dir_all(path.parent().unwrap());
@@ -533,7 +533,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         let sh2 = sh.clone();
         let desktop = cfg.desktop_audio.then(|| cfg.sound_device.clone());
         let mic = cfg.mic.then(|| cfg.mic_device.clone());
-        let thread = std::thread::spawn(move || {
+        let thread = crate::go(move || {
             // After an error the sound starts again. The part between is silent, and all stays in sync.
             while let Err(e) = audio::run(sh2.clone(), start, desktop.as_deref(), mic.as_deref()) {
                 eprintln!("audio stopped: {e}");

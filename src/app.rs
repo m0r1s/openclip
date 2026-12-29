@@ -321,7 +321,7 @@ impl App {
         let quit = Arc::new(AtomicBool::new(false));
         self.mouse = Some(quit.clone());
         let hwnd = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
+        crate::go(move || {
             // The user can still hold the button that they chose just now.
             let mut was = vec![true; keys.len()];
             while !quit.load(Ordering::Relaxed) {
@@ -401,7 +401,7 @@ impl App {
         self.sized = crate::screens::list().iter().find(|s| if now.is_empty() { (s.at.0, s.at.1) == (0, 0) } else { s.name == *now }).map(|s| (s.at.2, s.at.3));
         self.guard = Default::default();
         let (cfg, shared) = (config(&self.settings), self.shared.clone());
-        self.thread = Some(std::thread::spawn(move || recorder::run(cfg, shared)));
+        self.thread = Some(crate::go(move || recorder::run(cfg, shared)));
     }
 
     /// Which game is in front? Every two seconds, for the length of the buffer.

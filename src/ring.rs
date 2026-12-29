@@ -159,7 +159,7 @@ impl Writer {
         let todo = Arc::new(Queue::default());
         let parts = todo.clone();
         let (tell, done) = channel();
-        std::thread::spawn(move || {
+        crate::go(move || {
             let (mut v, mut bad) = (vec![], false);
             while let Some((first, frames)) = parts.next() {
                 v.clear();

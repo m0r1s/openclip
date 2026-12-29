@@ -120,7 +120,7 @@ fn test_mode(args: &[String]) {
     shared.window.store(windows.first().copied().unwrap_or(0), Ordering::Relaxed);
     let s2 = shared.clone();
     *shared.screen.lock().unwrap() = screens.first().cloned().unwrap_or_default();
-    let rec = std::thread::spawn(move || recorder::run(cfg, s2));
+    let rec = go(move || recorder::run(cfg, s2));
     let parts = screens.len().max(windows.len()).max(1);
     let part = std::time::Duration::from_secs(seconds as u64) / parts as u32;
     std::thread::sleep(part);
@@ -140,6 +140,14 @@ fn test_mode(args: &[String]) {
     }
     shared.quit.store(true, Ordering::Relaxed);
     let _ = rec.join();
+}
+
+/// Start a thread. `std` has all of its code for each kind of closure again, so there is only one kind here.
+pub fn go(f: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+    fn start(f: Box<dyn FnOnce() + Send>) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(f)
+    }
+    start(Box::new(f))
 }
 
 /// The moment the program started. Used to measure the start time.

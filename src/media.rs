@@ -684,7 +684,7 @@ impl Tracks {
 
     fn start(self: &Arc<Self>, path: &Path) {
         let (me, path) = (self.clone(), path.to_path_buf());
-        std::thread::spawn(move || unsafe {
+        crate::go(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let list = tracks_to_play(&path, &|| !me.now.lock().unwrap().quit).unwrap_or_default();
             me.now.lock().unwrap().on = Some(!list.is_empty());
@@ -706,7 +706,7 @@ impl Tracks {
     /// The same for the separate sounds: game, voice and microphone.
     fn start_parts(self: &Arc<Self>, path: &Path) {
         let (me, path) = (self.clone(), path.to_path_buf());
-        std::thread::spawn(move || unsafe {
+        crate::go(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             me.serve(&|from| {
                 let one = |i| {
@@ -1135,7 +1135,7 @@ impl Player {
         let start = Arc::new(Start::default());
         let (me, file, h) = (start.clone(), path.to_path_buf(), hwnd.0 as isize);
         let (g, p, t) = (gain.clone(), parts.clone(), tracks.clone());
-        std::thread::spawn(move || unsafe {
+        crate::go(move || unsafe {
             // No CoUninitialize: the player still needs COM after the end of this thread.
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             me.run(&file, h, msg, Louder { gain: g, parts: p, tracks: t, ty: Default::default(), held: Default::default() });

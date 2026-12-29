@@ -98,7 +98,7 @@ impl Film {
         let (sh, w) = (shared.clone(), waiting.clone());
         let mut film = Film { to, thread: None, waiting, last, from: n, shared: shared.clone() };
         frames.iter().for_each(|f| film.frame(f));
-        film.thread = Some(std::thread::spawn(move || run(s, rx, w, sh)));
+        film.thread = Some(crate::go(move || run(s, rx, w, sh)));
         film
     }
 
@@ -775,7 +775,7 @@ pub fn rescue_later(folder: PathBuf, name: Naming, shared: Arc<Shared>) {
     if BUSY.swap(true, Ordering::Relaxed) {
         return;
     }
-    std::thread::spawn(move || {
+    crate::go(move || {
         loop {
             let known = folders();
             let mut again = false;
