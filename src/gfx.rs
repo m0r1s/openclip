@@ -123,7 +123,7 @@ pub struct Gfx {
     font: Option<IDWriteFontCollection>,
     pub wic: IWICImagingFactory,
     formats: RefCell<HashMap<(u32, bool, u8), IDWriteTextFormat>>,
-    native: RefCell<HashMap<u32, IDWriteTextFormat>>,
+    native: RefCell<Option<IDWriteTextFormat>>,
     icons: RefCell<HashMap<usize, ID2D1PathGeometry>>,
     round: ID2D1StrokeStyle,
 }
@@ -323,16 +323,7 @@ impl Surface {
         }
         let (mut dx, mut dy) = (96.0, 96.0);
         rt.GetDpi(&mut dx, &mut dy);
-        let tile = rt.CreateBitmap(
-            D2D_SIZE_U { width: N as u32, height: N as u32 },
-            Some(px.as_ptr() as *const _),
-            (N * 4) as u32,
-            &D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: dx,
-                dpiY: dy,
-            },
-        )?;
+        let tile = bitmap(&rt, N as u32, N as u32, Some(&px), D2D1_ALPHA_MODE_PREMULTIPLIED, (dx, dy))?;
         let grain = rt.CreateBitmapBrush(
             &tile,
             Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
@@ -379,6 +370,12 @@ impl Surface {
     pub fn canvas<'a>(&'a self, g: &'a Gfx) -> Canvas<'a> {
         Canvas { s: self, g }
     }
+}
+
+unsafe fn bitmap(rt: &ID2D1RenderTarget, w: u32, h: u32, px: Option<&[u8]>, alpha: D2D1_ALPHA_MODE, dpi: (f32, f32)) -> Result<ID2D1Bitmap> {
+    assert!(px.map_or(true, |p| p.len() >= (w * h * 4) as usize));
+    let p = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: alpha }, dpiX: dpi.0, dpiY: dpi.1 };
+    rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, px.map(|p| p.as_ptr() as *const _), if px.is_some() { w * 4 } else { 0 }, &p)
 }
 
 pub struct Canvas<'a> {
@@ -441,14 +438,6 @@ impl Canvas<'_> {
         self.place((p.0 + p.2 * dx, p.1, p.2));
         f();
         self.place(p);
-    }
-
-    pub unsafe fn keep(&self) {
-        self.s.keep();
-    }
-
-    pub fn drop_old(&self) {
-        self.s.drop_old();
     }
 
     /// The part `b` of the picture from `keep`, over the new one.
@@ -562,27 +551,14 @@ impl Canvas<'_> {
     }
 
     /// A glyph of the Windows symbol font: the real minimize, maximize and close signs.
-    pub unsafe fn native_glyph(&self, ch: char, b: R, size: f32, c: C) {
-        let key = (size * 10.0) as u32;
-        let have = self.g.native.borrow().get(&key).cloned();
-        let f = match have {
-            Some(f) => f,
-            None => {
-                let Ok(f) = self.g.dw.CreateTextFormat(
-                    w!("Segoe MDL2 Assets"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-us"),
-                ) else {
-                    return;
-                };
+    pub unsafe fn native_glyph(&self, ch: char, b: R, c: C) {
+        let f = match &mut *self.g.native.borrow_mut() {
+            Some(f) => f.clone(),
+            none => {
+                let Ok(f) = self.g.dw.CreateTextFormat(w!("Segoe MDL2 Assets"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10.0, w!("en-us")) else { return };
                 let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                self.g.native.borrow_mut().insert(key, f.clone());
-                f
+                none.insert(f).clone()
             }
         };
         let mut u = [0u16; 2];
@@ -694,18 +670,7 @@ impl Canvas<'_> {
             }
         }
         let out: Vec<u8> = px.iter().flat_map(|p| [p[0] as u8, p[1] as u8, p[2] as u8, 255]).collect();
-        let Ok(bmp) = self.s.rt.CreateBitmap(
-            D2D_SIZE_U { width: w as u32, height: h as u32 },
-            Some(out.as_ptr() as *const _),
-            w as u32 * 4,
-            &D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            },
-        ) else {
-            return;
-        };
+        let Ok(bmp) = bitmap(&self.s.rt, w as u32, h as u32, Some(&out), D2D1_ALPHA_MODE_IGNORE, (96.0, 96.0)) else { return };
         if let Ok(br) = self.s.rt.CreateBitmapBrush(&bmp, None, None) {
             let off = MORE as f32 * CELL;
             br.SetTransform(&Matrix3x2 { M11: CELL, M12: 0.0, M21: 0.0, M22: CELL, M31: b.x - off, M32: b.y - off });
@@ -716,13 +681,7 @@ impl Canvas<'_> {
 
     /// Pixels with multiplied alpha that are new in each frame.
     pub unsafe fn pixels(&self, px: &[u8], w: usize, h: usize, b: R) {
-        let p = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        assert!(px.len() >= w * h * 4);
-        if let Ok(bmp) = self.s.rt.CreateBitmap(D2D_SIZE_U { width: w as u32, height: h as u32 }, Some(px.as_ptr() as *const _), w as u32 * 4, &p) {
+        if let Ok(bmp) = bitmap(&self.s.rt, w as u32, h as u32, Some(px), D2D1_ALPHA_MODE_PREMULTIPLIED, (96.0, 96.0)) {
             self.s.rt.DrawBitmap(&bmp, Some(&b.d2()), self.s.alpha.get(), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         }
     }
@@ -738,12 +697,7 @@ impl Canvas<'_> {
         let (bmp, mut y) = match old {
             Some(c) => (c.1, c.2),
             None => {
-                let p = D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                };
-                let Ok(x) = self.s.rt.CreateBitmap(D2D_SIZE_U { width: img.w, height: img.h }, None, 0, &p) else { return false };
+                let Ok(x) = bitmap(&self.s.rt, img.w, img.h, None, D2D1_ALPHA_MODE_IGNORE, (96.0, 96.0)) else { return false };
                 (x, 0)
             }
         };

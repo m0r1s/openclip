@@ -236,31 +236,31 @@ pub unsafe fn set_autostart(on: bool) {
     let _ = RegCloseKey(key);
 }
 
-impl App {
-    fn config(&self) -> Config {
-        let s = &self.settings;
-        Config {
-            fps: s.fps,
-            clip_seconds: s.longest(),
-            rc: crate::encoder::RateControl::Quality(s.quality),
-            quality: Some(s.quality),
-            height: s.height,
-            folder: s.folder.clone(),
-            desktop_audio: s.desktop_audio,
-            mic: s.mic,
-            sound_device: s.sound_device.clone(),
-            mic_device: s.mic_device.clone(),
-            disk: s.disk,
-            only_game: s.only_game,
-            test: false,
-            probe: 0,
-            trim: true,
-            no_fill: false,
-            no_direct: false,
-            no_shader: false,
-        }
+/// What the recorder needs from the settings.
+pub fn config(s: &Settings) -> Config {
+    Config {
+        fps: s.fps,
+        clip_seconds: s.longest(),
+        rc: crate::encoder::RateControl::Quality(s.quality),
+        quality: Some(s.quality),
+        height: s.height,
+        folder: s.folder.clone(),
+        desktop_audio: s.desktop_audio,
+        mic: s.mic,
+        sound_device: s.sound_device.clone(),
+        mic_device: s.mic_device.clone(),
+        disk: s.disk,
+        only_game: s.only_game,
+        test: false,
+        probe: 0,
+        trim: true,
+        no_fill: false,
+        no_direct: false,
+        no_shader: false,
     }
+}
 
+impl App {
     fn naming(&self) -> recorder::Naming {
         let s = &self.settings;
         recorder::Naming { pattern: s.name.clone(), date: s.date, folders: s.folders }
@@ -400,7 +400,7 @@ impl App {
         let now = &self.screen_now;
         self.sized = crate::screens::list().iter().find(|s| if now.is_empty() { (s.at.0, s.at.1) == (0, 0) } else { s.name == *now }).map(|s| (s.at.2, s.at.3));
         self.guard = Default::default();
-        let (cfg, shared) = (self.config(), self.shared.clone());
+        let (cfg, shared) = (config(&self.settings), self.shared.clone());
         self.thread = Some(std::thread::spawn(move || recorder::run(cfg, shared)));
     }
 

@@ -81,10 +81,8 @@ impl Dust {
         let step = cell as usize;
         for (n, p) in pieces.iter().enumerate() {
             let seed = n as u32 * 7 + 1;
-            let mut j = 0;
-            while j < p.h {
-                let mut i = 0;
-                while i < p.w {
+            for j in (0..p.h).step_by(step) {
+                for i in (0..p.w).step_by(step) {
                     // The middle of the square gives the colour.
                     let at = ((j + step / 2).min(p.h - 1) * p.w + (i + step / 2).min(p.w - 1)) * 4;
                     let col = [p.px[at], p.px[at + 1], p.px[at + 2], p.px[at + 3]];
@@ -108,9 +106,7 @@ impl Dust {
                             col,
                         });
                     }
-                    i += step;
                 }
-                j += step;
             }
         }
         (!grains.is_empty()).then(|| Dust { grains, buf: vec![0; w * h * 4], w, h, x: x0, y: y0, cell, scale, t: 0.0 })

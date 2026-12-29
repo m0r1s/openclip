@@ -434,16 +434,10 @@ impl Settings {
 
     /// Does the recorder need a new start for these settings?
     pub fn restarts(&self, new: &Settings) -> bool {
-        let mut a = self.clone();
-        (a.record_vk, a.record_mods, a.limit_gb) = (new.record_vk, new.record_mods, new.limit_gb);
-        (a.popup, a.sound, a.volume, a.mic_volume) = (new.popup, new.sound, new.volume, new.mic_volume);
-        (a.updates, a.told, a.sort, a.column, a.log) = (new.updates, new.told.clone(), new.sort, new.column, new.log);
-        (a.name, a.date, a.folders, a.corner) = (new.name.clone(), new.date, new.folders, new.corner);
-        (a.discord, a.discord_mb, a.screen, a.games) = (new.discord, new.discord_mb, new.screen.clone(), new.games.clone());
         // The buffer depends only on the longest clip.
-        let same = a.longest() == new.longest();
-        a.set_keys(new.keys());
-        a != *new || !same
+        let part = |s: &Settings| (s.fps, s.height, s.quality, s.desktop_audio, s.mic, s.disk, s.only_game, s.unread, s.longest());
+        let names = |s: &Settings| [s.folder.clone().into(), s.sound_device.clone().into(), s.mic_device.clone().into()] as [std::ffi::OsString; 3];
+        part(self) != part(new) || names(self) != names(new)
     }
 
     /// The key that starts and stops a recording. It has no length.
@@ -457,6 +451,18 @@ impl Settings {
         }
         let first = v.remove(0);
         (self.hotkey_vk, self.hotkey_mods, self.clip_seconds, self.more) = (first.vk, first.mods, first.seconds, v);
+    }
+
+    /// The clip length of key `i`.
+    pub fn set_length(&mut self, i: usize, seconds: u32) {
+        match i {
+            0 => self.clip_seconds = seconds,
+            _ => {
+                if let Some(k) = self.more.get_mut(i - 1) {
+                    k.seconds = seconds;
+                }
+            }
+        }
     }
 
     /// The buffer must hold the longest clip.

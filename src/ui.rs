@@ -354,6 +354,13 @@ enum Line {
     Part(usize),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Face {
+    Flat,
+    White,
+    Red,
+}
+
 /// What the save button shows.
 #[derive(Clone, Copy, PartialEq, Hash)]
 enum Pill {
@@ -1190,9 +1197,9 @@ impl Ui {
         if self.keep {
             self.keep = false;
             if self.mo.still || self.mo.snap {
-                c.drop_old();
+                c.s.drop_old();
             } else {
-                c.keep();
+                c.s.keep();
             }
         }
         self.size = (self.w, self.h);
@@ -1208,7 +1215,7 @@ impl Ui {
         #[cfg(test)]
         tests::FRAMES.with(|f| f.borrow_mut().push((Instant::now(), k)));
         if k >= 1.0 {
-            c.drop_old();
+            c.s.drop_old();
         }
         let all = r(0.0, 0.0, self.w, self.h);
 
@@ -1343,26 +1350,33 @@ impl Ui {
     }
 
     unsafe fn button(&mut self, c: &Canvas, b: R, icon: Option<&'static str>, text: &str, a: Act, white: bool) {
-        let k = self.lit(b, &a);
-        // A pressed button goes in a little.
-        c.group(1.0, 0.0, 1.0 - 0.06 * (k - 1.0).max(0.0), b, || self.button_face(c, b, icon, text, white, k));
+        self.press(c, b, icon, text, a, if white { Face::White } else { Face::Flat });
     }
 
-    unsafe fn button_face(&self, c: &Canvas, b: R, icon: Option<&'static str>, text: &str, white: bool, k: f32) {
-        if white {
-            c.fill(b, 8.0, mix(mix(C(0xe6e6e6, 1.0), WHITE, k), C(0xc4c4c4, 1.0), (k - 1.0) * 1.4));
-        } else {
-            c.flat(b, 8.0, k);
-        }
-        let fg = if white { INK } else { TEXT };
-        let tw = if text.is_empty() { 0.0 } else { c.g.text_width(text, 13.0, true) };
-        let iw = if icon.is_some() { Canvas::icon_size(13.0) } else { 0.0 };
-        let gap = if tw > 0.0 && iw > 0.0 { 7.0 } else { 0.0 };
-        let x = b.x + (b.w - tw - iw - gap) / 2.0;
-        if let Some(i) = icon {
-            c.icon_text(i, r(x, b.y, iw, b.h), 13.0, true, fg);
-        }
-        c.text(text, r(x + iw + gap, b.y - 0.5, tw + 2.0, b.h), 13.0, true, Al::L, fg);
+    /// Red is for errors and for delete.
+    unsafe fn red_button(&mut self, c: &Canvas, b: R, icon: Option<&'static str>, text: &str, a: Act) {
+        self.press(c, b, icon, text, a, Face::Red);
+    }
+
+    unsafe fn press(&mut self, c: &Canvas, b: R, icon: Option<&'static str>, text: &str, a: Act, face: Face) {
+        let k = self.lit(b, &a);
+        // A pressed button goes in a little.
+        c.group(1.0, 0.0, 1.0 - 0.06 * (k - 1.0).max(0.0), b, || {
+            match face {
+                Face::Flat => c.flat(b, 8.0, k),
+                Face::White => c.fill(b, 8.0, mix(mix(C(0xe6e6e6, 1.0), WHITE, k), C(0xc4c4c4, 1.0), (k - 1.0) * 1.4)),
+                Face::Red => c.fill(b, 8.0, mix(RED, C(0xff8f8a, 1.0), k)),
+            }
+            let fg = if face == Face::Flat { TEXT } else { INK };
+            let tw = if text.is_empty() { 0.0 } else { c.g.text_width(text, 13.0, true) };
+            let iw = if icon.is_some() { Canvas::icon_size(13.0) } else { 0.0 };
+            let gap = if tw > 0.0 && iw > 0.0 { 7.0 } else { 0.0 };
+            let x = b.x + (b.w - tw - iw - gap) / 2.0;
+            if let Some(i) = icon {
+                c.icon_text(i, r(x, b.y, iw, b.h), 13.0, true, fg);
+            }
+            c.text(text, r(x + iw + gap, b.y - 0.5, tw + 2.0, b.h), 13.0, true, Al::L, fg);
+        });
     }
 
     /// A place on a line, as a part of its length. When the line itself changes its length, the place moves with it.
@@ -1393,7 +1407,7 @@ impl Ui {
             let b = r(self.w - 46.0 * (i + 1) as f32, 0.0, 46.0, BAR);
             let k = self.lit(b, &a).min(1.0);
             c.fill(b, 0.0, C(if a == Act::Close { 0xc42b1c } else { HOVER }, k));
-            c.native_glyph(g, b, 10.0, mix(C(0xd0d0d0, 1.0), WHITE, k));
+            c.native_glyph(g, b, mix(C(0xd0d0d0, 1.0), WHITE, k));
         }
 
         // Save button: a white pill with the same height and text as the three views. Its sign shows what the recorder does.
@@ -1956,7 +1970,7 @@ impl Ui {
         if self.s.sort == 2 {
             // This order needs the length of all clips, also of those that are not on the screen.
             for p in self.clips.iter().filter(|c| c.len.is_none()).map(|c| c.path.clone()).collect::<Vec<_>>() {
-                self.ask_thumb(&p);
+                self.ask_thumb(&p, false);
             }
         }
         // The first picture of this view comes complete. After that, new cards fade in.
@@ -2041,7 +2055,7 @@ impl Ui {
             if seen {
                 order += 1;
                 if self.hidden(&clip.path) {
-                    self.ask_thumb(&clip.path);
+                    self.ask_thumb(&clip.path, false);
                 } else {
                     c.group(a, 26.0 * (1.0 - a), 0.95 + 0.05 * a, b, || self.card(c, b, ih, clip));
                 }
@@ -2050,7 +2064,7 @@ impl Ui {
                     land = Some(r(b.x + 6.0, b.y + 6.0, b.w - 12.0, ih));
                 }
             } else if b.bottom() > p.y - p.h && b.y < p.bottom() + p.h {
-                self.ask_ahead(&clip.path);
+                self.ask_thumb(&clip.path, true);
             }
         }
         let rows = (last + 1).div_ceil(cols as usize) as f32;
@@ -2116,21 +2130,6 @@ impl Ui {
         self.ghost = was;
     }
 
-    /// Red is for errors and for delete.
-    unsafe fn red_button(&mut self, c: &Canvas, b: R, icon: Option<&'static str>, text: &str, a: Act) {
-        let k = self.lit(b, &a);
-        c.group(1.0, 0.0, 1.0 - 0.06 * (k - 1.0).max(0.0), b, || {
-            c.fill(b, 8.0, mix(RED, C(0xff8f8a, 1.0), k));
-            let tw = c.g.text_width(text, 13.0, true);
-            let iw = if icon.is_some() { Canvas::icon_size(13.0) + 7.0 } else { 0.0 };
-            let x = b.x + (b.w - tw - iw) / 2.0;
-            if let Some(i) = icon {
-                c.icon_text(i, r(x, b.y, iw, b.h), 13.0, true, INK);
-            }
-            c.text(text, r(x + iw, b.y - 0.5, tw + 2.0, b.h), 13.0, true, Al::L, INK);
-        });
-    }
-
     /// "Delete this clip?" in the middle of the window.
     unsafe fn draw_confirm(&mut self, c: &Canvas, all: R) {
         let open = self.confirm.is_some();
@@ -2184,22 +2183,16 @@ impl Ui {
         }
     }
 
-    fn ask_thumb(&mut self, p: &Path) {
+    /// `ahead`: a clip that comes on the screen when the user scrolls a little more.
+    fn ask_thumb(&mut self, p: &Path, ahead: bool) {
         if self.asked.insert(p.to_path_buf()) {
-            self.want.push(p.to_path_buf());
-        }
-    }
-
-    /// A clip that comes on the screen when the user scrolls a little more.
-    fn ask_ahead(&mut self, p: &Path) {
-        if self.asked.insert(p.to_path_buf()) {
-            self.ahead.push(p.to_path_buf());
+            (if ahead { &mut self.ahead } else { &mut self.want }).push(p.to_path_buf());
         }
     }
 
     /// The small picture of a clip. It fades in when it is ready.
     unsafe fn thumb(&mut self, c: &Canvas, clip: &Clip, t: R, rad: f32) {
-        self.ask_thumb(&clip.path);
+        self.ask_thumb(&clip.path, false);
         c.fill(t, rad, WELL);
         let k = match self.img_at.get(&clip.path) {
             Some(i) if !self.mo.still => (i.elapsed().as_secs_f32() / 0.12).min(1.0),
@@ -2747,10 +2740,8 @@ impl Ui {
         if rad > 0.0 {
             c.edge(at, rad, wa(0.18), wa(0.08));
         }
-        if k >= 1.0 && now.is_some() && self.last_pic.take().is_some() {
-            if let Some(s) = &self.surf {
-                s.forget("last");
-            }
+        if k >= 1.0 && now.is_some() {
+            self.last_pic = None;
         }
         self.video_at = v;
         v
@@ -2864,7 +2855,7 @@ impl Ui {
             if y > p.bottom() || y + step < p.y {
                 // The next ones above and below are ready before they are visible.
                 if y < p.bottom() + 1.5 * p.h && y + step > p.y - 1.5 * p.h {
-                    self.ask_ahead(&clip.path);
+                    self.ask_thumb(&clip.path, true);
                 }
                 continue;
             }
@@ -2875,7 +2866,7 @@ impl Ui {
             let o = self.mo.on(("pon", &clip.path), on, 36.0);
             self.pick_at.push((clip.path.clone(), t));
             if self.hidden(&clip.path) {
-                self.ask_thumb(&clip.path);
+                self.ask_thumb(&clip.path, false);
                 continue;
             }
             self.thumb(c, clip, t, 7.0);
@@ -3237,12 +3228,11 @@ impl Ui {
     }
 
     unsafe fn seg(&mut self, c: &Canvas, right: f32, y: f32, list: &[(u32, &str)], now: u32, act: &dyn Fn(u32) -> Act) {
-        self.seg_in(c, right, y, list, now, act, f32::MAX);
+        self.seg_in(c, right, y, list, now, act, f32::MAX)
     }
 
     /// `room` = the most width it can have. With little room the parts come closer together.
-    /// Returns the place of the last part.
-    unsafe fn seg_in(&mut self, c: &Canvas, right: f32, y: f32, list: &[(u32, &str)], now: u32, act: &dyn Fn(u32) -> Act, room: f32) -> R {
+    unsafe fn seg_in(&mut self, c: &Canvas, right: f32, y: f32, list: &[(u32, &str)], now: u32, act: &dyn Fn(u32) -> Act, room: f32) {
         let text: Vec<f32> = list.iter().map(|x| c.g.text_width(x.1, 12.5, true)).collect();
         let pad = ((room - 6.0 - text.iter().sum::<f32>()) / list.len() as f32).clamp(5.0, 22.0).floor();
         let ws: Vec<f32> = text.iter().map(|t| t + pad).collect();
@@ -3265,8 +3255,6 @@ impl Ui {
             c.text(t, r(q.x, q.y - 0.5, q.w, q.h), 12.5, on, Al::C, mix(SUB, WHITE, k.max(s)));
             x += ws[i];
         }
-        let last = ws[ws.len() - 1];
-        r(x - last, b.y + 3.0, last, 26.0)
     }
 
     unsafe fn switch(&mut self, c: &Canvas, right: f32, y: f32, on: bool, a: Act) {
@@ -3282,6 +3270,16 @@ impl Ui {
         c.fill(r(x - 8.0 - long / 2.0, b.y + 4.0, 16.0 + long, 16.0), 8.0, mix(C(0x6a6a6a, 1.0), INK, k));
     }
 
+    /// The last line of a list. `line` = how much of the thin line above it is there.
+    unsafe fn add_line(&mut self, c: &Canvas, q: R, text: &str, a: Act, line: f32) {
+        let k = self.lit(q, &a);
+        c.fill(q, 0.0, wa(0.035 * k));
+        c.fill(r(q.x + 1.0, q.y, q.w - 2.0, 1.0), 0.0, wa(0.06 * line));
+        let col = mix(SUB, WHITE, k);
+        c.icon_text(icons::PLUS, r(q.x + 18.0, q.y, 32.0, q.h), 13.5, false, col);
+        c.text(text, r(q.x + 46.0, q.y - 0.5, 200.0, q.h), 13.5, false, Al::L, col);
+    }
+
     /// One line for each key: the key, its clip length and a cross. `first` is the place of the first line.
     unsafe fn key_lines(&mut self, c: &Canvas, first: R, keys: &[settings::Key]) {
         let (x, w) = (first.x, first.w);
@@ -3291,12 +3289,7 @@ impl Ui {
         if keys.len() < settings::KEYS {
             let y = self.mo.px("keyadd", first.y + self.scroll + keys.len() as f32 * first.h, 36.0) - self.scroll;
             let q = r(x, y, w, first.h);
-            let k = self.lit(q, &Act::KeyAdd);
-            c.fill(q, 0.0, wa(0.035 * k));
-            c.fill(r(x + 1.0, y, w - 2.0, 1.0), 0.0, wa(0.06));
-            let col = mix(SUB, WHITE, k);
-            c.icon_text(icons::PLUS, r(x + 18.0, y, 32.0, q.h), 13.5, false, col);
-            c.text("Add a length", r(x + 46.0, y - 0.5, 200.0, q.h), 13.5, false, Al::L, col);
+            self.add_line(c, q, "Add a length", Act::KeyAdd, 1.0);
         }
         for (i, (k, id)) in keys.iter().zip(ids).enumerate() {
             let y = self.mo.px(("keyy", id), first.y + self.scroll + i as f32 * first.h, 36.0) - self.scroll;
@@ -3342,12 +3335,8 @@ impl Ui {
         let y = self.mo.px("gameadd", first.y + self.scroll + list.len() as f32 * first.h, 36.0) - self.scroll;
         let q = r(x, y, w, first.h);
         self.games_at = q;
-        let k = self.lit(q, &Act::GameMenu);
-        c.fill(q, 0.0, wa(0.035 * k));
-        c.fill(r(x + 1.0, y, w - 2.0, 1.0), 0.0, wa(0.06 * self.mo.on("gameline", !list.is_empty(), 36.0)));
-        let col = mix(SUB, WHITE, k);
-        c.icon_text(icons::PLUS, r(x + 18.0, y, 32.0, q.h), 13.5, false, col);
-        c.text("Add a missing game", r(x + 46.0, y - 0.5, 200.0, q.h), 13.5, false, Al::L, col);
+        let line = self.mo.on("gameline", !list.is_empty(), 36.0);
+        self.add_line(c, q, "Add a missing game", Act::GameMenu, line);
         for (i, (exe, name)) in list.iter().enumerate() {
             let y = self.mo.px(("gamey", exe), first.y + self.scroll + i as f32 * first.h, 36.0) - self.scroll;
             let a = self.mo.enter(("gamein", exe), if self.is_new() { -1.0 } else { 0.0 }, 36.0);
@@ -4573,16 +4562,19 @@ impl Ui {
         self.stats_at = (std::mem::replace(&mut self.stats_time, Instant::now()), was);
     }
 
-    unsafe fn browse(&mut self) {
-        let Ok(dialog) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else { return };
-        let _ = dialog.SetOptions(FOS_PICKFOLDERS);
-        if dialog.Show(self.hwnd).is_err() {
-            return; // cancelled
-        }
-        let Ok(p) = dialog.GetResult().and_then(|i| i.GetDisplayName(SIGDN_FILESYSPATH)) else { return };
+    /// Ask for a folder or for a program file. None: the user stopped.
+    unsafe fn choose(&self, folder: bool) -> Option<String> {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = if folder { dialog.SetOptions(FOS_PICKFOLDERS) } else { dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Programs"), pszSpec: w!("*.exe") }]) };
+        dialog.Show(self.hwnd).ok()?;
+        let p = dialog.GetResult().and_then(|i| i.GetDisplayName(SIGDN_FILESYSPATH)).ok()?;
         let path = p.to_string().unwrap_or_default();
         CoTaskMemFree(Some(p.0 as *const _));
-        if !path.is_empty() {
+        Some(path)
+    }
+
+    unsafe fn browse(&mut self) {
+        if let Some(path) = self.choose(true).filter(|p| !p.is_empty()) {
             let mut n = self.s.clone();
             n.folder = path.into();
             self.apply(n);
@@ -4591,15 +4583,7 @@ impl Ui {
 
     /// Ask for the program file of a game.
     unsafe fn browse_game(&mut self) {
-        let Ok(dialog) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else { return };
-        let _ = dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Programs"), pszSpec: w!("*.exe") }]);
-        if dialog.Show(self.hwnd).is_err() {
-            return; // cancelled
-        }
-        let Ok(p) = dialog.GetResult().and_then(|i| i.GetDisplayName(SIGDN_FILESYSPATH)) else { return };
-        let path = p.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(p.0 as *const _));
-        if path.to_lowercase().ends_with(".exe") {
+        if let Some(path) = self.choose(false).filter(|p| p.to_lowercase().ends_with(".exe")) {
             let name = games::name_of(&path, &games::known_path());
             self.act(Act::GameAdd(path, name));
         }
@@ -4708,11 +4692,7 @@ impl Ui {
             // `seconds` is the last length that had a meaning.
             Field::Length(i) if keep => {
                 let mut n = self.s.clone();
-                let mut k = n.keys();
-                if let Some(k) = k.get_mut(i) {
-                    k.seconds = self.ink.seconds;
-                }
-                n.set_keys(k);
+                n.set_length(i, self.ink.seconds);
                 self.apply(n);
             }
             Field::Game(i) if keep && !t.trim().is_empty() => {
@@ -5226,13 +5206,7 @@ impl Ui {
                 let now = length_short(now);
                 return self.open_field(Field::Length(i), &now);
             }
-            Act::Length(i, v) => {
-                let mut k = n.keys();
-                if let Some(k) = k.get_mut(i) {
-                    k.seconds = v;
-                }
-                n.set_keys(k);
-            }
+            Act::Length(i, v) => n.set_length(i, v),
             Act::KeyAdd => {
                 self.capture_key = None;
                 n.more.extend(n.next_key());
@@ -5492,27 +5466,18 @@ impl Ui {
             }
         }
         match k {
-            VK_UP | VK_DOWN if self.menu.is_some() => {
-                let list: Vec<Act> = self.hits.iter().map(|h| h.1.clone()).filter(|a| !matches!(a, Act::Nothing | Act::CloseMenu)).collect();
-                let n = list.len().max(1);
-                let i = match (self.focus.as_ref().and_then(|f| list.iter().position(|a| a == f)), k == VK_DOWN) {
-                    (None, down) => if down { 0 } else { n - 1 },
-                    (Some(i), true) => (i + 1) % n,
-                    (Some(i), false) => (i + n - 1) % n,
+            // The arrows go through an open menu, and Tab through all that has no other key.
+            VK_UP | VK_DOWN | VK_TAB if k == VK_TAB || self.menu.is_some() => {
+                let tab = k == VK_TAB;
+                let skip = |a: &Act| matches!(a, Act::Nothing | Act::CloseMenu) || tab && matches!(a, Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) | Act::Pan);
+                let list: Vec<Act> = self.hits.iter().map(|h| h.1.clone()).filter(|a| !skip(a)).collect();
+                let (n, back) = (list.len().max(1), if tab { shift } else { k == VK_UP });
+                let i = match self.focus.as_ref().and_then(|f| list.iter().position(|a| a == f)) {
+                    None => if back && !tab { n - 1 } else { 0 },
+                    Some(i) => (i + if back { n - 1 } else { 1 }) % n,
                 };
-                self.focus = list.get(i).cloned();
-            }
-            VK_TAB => {
-                let list: Vec<Act> = self.hits.iter().map(|h| h.1.clone()).filter(|a| !matches!(a, Act::Nothing | Act::CloseMenu | Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) | Act::Pan)).collect();
-                if !list.is_empty() {
-                    let at = self.focus.as_ref().and_then(|f| list.iter().position(|a| a == f));
-                    let n = list.len();
-                    let i = match (at, shift) {
-                        (None, _) => 0,
-                        (Some(i), false) => (i + 1) % n,
-                        (Some(i), true) => (i + n - 1) % n,
-                    };
-                    self.focus = Some(list[i].clone());
+                if !tab || !list.is_empty() {
+                    self.focus = list.get(i).cloned();
                 }
             }
             VK_RETURN => {
@@ -7191,7 +7156,7 @@ mod tests {
             ready(&mut ui);
             let t = Instant::now();
             while !ui.imgs.contains_key(&new) && t.elapsed().as_secs() < 5 {
-                ui.ask_thumb(&new);
+                ui.ask_thumb(&new, false);
                 ui.send_wants();
                 wait(&mut ui, 20);
             }

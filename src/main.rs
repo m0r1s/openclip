@@ -41,26 +41,7 @@ use std::sync::atomic::Ordering;
 /// It records for that time, saves one clip, prints numbers and stops.
 fn test_mode(args: &[String]) {
     let d = settings::Settings::default();
-    let mut cfg = recorder::Config {
-        fps: d.fps,
-        clip_seconds: d.clip_seconds,
-        rc: RateControl::Quality(d.quality),
-        quality: Some(d.quality),
-        height: 0,
-        folder: d.folder,
-        desktop_audio: true,
-        mic: false,
-        sound_device: String::new(),
-        mic_device: String::new(),
-        disk: false,
-        only_game: false,
-        test: true,
-        probe: 0,
-        trim: false,
-        no_fill: false,
-        no_direct: false,
-        no_shader: false,
-    };
+    let mut cfg = recorder::Config { test: true, trim: false, ..app::config(&d) };
     let mut seconds = 10;
     // The length of the clip. 0 = the length of the buffer.
     let mut save = 0;
