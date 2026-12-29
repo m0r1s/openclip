@@ -9,7 +9,7 @@ use crate::app::{WINDOW_CLASS, WM_APP_COMMAND};
 use crate::settings::Settings;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use crate::queue::{channel, Receiver, RecvError, Sender};
 use std::time::Duration;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
@@ -48,9 +48,14 @@ fn run(rx: Receiver<Option<Playing>>) {
     loop {
         // Without a new state: look from time to time if Discord started, or started again.
         match rx.recv_timeout(Duration::from_secs(if want.is_some() { 20 } else { 3600 })) {
-            Ok(w) => want = rx.try_iter().last().unwrap_or(w),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+            Ok(w) => {
+                want = w;
+                while let Ok(newer) = rx.try_recv() {
+                    want = newer;
+                }
+            }
+            Err(RecvError::Empty) => {}
+            Err(RecvError::Disconnected) => return,
         }
         let Some(p) = &want else {
             pipe = None;

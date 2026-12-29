@@ -7,7 +7,7 @@ use crate::num::F;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use crate::queue::{sync_channel, Receiver, Sender, TrySendError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PCWSTR};
@@ -28,7 +28,7 @@ const GB: f64 = (1u64 << 30) as f64;
 /// Off in tests, and until `open` read the settings.
 static ON: AtomicBool = AtomicBool::new(false);
 static WHO: OnceLock<&str> = OnceLock::new();
-static QUEUE: OnceLock<SyncSender<Job>> = OnceLock::new();
+static QUEUE: OnceLock<Sender<Job>> = OnceLock::new();
 /// The last step of the start. An error of Windows does not tell where it happened.
 static STEP: Mutex<&str> = Mutex::new("");
 
@@ -38,7 +38,7 @@ enum Job {
     /// The reason, and the facts about the PC.
     Facts(String, String),
     /// Flush repetitions and an optional final crash report before replying.
-    Done(SyncSender<()>, Option<String>),
+    Done(Sender<()>, Option<String>),
 }
 
 pub fn path() -> PathBuf {
@@ -159,7 +159,7 @@ pub fn finish(most: Duration) {
 }
 
 /// True: all lines are in the file.
-fn written(q: &SyncSender<Job>, most: Duration, crash: Option<String>) -> bool {
+fn written(q: &Sender<Job>, most: Duration, crash: Option<String>) -> bool {
     let end = Instant::now() + most;
     let (tell, done) = sync_channel(1);
     let mut job = Job::Done(tell, crash);
@@ -529,7 +529,7 @@ mod tests {
             q.send(Job::Line(String::new(), format!("last {i}"), false)).unwrap();
         }
         std::thread::scope(|s| {
-            let (tell, held) = sync_channel(1);
+            let (tell, mut held) = sync_channel(1);
             let p = &p;
             s.spawn(move || {
                 let _alone = Alone::wait();
@@ -537,7 +537,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1300));
                 assert!(!p.exists(), "written while another process has the file");
             });
-            held.recv().unwrap();
+            held.next().unwrap();
             assert!(!written(&q, Duration::from_millis(50), None));
             s.spawn(move || writer(jobs, p));
             assert!(written(&q, Duration::from_secs(10), None));

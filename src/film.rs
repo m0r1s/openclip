@@ -17,7 +17,7 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use crate::queue::{channel, Receiver, RecvError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, SYSTEMTIME, WPARAM};
@@ -222,14 +222,14 @@ fn take(w: &mut Writer, rx: Receiver<Msg>, waiting: &AtomicU64, shared: &Shared)
             }
             Ok(Msg::End(n)) => end = Some(n),
             // The recorder hangs, and the program made a new one.
-            Err(RecvTimeoutError::Timeout) if shared.quit.load(Ordering::Relaxed) => {
+            Err(RecvError::Empty) if shared.quit.load(Ordering::Relaxed) => {
                 quiet += 1;
                 if quiet > 3 {
                     end = Some(0);
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => end = Some(0),
+            Err(RecvError::Empty) => {}
+            Err(RecvError::Disconnected) => end = Some(0),
         }
         if w.batch.len() >= w.s.fps as usize / 2 {
             w.see_game(&shared.film_game.lock().unwrap());

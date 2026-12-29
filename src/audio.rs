@@ -208,7 +208,7 @@ struct Source {
     dev_id: String,
     check_at: i64,
     /// The result of a device open that runs on a helper thread.
-    pending: Option<std::sync::mpsc::Receiver<Result<Opened>>>,
+    pending: Option<crate::queue::Receiver<Result<Opened>>>,
 }
 
 /// Windows tells us when the user changes the default device. Its flag goes to true then.
@@ -357,7 +357,7 @@ const FORMAT: WAVEFORMATEX = WAVEFORMATEX {
 };
 
 #[implement(IActivateAudioInterfaceCompletionHandler)]
-struct Ready(std::sync::mpsc::Sender<()>);
+struct Ready(crate::queue::Sender<()>);
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for Ready_Impl {
     fn ActivateCompleted(&self, _: Option<&IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
@@ -388,7 +388,7 @@ fn open_program(pid: u32, only: bool) -> Result<Opened> {
             },
         };
         let v = Blob { vt: 65, zero: [0; 3], size: std::mem::size_of_val(&p) as u32, data: &p };
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = crate::queue::channel();
         let done: IActivateAudioInterfaceCompletionHandler = Ready(tx).into();
         let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&v as *const Blob as *const _), &done)?;
         if rx.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
@@ -823,7 +823,7 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
                             s.pending = None;
                             sh.opens.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(crate::queue::RecvError::Empty) => {}
                         _ => s.pending = None,
                     }
                 }
@@ -834,7 +834,7 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
                     s.check_at = now + if told && s.client.is_some() { freq * 10 } else { freq };
                     let current = device(&en, s.flow, &s.want).map(|d| d.1).unwrap_or_default();
                     if s.client.is_none() || current != s.dev_id {
-                        let (tx, rx) = std::sync::mpsc::channel();
+                        let (tx, rx) = crate::queue::channel();
                         let (flow, want) = (s.flow, s.want.clone());
                         crate::go(move || {
                             let r = open_device(flow, &want);

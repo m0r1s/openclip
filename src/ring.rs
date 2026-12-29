@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
-use std::sync::mpsc::{channel, Receiver};
+use crate::queue::{channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// The bytes of one frame.
@@ -169,7 +169,7 @@ impl Writer {
                 match store.write(&v) {
                     Ok(b) => {
                         bad = false;
-                        drop(tell.send((first, b)));
+                        let _ = tell.send((first, b));
                     }
                     // One line for all errors in a row.
                     Err(e) => {

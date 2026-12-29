@@ -24,6 +24,7 @@ mod mp4;
 mod mirror;
 mod only;
 mod order;
+mod queue;
 mod recorder;
 mod ring;
 mod screens;
