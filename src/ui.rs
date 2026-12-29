@@ -4398,9 +4398,9 @@ impl Ui {
                         }
                         None => {
                             // The changes stay, so the user can try again.
-                            let (pieces, gain, parts) = (self.pieces.clone(), self.gain, self.parts);
-                            let steps = std::mem::take(&mut self.steps);
                             if here && self.player.is_none() {
+                                let (gain, parts) = (self.gain, self.parts);
+                                let (pieces, steps) = (std::mem::take(&mut self.pieces), std::mem::take(&mut self.steps));
                                 self.show(View { page: Page::Editor, clip: Some(old) });
                                 (self.pieces, self.gain, self.parts, self.steps) = (pieces, gain, parts, steps);
                                 self.set_gain(gain);
@@ -7558,6 +7558,11 @@ mod tests {
             pull(Act::End(1, false), 1.0, false);
             is(&[(0.0, len)]);
             assert_eq!(ui.pieces.len(), 2);
+            // A new clip that cannot be saved: nothing in the editor is different, and Ctrl+Z still works.
+            let was = ui.steps.len();
+            ui.tell.send(Done::Cut(first.clone(), None, false)).unwrap();
+            ui.worker_results();
+            assert!(was > 0 && ui.steps.len() == was && ui.pieces.len() == 2);
             // Two parts that touch: each side can be pulled away again.
             shot("6-touch");
             pull(Act::End(0, true), 1.0, false);
