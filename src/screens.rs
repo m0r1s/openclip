@@ -4,7 +4,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -107,10 +107,8 @@ pub unsafe fn work_area(name: &str) -> (RECT, HMONITOR) {
 
 /// Windows that say nothing about where the user works: the desktop, the taskbar, and the popup and the menu of OpenClip.
 unsafe fn counts(h: HWND) -> bool {
-    let mut b = [0u16; 64];
-    let n = GetClassNameW(h, &mut b).max(0) as usize;
-    let c = String::from_utf16_lossy(&b[..n]);
-    n > 0 && !["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging"].contains(&c.as_str()) && (!c.starts_with("openclip_") || c == "openclip_ui")
+    let c = crate::only::class_of(h.0 as isize);
+    !c.is_empty() && !["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging"].contains(&c.as_str()) && (!c.starts_with("openclip_") || c == "openclip_ui")
 }
 
 /// The window fills its screen as a game does. A maximized window does not count.

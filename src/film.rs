@@ -471,13 +471,8 @@ impl Writer {
         }
         let last = self.batch.last().map_or(self.next, |f| f.index);
         let to = (((last as i64 + 1) * RATE / self.s.fps as i64 + audio::AAC_DELAY + FRAME - 1) / FRAME) as u64;
-        // The newest sound is some 100 ms behind the picture. Wait for it, but not long.
         if let Some(sh) = &self.s.audio {
-            let t = Instant::now();
-            while sh.rings.lock().unwrap()[0].end() < to && t.elapsed().as_millis() < 600 && !sh.quit.load(Ordering::Relaxed) {
-                sh.wake();
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            sh.wait_until(to);
         }
         self.flush(to)
     }

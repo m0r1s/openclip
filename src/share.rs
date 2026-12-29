@@ -5,9 +5,10 @@
 
 use crate::app::wide;
 use crate::cut::{self, Sound};
+use crate::mf::{self, pack, VIDEO};
 use crate::media::{loud, make_cut, no_video, own_name, same_pictures, seconds};
 use std::path::{Path, PathBuf};
-use windows::core::{Interface, Result, PCWSTR, PROPVARIANT};
+use windows::core::{Interface, Result, GUID, PCWSTR};
 use windows::Win32::Foundation::{HMODULE, TRUE};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -57,27 +58,13 @@ fn plan(w: u32, h: u32, fps: f64, len: f64, bytes: f64, most: f64) -> Plan {
     Plan { w: even(w as f64 * h2 as f64 / h as f64), h: even(h2 as f64), fps: f, video: video.min(most) as u32, audio }
 }
 
-fn pack(a: u32, b: u32) -> u64 {
-    (a as u64) << 32 | b as u64
-}
-
-unsafe fn attributes() -> Result<IMFAttributes> {
-    let mut a = None;
-    MFCreateAttributes(&mut a, 8)?;
-    Ok(a.unwrap())
-}
-
 /// The graphics card for the decoder, the scaler and the encoder.
 unsafe fn manager() -> Result<IMFDXGIDeviceManager> {
     let mut device = None;
     D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, None)?;
     let device = device.unwrap();
     let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(TRUE);
-    let (mut token, mut m) = (0, None);
-    MFCreateDXGIDeviceManager(&mut token, &mut m)?;
-    let m = m.unwrap();
-    m.ResetDevice(&device, token)?;
-    Ok(m)
+    mf::manager(&device)
 }
 
 /// Encode the pictures from second `a` to `b` again, for the start of a cut: each one, in the same size and with
@@ -98,10 +85,10 @@ pub unsafe fn again(src: &Path, out: &Path, a: f64, b: f64) -> Result<()> {
 /// Encode the picture from `a` to `b` seconds. `step` gets the part that is done.
 /// `each`: each picture one time, whatever its length is.
 unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&IMFDXGIDeviceManager>, each: bool, step: &dyn Fn(f32)) -> Result<()> {
-    let at = attributes()?;
+    let at = mf::attributes(8)?;
     // The simple one cannot change the size.
     at.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-    let to = attributes()?;
+    let to = mf::attributes(8)?;
     to.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
     if let Some(m) = gpu {
         at.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, m)?;
@@ -109,11 +96,9 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         to.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, m)?;
         to.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
     }
-    let (file, name) = (wide(&src.display().to_string()), wide(&out.display().to_string()));
-    let rd = MFCreateSourceReaderFromURL(PCWSTR(file.as_ptr()), &at)?;
-    let v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-    rd.SetStreamSelection(v, true)?;
+    let name = wide(&out.display().to_string());
+    let rd = mf::reader(src, Some(&at))?;
+    mf::only(&rd, VIDEO)?;
     // Players guess the colours of small pictures wrongly when the file does not tell them.
     let sdr = vec![
         (MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32),
@@ -124,9 +109,7 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
     // Pictures next to old ones keep what the clip says, or does not say.
     let colours = if each { colours(src)? } else { sdr };
     let kind = |sub: &windows::core::GUID| -> Result<IMFMediaType> {
-        let t = MFCreateMediaType()?;
-        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+        let t = mf::media_type(&MFMediaType_Video, sub)?;
         t.SetUINT64(&MF_MT_FRAME_SIZE, pack(p.w, p.h))?;
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
@@ -135,13 +118,13 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         }
         Ok(t)
     };
-    rd.SetCurrentMediaType(v, None, &kind(&MFVideoFormat_NV12)?)?;
+    rd.SetCurrentMediaType(VIDEO, None, &kind(&MFVideoFormat_NV12)?)?;
     // The scaler gets the colours of the clip with the first picture.
-    rd.ReadSample(v, 0, None, Some(&mut 0), Some(&mut 0), Some(&mut None))?;
+    mf::read(&rd, VIDEO)?;
     let x = rd.cast::<IMFSourceReaderEx>()?;
     for i in 0.. {
         let (mut t, mut what) = (None, windows::core::GUID::zeroed());
-        if x.GetTransformForStream(v, i, Some(&mut what), &mut t).is_err() {
+        if x.GetTransformForStream(VIDEO, i, Some(&mut what), &mut t).is_err() {
             break;
         }
         let Some(t) = t.filter(|_| what == MFT_CATEGORY_VIDEO_PROCESSOR) else { continue };
@@ -150,12 +133,12 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
             let _ = a.SetUINT32(&MF_XVP_DISABLE_FRC, 1);
         }
         let old = t.GetInputCurrentType(0)?;
+        let new = MFCreateMediaType()?;
+        old.CopyAllItems(&new)?;
         if each {
             // The same colours before and after it, also when they are not known. Else it changes the picture, and
             // these pictures stand next to old ones.
-            let new = MFCreateMediaType()?;
-            old.CopyAllItems(&new)?;
-            for key in [MF_MT_YUV_MATRIX, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_TRANSFER_FUNCTION] {
+            for key in COLOURS {
                 match colours.iter().find(|c| c.0 == key) {
                     Some(c) => new.SetUINT32(&key, c.1)?,
                     None => {
@@ -163,16 +146,15 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
                     }
                 }
             }
-            t.SetInputType(0, &new, 0)?;
         } else if old.GetUINT32(&MF_MT_TRANSFER_FUNCTION).is_err() {
             // The clip does not tell its brightness curve, like those of OpenClip. Windows would guess it wrong in
             // some sizes, and the picture becomes much brighter.
-            let new = MFCreateMediaType()?;
-            old.CopyAllItems(&new)?;
             new.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
             new.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
-            t.SetInputType(0, &new, 0)?;
+        } else {
+            continue;
         }
+        t.SetInputType(0, &new, 0)?;
     }
 
     let wr = MFCreateSinkWriterFromURL(PCWSTR(name.as_ptr()), None, &to)?;
@@ -181,7 +163,7 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
     t.SetUINT32(&MF_MT_AVG_BITRATE, p.video)?;
     t.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
     let i = wr.AddStream(&t)?;
-    let how = attributes()?;
+    let how = mf::attributes(8)?;
     how.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32)?;
     how.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, p.video)?;
     how.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, p.video.saturating_mul(2))?;
@@ -194,7 +176,7 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
     wr.SetInputMediaType(i, &inp, &how).or_else(|_| wr.SetInputMediaType(i, &inp, None))?;
     wr.BeginWriting()?;
 
-    rd.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from((a * 1e7) as i64))?;
+    mf::seek(&rd, (a * 1e7) as i64)?;
     let one = 10_000_000 / p.fps as i64;
     let mut last = -1i64;
     // Windows writes the pictures one after the other and forgets gaps. So the picture before fills them.
@@ -211,13 +193,12 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         Ok(())
     };
     loop {
-        let (mut flags, mut time, mut sample) = (0, 0, None);
-        rd.ReadSample(v, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-        let t = time as f64 / 1e7;
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 || t >= b - 0.001 {
+        let r = mf::read(&rd, VIDEO)?;
+        let t = r.time as f64 / 1e7;
+        if r.end() || t >= b - 0.001 {
             break;
         }
-        let Some(s) = sample else { continue };
+        let Some(s) = r.sample else { continue };
         // The place in the new frame rate. More pictures than places: the others are left out.
         let n = if each { last + 1 } else { ((t - a) * p.fps as f64 + 0.01).floor() as i64 };
         if t < a - 0.002 || n <= last {
@@ -243,34 +224,24 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
     wr.Finalize()
 }
 
+const COLOURS: [GUID; 4] = [MF_MT_YUV_MATRIX, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_TRANSFER_FUNCTION];
+
 /// What a clip tells about its colours. Only the decoder knows it, after the first picture.
 unsafe fn colours(path: &Path) -> Result<Vec<(windows::core::GUID, u32)>> {
-    let t = wide(&path.display().to_string());
-    let rd = MFCreateSourceReaderFromURL(PCWSTR(t.as_ptr()), None)?;
-    let v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-    rd.SetStreamSelection(v, true)?;
+    let rd = mf::reader(path, None)?;
+    mf::only(&rd, VIDEO)?;
     // A decoder without NV12 (10 bit) tells it in the type of the file, or not at all.
-    let t = MFCreateMediaType()?;
-    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-    t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-    if rd.SetCurrentMediaType(v, None, &t).is_ok() {
-        let (mut flags, mut sample) = (0, None);
-        while sample.is_none() && flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 == 0 {
-            rd.ReadSample(v, 0, None, Some(&mut flags), None, Some(&mut sample))?;
-        }
+    if rd.SetCurrentMediaType(VIDEO, None, &mf::media_type(&MFMediaType_Video, &MFVideoFormat_NV12)?).is_ok() {
+        mf::first(&rd, VIDEO)?;
     }
-    let t = rd.GetCurrentMediaType(v)?;
-    let all = [MF_MT_YUV_MATRIX, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_TRANSFER_FUNCTION];
+    let t = rd.GetCurrentMediaType(VIDEO)?;
     // 0 and 1 of the primaries mean "unknown".
-    Ok(all.iter().filter_map(|k| t.GetUINT32(k).ok().map(|x| (*k, x))).filter(|c| c.0 != MF_MT_VIDEO_PRIMARIES || c.1 > 1).collect())
+    Ok(COLOURS.iter().filter_map(|k| t.GetUINT32(k).ok().map(|x| (*k, x))).filter(|c| c.0 != MF_MT_VIDEO_PRIMARIES || c.1 > 1).collect())
 }
 
 /// Size, frame rate and length of a clip.
 unsafe fn look(path: &Path) -> Result<(u32, u32, f64)> {
-    let t = wide(&path.display().to_string());
-    let rd = MFCreateSourceReaderFromURL(PCWSTR(t.as_ptr()), None)?;
-    let ty = rd.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)?;
+    let ty = mf::reader(path, None)?.GetNativeMediaType(VIDEO, 0)?;
     let size = ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
     let fps = ty.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(pack(60, 1));
     Ok(((size >> 32) as u32, size as u32, (fps >> 32) as f64 / (fps as u32).max(1) as f64))

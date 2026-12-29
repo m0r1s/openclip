@@ -16,6 +16,7 @@ mod h264;
 mod icons;
 mod log;
 mod media;
+mod mf;
 mod motion;
 mod mp4;
 mod mirror;

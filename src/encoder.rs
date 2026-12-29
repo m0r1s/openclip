@@ -1,6 +1,7 @@
 //! H.264 encode on the GPU with the hardware encoder of Media Foundation.
 //! This works with NVIDIA, AMD and Intel GPUs and needs no extra files.
 
+use crate::mf::{self, pack};
 use windows::core::{Interface, Result, GUID, PWSTR, VARIANT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET};
 use windows::Win32::Media::MediaFoundation::*;
@@ -37,14 +38,8 @@ pub struct Encoder {
     pub notes: Vec<String>,
 }
 
-fn pack(a: u32, b: u32) -> u64 {
-    ((a as u64) << 32) | b as u64
-}
-
 unsafe fn video_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMediaType> {
-    let t = MFCreateMediaType()?;
-    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-    t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+    let t = mf::media_type(&MFMediaType_Video, subtype)?;
     t.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h))?;
     t.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
     t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
@@ -57,11 +52,7 @@ unsafe fn video_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMedi
 impl Encoder {
     pub fn new(device: &ID3D11Device, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32) -> Result<Self> {
         unsafe {
-            let mut token = 0;
-            let mut manager = None;
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-            let manager = manager.unwrap();
-            manager.ResetDevice(device, token)?;
+            let manager = mf::manager(device)?;
 
             // List the hardware H.264 encoders. Use the first one that accepts our GPU.
             let out_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
@@ -196,9 +187,7 @@ impl Encoder {
         MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
         let alloc = IMFVideoSampleAllocatorEx::from_raw(raw);
         alloc.SetDirectXManager(manager)?;
-        let mut attrs = None;
-        MFCreateAttributes(&mut attrs, 2)?;
-        let attrs = attrs.unwrap();
+        let attrs = mf::attributes(2)?;
         attrs.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
         let t = video_type(&MFVideoFormat_NV12, w, h, fps)?;
         alloc.InitializeSampleAllocatorEx(2, 8, &attrs, &t)?;
@@ -301,12 +290,7 @@ impl Encoder {
         if let Some(sample) = sample {
             self.pending = self.pending.saturating_sub(1);
             let time = sample.GetSampleTime().unwrap_or(0);
-            let buf = sample.ConvertToContiguousBuffer()?;
-            let mut p = std::ptr::null_mut();
-            let mut len = 0;
-            buf.Lock(&mut p, None, Some(&mut len))?;
-            sink(std::slice::from_raw_parts(p, len as usize), time);
-            buf.Unlock()?;
+            mf::bytes(&sample.ConvertToContiguousBuffer()?, |b| sink(b, time))?;
         }
         Ok(())
     }

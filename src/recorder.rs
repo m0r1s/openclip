@@ -1,5 +1,6 @@
 //! The recorder thread: capture, encode, keep the last N seconds, save on request.
 
+use crate::audio::qpc;
 use crate::encoder::RateControl;
 use crate::{audio, capture, encoder, film, h264, mp4, ring};
 use std::path::{Path, PathBuf};
@@ -10,7 +11,6 @@ use windows::core::Result;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, SYSTEMTIME, WPARAM};
 use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_LITE, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, GetCurrentProcess, SetProcessWorkingSetSize, SetWaitableTimer, WaitForSingleObject,
@@ -62,7 +62,7 @@ pub struct Config {
 }
 
 /// How a new clip gets its name and folder.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Naming {
     pub pattern: String,
     /// See `settings::DATES`.
@@ -100,6 +100,7 @@ pub struct Stats {
     pub saved: (u32, u64),
 }
 
+#[derive(Default)]
 pub struct Shared {
     /// Save a clip of this number of seconds. 0 = nothing to do.
     pub save: AtomicU32,
@@ -139,36 +140,12 @@ pub struct Shared {
 impl Shared {
     pub fn new() -> Arc<Self> {
         Arc::new(Shared {
-            save: AtomicU32::new(0),
-            beat: AtomicU32::new(0),
-            fails: AtomicU32::new(0),
-            quit: AtomicBool::new(false),
-            saves_done: AtomicU32::new(0),
-            state: AtomicU32::new(STATE_STARTING),
-            filled: AtomicU32::new(0),
-            size: AtomicU32::new(0),
-            notify: AtomicIsize::new(0),
-            game: Default::default(),
-            name: std::sync::Mutex::new(Naming { pattern: crate::settings::NAME.into(), date: 0, folders: false }),
-            screen: Default::default(),
-            screen_nr: AtomicU32::new(0),
-            window: AtomicIsize::new(0),
+            name: std::sync::Mutex::new(Naming { pattern: crate::settings::NAME.into(), ..Default::default() }),
             unseen: AtomicU32::new(u32::MAX),
-            stats: Default::default(),
             mic_volume: Arc::new(AtomicU32::new(100)),
-            film: AtomicBool::new(false),
-            film_ms: AtomicU32::new(0),
-            film_game: Default::default(),
+            ..Default::default()
         })
     }
-}
-
-fn qpc() -> i64 {
-    let mut v = 0;
-    unsafe {
-        let _ = QueryPerformanceCounter(&mut v);
-    }
-    v
 }
 
 /// The path of a new clip. It never replaces a file.
@@ -206,13 +183,7 @@ fn clip_audio(sh: &audio::AudioShared, first: u64, last: u64, fps: u32) -> Vec<m
     // when an edit list starts inside of the sound.
     let k_start = (d0 + FRAME - 1).div_euclid(FRAME).max(0) as u64;
     let k_end = ((d1 + FRAME - 1) / FRAME) as u64;
-    // The newest sound is some 100 ms behind the picture. Wait for it, but not long.
-    let t = Instant::now();
-    while sh.rings.lock().unwrap()[0].end() < k_end && t.elapsed().as_millis() < 600 && !sh.quit.load(Ordering::Relaxed) {
-        // The audio thread sleeps up to 250 ms. Wake it, so it gives the newest sound now.
-        sh.wake();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    sh.wait_until(k_end);
     let names = std::iter::once("OpenClip").chain(audio::PARTS);
     let mut v: Vec<mp4::AudioInfo> = sh.rings.lock().unwrap().iter().zip(names).map(|(ring, name)| {
         let (got, frames) = ring.range(k_start, k_end);
@@ -542,10 +513,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let mut scratch: Vec<u8> = Vec::new();
     let frame_time = 10_000_000 / fps as i64;
 
-    let mut freq = 0;
-    unsafe {
-        let _ = QueryPerformanceFrequency(&mut freq);
-    }
+    let freq = audio::frequency();
     // It closes itself, also after an error.
     let timer = unsafe { windows::core::Owned::new(CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?) };
     let start = qpc();

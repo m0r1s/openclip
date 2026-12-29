@@ -387,6 +387,16 @@ fn index(f: &mut File) -> io::Result<(Vec<u8>, Vec<Track>)> {
     Ok((ftyp, v))
 }
 
+/// The table `b` has (count, value): give each sample its value.
+fn spread(b: &[u8], samples: &mut [Sample], mut f: impl FnMut(&mut Sample, u32)) -> io::Result<()> {
+    let mut s = samples.iter_mut();
+    for k in 0..be32(b, 4)? as usize {
+        let (n, x) = (be32(b, 8 + 8 * k)?, be32(b, 12 + 8 * k)?);
+        s.by_ref().take(n as usize).for_each(|s| f(s, x));
+    }
+    Ok(())
+}
+
 /// `size` = the length of the file.
 fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
     let mdia = need(t, b"mdia")?;
@@ -450,27 +460,13 @@ fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
         return Err(bad("samples after the end of the file"));
     }
     // Times
-    let tt = need(stbl, b"stts")?;
-    let (mut i, mut dts) = (0, 0u64);
-    for k in 0..be32(tt, 4)? as usize {
-        let (n, d) = (be32(tt, 8 + 8 * k)?, be32(tt, 12 + 8 * k)?);
-        for _ in 0..n {
-            let Some(s) = samples.get_mut(i) else { break };
-            (s.dts, s.len) = (dts, d);
-            dts += d as u64;
-            i += 1;
-        }
-    }
+    let mut dts = 0u64;
+    spread(need(stbl, b"stts")?, &mut samples, |s, d| {
+        (s.dts, s.len) = (dts, d);
+        dts += d as u64;
+    })?;
     if let Some((_, ct)) = find(stbl, b"ctts") {
-        let mut i = 0;
-        for k in 0..be32(ct, 4)? as usize {
-            let (n, d) = (be32(ct, 8 + 8 * k)?, be32(ct, 12 + 8 * k)? as i32);
-            for _ in 0..n {
-                let Some(s) = samples.get_mut(i) else { break };
-                s.shift = d;
-                i += 1;
-            }
-        }
+        spread(ct, &mut samples, |s, d| s.shift = d as i32)?;
     }
     if let Some((_, ss)) = find(stbl, b"stss") {
         samples.iter_mut().for_each(|s| s.key = false);
@@ -1049,23 +1045,26 @@ pub fn join(video: &Path, sound: Option<&Path>, out: &Path) -> io::Result<()> {
     write(&mut f, out, &ftyp, &tracks, 0.0, end)
 }
 
+/// Is this true for a picture track of the file?
+fn any_picture(src: &Path, f: impl Fn(&Track) -> bool) -> bool {
+    File::open(src).and_then(|mut x| index(&mut x)).map_or(false, |x| x.1.iter().any(|t| t.video && f(t)))
+}
+
 /// OpenClip wrote this file: its picture track has that name.
 pub fn is_ours(src: &Path) -> bool {
-    let read = || index(&mut File::open(src)?);
-    read().map_or(false, |(_, t)| t.iter().any(|t| t.video && t.hdlr.windows(9).any(|w| w == b"OpenClip\0")))
+    any_picture(src, |t| t.hdlr.windows(9).any(|w| w == b"OpenClip\0"))
 }
 
 /// Are there pictures in the file that no player shows? See the top of this file. `start`: only those before the first
 /// one that the player shows. After the end there can be up to three.
 pub fn hides(src: &Path, start: bool) -> bool {
-    let read = || index(&mut File::open(src)?);
     let most = if start { 1 } else { usize::MAX };
-    read().map_or(false, |(_, t)| t.iter().any(|t| t.video && t.samples.iter().take(most).any(|s| (s.len as f64 / t.scale as f64) < 0.0005)))
+    any_picture(src, |t| t.samples.iter().take(most).any(|s| (s.len as f64 / t.scale as f64) < 0.0005))
 }
 
 /// Is the picture H.264?
 pub fn is_h264(src: &Path) -> bool {
-    File::open(src).and_then(|mut f| index(&mut f)).map_or(false, |x| x.1.iter().any(|t| t.video && t.stsd.get(20..24) == Some(b"avc1")))
+    any_picture(src, |t| t.stsd.get(20..24) == Some(b"avc1"))
 }
 
 /// Replace the sound of a track by newly encoded sound that starts at second `from`.

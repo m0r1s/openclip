@@ -3,12 +3,13 @@
 use crate::app::wide;
 use crate::cut::{Joint, Sound};
 use crate::gfx::Img;
+use crate::mf::{self, VIDEO};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::SystemTime;
-use windows::core::{implement, w, Error, Interface, Result, HRESULT, BSTR, PCWSTR, PROPVARIANT};
+use windows::core::{implement, w, Error, Interface, Result, HRESULT, BSTR, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
@@ -98,10 +99,15 @@ pub unsafe fn thumb(path: &Path, width: u32) -> (Option<Img>, Option<f64>) {
         let _ = DeleteObject(hbm);
         r
     })();
-    (img.ok().or_else(|| frames(path, 1, width).ok().and_then(|mut v| v.pop())), len)
+    let img = img.ok().or_else(|| {
+        let mut v = None;
+        each_frame(path, 1, width, &mut |_, i| { v = Some(i); true }).ok().and(v)
+    });
+    (img, len)
 }
 
-pub unsafe fn frames(path: &Path, n: usize, width: u32) -> Result<Vec<Img>> {
+#[cfg(test)]
+unsafe fn frames(path: &Path, n: usize, width: u32) -> Result<Vec<Img>> {
     let mut v = vec![];
     each_frame(path, n, width, &mut |_, i| {
         v.push(i);
@@ -113,20 +119,12 @@ pub unsafe fn frames(path: &Path, n: usize, width: u32) -> Result<Vec<Img>> {
 /// Decode `n` pictures at equal distances, `width` pixels wide. For the timeline.
 /// `sink` gets each picture at once. When it returns false, the work stops.
 pub unsafe fn each_frame(path: &Path, n: usize, width: u32, sink: &mut dyn FnMut(usize, Img) -> bool) -> Result<()> {
-    let mut attr = None;
-    MFCreateAttributes(&mut attr, 1)?;
-    let attr = attr.unwrap();
+    let attr = mf::attributes(1)?;
     attr.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
-    let t = wide(&path.display().to_string());
-    let rd = MFCreateSourceReaderFromURL(PCWSTR(t.as_ptr()), &attr)?;
-    let v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-    rd.SetStreamSelection(v, true)?;
-    let ty = MFCreateMediaType()?;
-    ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-    ty.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-    rd.SetCurrentMediaType(v, None, &ty)?;
-    let size = rd.GetCurrentMediaType(v)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+    let rd = mf::reader(path, Some(&attr))?;
+    mf::only(&rd, VIDEO)?;
+    rd.SetCurrentMediaType(VIDEO, None, &mf::media_type(&MFMediaType_Video, &MFVideoFormat_RGB32)?)?;
+    let size = rd.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
     let (w, h) = ((size >> 32) as u32, size as u32);
     let total = duration(&rd);
     // The mean below needs two points next to each other.
@@ -136,21 +134,22 @@ pub unsafe fn each_frame(path: &Path, n: usize, width: u32, sink: &mut dyn FnMut
     let (ow, oh) = (width, (width * h / w).max(1));
     for i in 0..n {
         let at = (total as f64 * (i as f64 + 0.5) / n as f64) as i64;
-        rd.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from(at))?;
-        let (mut flags, mut time, mut sample) = (0, 0, None);
+        mf::seek(&rd, at)?;
+        let mut sample = None;
         for _ in 0..8 {
-            rd.ReadSample(v, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-            if sample.is_some() || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            let r = mf::read(&rd, VIDEO)?;
+            let end = r.end();
+            sample = r.sample;
+            if sample.is_some() || end {
                 break;
             }
         }
         let Some(s) = sample else { continue };
-        let buf = s.ConvertToContiguousBuffer()?;
-        let (mut p, mut len) = (std::ptr::null_mut(), 0);
-        buf.Lock(&mut p, None, Some(&mut len))?;
-        let src = std::slice::from_raw_parts(p, len as usize);
         let mut px = vec![255u8; (ow * oh * 4) as usize];
-        if src.len() >= (w * h * 4) as usize {
+        mf::bytes(&s.ConvertToContiguousBuffer()?, |src| {
+            if src.len() < (w * h * 4) as usize {
+                return;
+            }
             // Mean of 2x2 source points for each output point: good enough for small pictures.
             for y in 0..oh {
                 for x in 0..ow {
@@ -162,8 +161,7 @@ pub unsafe fn each_frame(path: &Path, n: usize, width: u32, sink: &mut dyn FnMut
                     }
                 }
             }
-        }
-        let _ = buf.Unlock();
+        })?;
         if !sink(i, Img { w: ow, h: oh, px }) {
             break;
         }
@@ -173,16 +171,13 @@ pub unsafe fn each_frame(path: &Path, n: usize, width: u32, sink: &mut dyn FnMut
 
 /// The loudness in `n` equal parts, 0 to 1. Of several sound tracks, the loudest counts in each part.
 pub unsafe fn levels(path: &Path, n: usize, go_on: &dyn Fn() -> bool) -> Result<Vec<f32>> {
-    let t = wide(&path.display().to_string());
-    let rd = MFCreateSourceReaderFromURL(PCWSTR(t.as_ptr()), None)?;
+    let rd = mf::reader(path, None)?;
     let total = duration(&rd).max(1);
     rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
     let (mut tracks, mut i) = (vec![], 0);
     while let Ok(ty) = rd.GetNativeMediaType(i, 0) {
         if ty.GetGUID(&MF_MT_MAJOR_TYPE)? == MFMediaType_Audio {
-            let ty = MFCreateMediaType()?;
-            ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            ty.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            let ty = mf::media_type(&MFMediaType_Audio, &MFAudioFormat_PCM)?;
             ty.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
             if rd.SetCurrentMediaType(i, None, &ty).is_ok() {
                 rd.SetStreamSelection(i, true)?;
@@ -194,19 +189,16 @@ pub unsafe fn levels(path: &Path, n: usize, go_on: &dyn Fn() -> bool) -> Result<
     let mut sum = vec![vec![(0f64, 0u32); n]; tracks.len()];
     let mut left = tracks.len();
     while left > 0 && go_on() {
-        let (mut idx, mut flags, mut time, mut sample) = (0, 0, 0, None);
-        rd.ReadSample(MF_SOURCE_READER_ANY_STREAM.0 as u32, 0, Some(&mut idx), Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-        left -= (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0) as usize;
-        let (Some(s), Some(k)) = (sample, tracks.iter().position(|t| *t == idx)) else { continue };
-        let buf = s.ConvertToContiguousBuffer()?;
-        let (mut p, mut len) = (std::ptr::null_mut(), 0);
-        buf.Lock(&mut p, None, Some(&mut len))?;
-        let pcm = std::slice::from_raw_parts(p as *const i16, len as usize / 2);
-        let cell = &mut sum[k][((time.max(0) as f64 / total as f64 * n as f64) as usize).min(n - 1)];
-        // Each third value is enough for a line of some pixels.
-        cell.0 += pcm.iter().step_by(3).map(|v| (*v as f64 / 32768.0).powi(2)).sum::<f64>();
-        cell.1 += pcm.len().div_ceil(3) as u32;
-        let _ = buf.Unlock();
+        let r = mf::read(&rd, mf::ANY)?;
+        left -= r.end() as usize;
+        let (Some(s), Some(k)) = (r.sample, tracks.iter().position(|t| *t == r.track)) else { continue };
+        mf::bytes(&s.ConvertToContiguousBuffer()?, |b| {
+            let pcm = std::slice::from_raw_parts(b.as_ptr() as *const i16, b.len() / 2);
+            let cell = &mut sum[k][((r.time.max(0) as f64 / total as f64 * n as f64) as usize).min(n - 1)];
+            // Each third value is enough for a line of some pixels.
+            cell.0 += pcm.iter().step_by(3).map(|v| (*v as f64 / 32768.0).powi(2)).sum::<f64>();
+            cell.1 += pcm.len().div_ceil(3) as u32;
+        })?;
     }
     // The root makes quiet parts visible, as the ear hears them.
     let level = |c: (f64, u32)| if c.1 == 0 { 0.0 } else { ((c.0 / c.1 as f64).sqrt() as f32).sqrt() };
@@ -234,50 +226,36 @@ unsafe fn exact(path: &Path, t: f64) -> Result<Vec<u8>> {
 
 /// Decode from the keyframe before `t`. `f` gets the last picture before `t`, and all until `end`.
 unsafe fn pictures(path: &Path, t: f64, end: f64, f: &mut dyn FnMut(f64, Vec<u8>)) -> Result<()> {
-    let mut attr = None;
-    MFCreateAttributes(&mut attr, 1)?;
-    let attr = attr.unwrap();
+    let attr = mf::attributes(1)?;
     attr.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
-    let name = wide(&path.display().to_string());
-    let rd = MFCreateSourceReaderFromURL(PCWSTR(name.as_ptr()), &attr)?;
-    let v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-    rd.SetStreamSelection(v, true)?;
-    let size = rd.GetNativeMediaType(v, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+    let rd = mf::reader(path, Some(&attr))?;
+    mf::only(&rd, VIDEO)?;
+    let size = rd.GetNativeMediaType(VIDEO, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
     // The decoder gives NV12 at once. Most of the time would go into the change to colours.
     let mut plain = false;
     for sub in [&MFVideoFormat_NV12, &MFVideoFormat_RGB32] {
-        let ty = MFCreateMediaType()?;
-        ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        ty.SetGUID(&MF_MT_SUBTYPE, sub)?;
-        let r = rd.SetCurrentMediaType(v, None, &ty);
+        let r = rd.SetCurrentMediaType(VIDEO, None, &mf::media_type(&MFMediaType_Video, sub)?);
         plain = *sub == MFVideoFormat_NV12;
         if r.is_ok() || !plain {
             r?;
             break;
         }
     }
-    rd.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from((t * 1e7) as i64))?;
-    let row = std::cell::Cell::new((rd.GetCurrentMediaType(v)?.GetUINT64(&MF_MT_FRAME_SIZE)? >> 32) as usize);
-    let mut give = |time: f64, s: &IMFSample| -> Result<()> {
-        let buf = s.ConvertToContiguousBuffer()?;
-        let (mut p, mut len) = (std::ptr::null_mut(), 0);
-        buf.Lock(&mut p, None, Some(&mut len))?;
-        let (px, w, h) = (std::slice::from_raw_parts(p, len as usize), (size >> 32) as usize, size as u32 as usize);
-        f(time, if plain { bright(px, w, h, row.get()) } else { small(px, w, h) });
-        buf.Unlock()
+    mf::seek(&rd, (t * 1e7) as i64)?;
+    let row = Cell::new((rd.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)? >> 32) as usize);
+    let (w, h) = ((size >> 32) as usize, size as u32 as usize);
+    let mut give = |time: f64, s: &IMFSample| {
+        mf::bytes(&s.ConvertToContiguousBuffer()?, |px| f(time, if plain { bright(px, w, h, row.get()) } else { small(px, w, h) }))
     };
     let mut before: Option<(f64, IMFSample)> = None;
     let mut any = false;
     loop {
-        let (mut flags, mut time, mut sample) = (0, 0, None);
-        rd.ReadSample(v, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+        let r = mf::read(&rd, VIDEO)?;
+        if r.new_type() {
             // Now the decoder knows how long its rows are.
-            row.set((rd.GetCurrentMediaType(v)?.GetUINT64(&MF_MT_FRAME_SIZE)? >> 32) as usize);
+            row.set((rd.GetCurrentMediaType(VIDEO)?.GetUINT64(&MF_MT_FRAME_SIZE)? >> 32) as usize);
         }
-        let time = time as f64 / 1e7;
-        let over = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
+        let (time, over, sample) = (r.time as f64 / 1e7, r.end(), r.sample);
         if over || (sample.is_some() && time > t) {
             if let Some((time, s)) = before.take() {
                 give(time, &s)?;
@@ -431,17 +409,12 @@ pub unsafe fn pcm(path: &Path, a: f64, b: f64) -> Result<Vec<f32>> {
 
 /// The same for stream `i` of the file, in the order of Windows.
 unsafe fn pcm_of(path: &Path, i: u32, a: f64, b: f64) -> Result<Vec<f32>> {
-    let t = wide(&path.display().to_string());
-    let rd = MFCreateSourceReaderFromURL(PCWSTR(t.as_ptr()), None)?;
-    rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-    rd.SetStreamSelection(i, true)?;
-    let ty = MFCreateMediaType()?;
-    ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-    ty.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
-    rd.SetCurrentMediaType(i, None, &ty)?;
+    let rd = mf::reader(path, None)?;
+    mf::only(&rd, i)?;
+    rd.SetCurrentMediaType(i, None, &mf::media_type(&MFMediaType_Audio, &MFAudioFormat_Float)?)?;
     let ty = rd.GetCurrentMediaType(i)?;
     let (rate, ch) = (ty.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)? as f64, ty.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?.max(1) as usize);
-    rd.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from(((a - 0.2).max(0.0) * 1e7) as i64))?;
+    mf::seek(&rd, ((a - 0.2).max(0.0) * 1e7) as i64)?;
     // First in the rate of the file. Blocks without a gap stay together, at the mean of their times:
     // an mkv file has times in whole ms, and blocks exactly at these times would click.
     let mut v = vec![[0f32; 2]; ((b - a).max(0.0).min(36000.0) * rate) as usize + 1];
@@ -457,16 +430,13 @@ unsafe fn pcm_of(path: &Path, i: u32, a: f64, b: f64) -> Result<Vec<f32>> {
     // The blocks that are together, and the sum of the places where their first sample should be.
     let (mut run, mut off) = (vec![], (0f64, 0u32));
     loop {
-        let (mut flags, mut time, mut sample) = (0, 0, None);
-        rd.ReadSample(i, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 || time as f64 / 1e7 > b {
+        let r = mf::read(&rd, i)?;
+        let time = r.time as f64 / 1e7;
+        if r.end() || time > b {
             break;
         }
-        let Some(s) = sample else { continue };
-        let buf = s.ConvertToContiguousBuffer()?;
-        let (mut p, mut len) = (std::ptr::null_mut(), 0);
-        buf.Lock(&mut p, None, Some(&mut len))?;
-        let at = (time as f64 / 1e7 - a) * rate - run.len() as f64;
+        let Some(s) = r.sample else { continue };
+        let at = (time - a) * rate - run.len() as f64;
         if off.1 > 0 && (at - off.0 / off.1 as f64).abs() > rate / 50.0 {
             let n = run.len() as f64;
             put(&mut run, &mut off);
@@ -474,8 +444,10 @@ unsafe fn pcm_of(path: &Path, i: u32, a: f64, b: f64) -> Result<Vec<f32>> {
         } else {
             off = (off.0 + at, off.1 + 1);
         }
-        run.extend(std::slice::from_raw_parts(p as *const f32, len as usize / 4).chunks_exact(ch).map(|f| [f[0], f[1.min(ch - 1)]]));
-        let _ = buf.Unlock();
+        mf::bytes(&s.ConvertToContiguousBuffer()?, |b| {
+            let all = std::slice::from_raw_parts(b.as_ptr() as *const f32, b.len() / 4);
+            run.extend(all.chunks_exact(ch).map(|f| [f[0], f[1.min(ch - 1)]]));
+        })?;
     }
     put(&mut run, &mut off);
     let step = rate / crate::audio::RATE as f64;
@@ -502,17 +474,10 @@ unsafe fn complete(path: &Path, list: &[u32], a: f64, b: f64) -> Result<Vec<f32>
 
 /// The time at which Windows shows the first picture. For files with an edit list this is not the time in the file.
 unsafe fn first_picture(path: &Path) -> Result<f64> {
-    let name = wide(&path.display().to_string());
-    let rd = MFCreateSourceReaderFromURL(PCWSTR(name.as_ptr()), None)?;
-    let v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-    rd.SetStreamSelection(v, true)?;
+    let rd = mf::reader(path, None)?;
+    mf::only(&rd, VIDEO)?;
     // The data as it is in the file: nothing is decoded.
-    let (mut flags, mut time, mut sample) = (0, 0, None);
-    while sample.is_none() && flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 == 0 {
-        rd.ReadSample(v, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-    }
-    sample.map(|_| time as f64 / 1e7).ok_or(no_video())
+    mf::first(&rd, VIDEO)?.map(|t| t as f64 / 1e7).ok_or(no_video())
 }
 
 /// Is there the right picture in each part of the new clip?
@@ -534,14 +499,13 @@ pub unsafe fn same_picture(old: &Path, new: &Path, a: f64, o: f64, t: f64) -> bo
 
 /// The length of a clip.
 pub unsafe fn seconds(path: &Path) -> Result<f64> {
-    let t = wide(&path.display().to_string());
-    Ok(duration(&MFCreateSourceReaderFromURL(PCWSTR(t.as_ptr()), None)?) as f64 / 1e7)
+    Ok(duration(&mf::reader(path, None)?) as f64 / 1e7)
 }
 
 /// Returns the time of the keyframe at which the new file starts.
 unsafe fn trim_to(path: &Path, out: &Path, a: f64, b: f64) -> Result<f64> {
-    let (src, dst) = (wide(&path.display().to_string()), wide(&out.display().to_string()));
-    let rd = MFCreateSourceReaderFromURL(PCWSTR(src.as_ptr()), None)?;
+    let dst = wide(&out.display().to_string());
+    let rd = mf::reader(path, None)?;
     let wr = MFCreateSinkWriterFromURL(PCWSTR(dst.as_ptr()), None, None)?;
     let mut map = vec![];
     let mut video = None;
@@ -558,32 +522,23 @@ unsafe fn trim_to(path: &Path, out: &Path, a: f64, b: f64) -> Result<f64> {
     }
     let video = video.ok_or(no_video())?;
     wr.BeginWriting()?;
-    rd.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from((a * 1e7) as i64))?;
+    mf::seek(&rd, (a * 1e7) as i64)?;
     // The picture starts at the keyframe before `a`, but the sound starts at `a`.
     // Find the keyframe and go there again, so both start at the same moment.
-    loop {
-        let (mut flags, mut time, mut sample) = (0, 0, None);
-        rd.ReadSample(video, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-        if sample.is_some() {
-            rd.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from(time))?;
-            break;
-        }
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-            return Err(no_video());
-        }
-    }
+    let key = mf::first(&rd, video)?.ok_or(no_video())?;
+    mf::seek(&rd, key)?;
     let end = (b * 1e7) as i64;
     // The first video frame after the seek is a keyframe. It is the zero point of the new file.
     let mut zero = None;
     let mut early: Vec<(u32, i64, IMFSample)> = vec![];
     let mut done = vec![false; map.len()];
     while done.iter().any(|d| !d) {
-        let (mut idx, mut flags, mut time, mut sample) = (0, 0, 0, None);
-        rd.ReadSample(MF_SOURCE_READER_ANY_STREAM.0 as u32, 0, Some(&mut idx), Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+        let r = mf::read(&rd, mf::ANY)?;
+        let (idx, time) = (r.track, r.time);
+        if r.end() {
             done[idx as usize] = true;
         }
-        let Some(s) = sample else { continue };
+        let Some(s) = r.sample else { continue };
         if time >= end {
             done[idx as usize] = true;
             rd.SetStreamSelection(idx, false)?;
@@ -642,8 +597,7 @@ impl Parts {
 
 /// All sound streams of the file, and its length in seconds.
 unsafe fn sounds(path: &Path) -> Result<(Vec<u32>, f64)> {
-    let t = wide(&path.display().to_string());
-    let rd = MFCreateSourceReaderFromURL(PCWSTR(t.as_ptr()), None)?;
+    let rd = mf::reader(path, None)?;
     let (mut list, mut i) = (vec![], 0);
     loop {
         match rd.GetNativeMediaType(i, 0) {
@@ -900,12 +854,7 @@ impl IMFTransform_Impl for Louder_Impl {
         if let Some(t) = &*self.ty.borrow() {
             return Ok(t.clone());
         }
-        unsafe {
-            let t = MFCreateMediaType()?;
-            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
-            Ok(t)
-        }
+        unsafe { mf::media_type(&MFMediaType_Audio, &MFAudioFormat_Float) }
     }
     fn GetOutputAvailableType(&self, _: u32, n: u32) -> Result<IMFMediaType> {
         if self.ty.borrow().is_none() {
@@ -1036,9 +985,7 @@ type Bitmap = Option<(IWICBitmap, u32, u32)>;
 impl Engine {
     unsafe fn new(path: &Path, hwnd: isize, msg: u32, fx: Louder) -> Result<Engine> {
         let f: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-        let mut attr = None;
-        MFCreateAttributes(&mut attr, 2)?;
-        let attr = attr.unwrap();
+        let attr = mf::attributes(2)?;
         let n: IMFMediaEngineNotify = Notify { hwnd, msg }.into();
         attr.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &n)?;
         attr.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
@@ -2090,7 +2037,7 @@ mod tests {
                 rd.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).unwrap();
                 rd.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true).unwrap();
                 for at in [0.0, 1.0, 5.0] {
-                    rd.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from((at * 1e7) as i64)).unwrap();
+                    rd.SetCurrentPosition(&windows::core::GUID::zeroed(), &windows::core::PROPVARIANT::from((at * 1e7) as i64)).unwrap();
                     let mut l = vec![];
                     for _ in 0..3 {
                         let (mut fl, mut time, mut s) = (0, 0, None);

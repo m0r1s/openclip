@@ -9,6 +9,7 @@
 //! puts the packet at the sample position of that time. Positions without
 //! a packet stay silent. Thus silence gaps and lost devices cannot shift the sound.
 
+use crate::mf;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -80,6 +81,7 @@ impl AudioRing {
 /// The names of the separate tracks in a clip. The editor finds them by these names.
 pub const PARTS: [&str; 3] = ["Game", "Voice", "Microphone"];
 
+#[derive(Default)]
 pub struct AudioShared {
     /// The mix of all sound, then the separate parts. The parts are only there when there is more than one source.
     pub rings: Mutex<Vec<AudioRing>>,
@@ -102,19 +104,25 @@ impl AudioShared {
     pub fn new(seconds: u32, mic_volume: Arc<AtomicU32>) -> Arc<Self> {
         Arc::new(AudioShared {
             rings: Mutex::new(vec![AudioRing { frames: VecDeque::new(), first: 0, max: (seconds as i64 * RATE / FRAME + 2) as usize }]),
-            quit: AtomicBool::new(false),
-            resyncs: AtomicU32::new(0),
-            late: AtomicU32::new(0),
-            opens: AtomicU32::new(0),
-            waker: Mutex::new(None),
-            devices: Default::default(),
             mic_volume,
+            ..Default::default()
         })
     }
+
     /// Make the audio thread work now. A save uses this: it wants the newest sound at once.
     pub fn wake(&self) {
         if let Some(t) = self.waker.lock().unwrap().as_ref() {
             t.unpark();
+        }
+    }
+
+    /// The newest sound is some 100 ms behind the picture. Wait for the frame before `end`, but not long.
+    pub fn wait_until(&self, end: u64) {
+        let t = std::time::Instant::now();
+        while self.rings.lock().unwrap()[0].end() < end && t.elapsed().as_millis() < 600 && !self.quit.load(Ordering::Relaxed) {
+            // The audio thread sleeps up to 250 ms. Wake it, so it gives the newest sound now.
+            self.wake();
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 }
@@ -579,28 +587,20 @@ impl Pump {
     }
 
     unsafe fn run(pid: u32, waiting: &Mutex<Waiting>, quit: &AtomicBool, state: &AtomicU32) -> Result<()> {
-        use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+        use windows::core::Owned;
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
         use windows::Win32::System::Threading::*;
-        struct Close(HANDLE);
-        impl Drop for Close {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-        let program = Close(OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?);
-        let timer = Close(CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?);
+        let program = Owned::new(OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?);
+        let timer = Owned::new(CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?);
         let both = [open_program(pid, true)?, open_program(pid, false)?];
         // It works some microseconds each time. When it comes late because of a game, sound is lost.
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        let mut freq = 0;
-        let _ = QueryPerformanceFrequency(&mut freq);
+        let freq = frequency();
         state.store(1, Ordering::Relaxed);
         while !quit.load(Ordering::Relaxed) {
-            SetWaitableTimer(timer.0, &(-Self::EVERY_MS * 10_000), 0, None, None, false)?;
+            SetWaitableTimer(*timer, &(-Self::EVERY_MS * 10_000), 0, None, None, false)?;
             // The wait also ends when the program ends.
-            if WaitForMultipleObjects(&[program.0, timer.0], false, INFINITE) == WAIT_OBJECT_0 {
+            if WaitForMultipleObjects(&[*program, *timer], false, INFINITE) == WAIT_OBJECT_0 {
                 break;
             }
             let now = (qpc() as i128 * 10_000_000 / freq as i128) as i64;
@@ -654,22 +654,18 @@ impl Aac {
     pub fn with(bitrate: u32) -> Result<Self> {
         unsafe {
             let mft: IMFTransform = CoCreateInstance(&CLSID_AAC_ENCODER, None, CLSCTX_INPROC_SERVER)?;
-            let inp = MFCreateMediaType()?;
-            inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            inp.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
-            inp.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            inp.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
-            inp.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            let kind = |sub, bytes| -> Result<IMFMediaType> {
+                let t = mf::media_type(&MFMediaType_Audio, sub)?;
+                t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
+                t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+                t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes)?;
+                Ok(t)
+            };
+            let inp = kind(&MFAudioFormat_PCM, RATE as u32 * 4)?;
             inp.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-            inp.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE as u32 * 4)?;
             mft.SetInputType(0, &inp, 0)?;
-            let out = MFCreateMediaType()?;
-            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
-            out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
-            out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-            out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bitrate / 8)?;
+            let out = kind(&MFAudioFormat_AAC, bitrate / 8)?;
             out.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?; // raw AAC frames
             out.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?; // AAC-LC
             mft.SetOutputType(0, &out, 0)?;
@@ -712,13 +708,11 @@ impl Aac {
                 let _ = std::mem::ManuallyDrop::take(&mut out[0].pEvents);
                 match r {
                     Ok(()) => {
-                        let mut p = std::ptr::null_mut();
-                        let mut len = 0;
-                        self.out_buf.Lock(&mut p, None, Some(&mut len))?;
-                        if len > 0 {
-                            sink(std::slice::from_raw_parts(p, len as usize));
-                        }
-                        self.out_buf.Unlock()?;
+                        mf::bytes(&self.out_buf, |b| {
+                            if !b.is_empty() {
+                                sink(b);
+                            }
+                        })?;
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
                     Err(e) => return Err(e),
@@ -772,10 +766,19 @@ fn mic_level(pcm: &mut [i16], percent: u32) -> bool {
     percent > 0
 }
 
-fn qpc() -> i64 {
+/// The exact clock of Windows, and how many steps it makes in a second.
+pub fn qpc() -> i64 {
     let mut v = 0;
     unsafe {
         let _ = QueryPerformanceCounter(&mut v);
+    }
+    v
+}
+
+pub fn frequency() -> i64 {
+    let mut v = 0;
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut v);
     }
     v
 }
@@ -795,8 +798,7 @@ pub fn run(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: Opt
 fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: Option<&str>) -> Result<()> {
     println!("thread audio {}", unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
     unsafe {
-        let mut freq = 0;
-        let _ = QueryPerformanceFrequency(&mut freq);
+        let freq = frequency();
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         *sh.waker.lock().unwrap() = Some(std::thread::current());
         let moved = Arc::new(AtomicBool::new(false));
@@ -1083,8 +1085,7 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let Some(voice) = voice_program() else { return println!("no voice chat program runs") };
-            let mut freq = 0;
-            let _ = QueryPerformanceFrequency(&mut freq);
+            let freq = frequency();
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
             let out: IAudioClient = default_device(&en, eRender).unwrap().0.Activate(CLSCTX_ALL, None).unwrap();
             out.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 60_000_000, 0, &FORMAT, None).unwrap();

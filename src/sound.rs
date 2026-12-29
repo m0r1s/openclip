@@ -34,23 +34,10 @@ fn samples(notes: &[Note]) -> Vec<i16> {
 /// A complete WAV file, one channel.
 fn wav(ok: bool) -> Vec<u8> {
     let data: Vec<u8> = samples(if ok { &SAVED } else { &FAILED }).iter().flat_map(|s| s.to_le_bytes()).collect();
-    let mut f = Vec::with_capacity(44 + data.len());
-    f.extend(b"RIFF");
-    f.extend((36 + data.len() as u32).to_le_bytes());
-    f.extend(b"WAVEfmt ");
-    f.extend(16u32.to_le_bytes());
-    for v in [1u16, 1] {
-        f.extend(v.to_le_bytes());
-    }
-    f.extend((RATE as u32).to_le_bytes());
-    f.extend((RATE as u32 * 2).to_le_bytes());
-    for v in [2u16, 16] {
-        f.extend(v.to_le_bytes());
-    }
-    f.extend(b"data");
-    f.extend((data.len() as u32).to_le_bytes());
-    f.extend(data);
-    f
+    let n = data.len() as u32;
+    let rate = RATE as u32;
+    // One channel, 16 bit
+    [&b"RIFF"[..], &(36 + n).to_le_bytes(), b"WAVEfmt \x10\0\0\0\x01\0\x01\0", &rate.to_le_bytes(), &(rate * 2).to_le_bytes(), b"\x02\0\x10\0data", &n.to_le_bytes(), &data].concat()
 }
 
 /// `wait`: return when the sound is over. Else it plays while the popup is there.

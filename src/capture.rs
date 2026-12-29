@@ -13,6 +13,36 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
+/// A texture for pictures that the GPU draws and reads.
+unsafe fn texture(d: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        ..Default::default()
+    };
+    let mut t = None;
+    d.CreateTexture2D(&desc, None, Some(&mut t)).map(|_| t.unwrap())
+}
+
+/// The view of a texture. It is made one time, and it keeps the texture alive, so the key stays valid.
+fn cached<T: Clone>(list: &mut Vec<(usize, T)>, max: usize, of: &ID3D11Texture2D, make: impl FnOnce() -> Result<T>) -> Result<T> {
+    let key = of.as_raw() as usize;
+    if let Some(v) = list.iter().find(|v| v.0 == key) {
+        return Ok(v.1.clone());
+    }
+    let v = make()?;
+    if list.len() < max {
+        list.push((key, v.clone()));
+    }
+    Ok(v)
+}
+
 /// The shader conversion: two draws for the picture, two small ones for the pointer.
 struct Shader {
     vs: [ID3D11VertexShader; 2],
@@ -549,14 +579,7 @@ impl Capture {
             sh.pointer = None;
             return self.device.CreateShaderResourceView(self.cur_tex.as_ref().unwrap(), None, Some(&mut sh.pointer));
         }
-        let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
-        };
-        let mut view = None;
-        self.vdev.CreateVideoProcessorInputView(self.cur_tex.as_ref().unwrap(), self.vp_enum.as_ref().unwrap(), &vd, Some(&mut view))?;
-        self.cur_view = view;
+        self.cur_view = Some(self.input_view(self.cur_tex.as_ref().unwrap())?);
         Ok(())
     }
 
@@ -583,20 +606,8 @@ impl Capture {
     unsafe fn upload_pointer(&mut self, w: i32, h: i32) -> Result<()> {
         let float = self.shader.is_some();
         if self.cur_tex.is_none() || self.cur_w != w || self.cur_h != h {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w as u32,
-                Height: h as u32,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: if float { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM },
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                ..Default::default()
-            };
-            let mut t = None;
-            self.device.CreateTexture2D(&desc, None, Some(&mut t))?;
-            self.cur_tex = t;
+            let format = if float { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM };
+            self.cur_tex = Some(texture(&self.device, w as u32, h as u32, format)?);
             self.cur_w = w;
             self.cur_h = h;
             self.make_cursor_view()?;
@@ -683,20 +694,8 @@ impl Capture {
     /// Make our own copy texture (copy mode, and the fallback of direct mode).
     unsafe fn ensure_held(&mut self) -> Result<()> {
         if self.held.is_none() {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: self.panel().0,
-                Height: self.panel().1,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                ..Default::default()
-            };
-            let mut t = None;
-            self.device.CreateTexture2D(&desc, None, Some(&mut t))?;
-            self.held = t;
+            let (w, h) = self.panel();
+            self.held = Some(texture(&self.device, w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?);
             self.held_view = None;
             if self.only.is_some() {
                 // The picture is black until the game is visible. A new texture can contain anything.
@@ -1092,37 +1091,19 @@ impl Capture {
         let covers = self.view.as_ref().map_or(&[][..], |v| &v.covers);
         let (dev, ctx) = (&self.device, &self.context);
         let sh = self.shader.as_mut().unwrap();
-        let key = source.as_raw() as usize;
-        let input = match sh.inputs.iter().find(|v| v.0 == key) {
-            Some(v) => v.1.clone(),
-            None => {
+        let input = cached(&mut sh.inputs, 8, &source, || {
+            let mut v = None;
+            dev.CreateShaderResourceView(&source, None, Some(&mut v)).map(|_| v.unwrap())
+        })?;
+        let planes = cached(&mut sh.outputs, 16, target, || {
+            // The format of the view chooses the plane: one byte = brightness, two bytes = colour.
+            let plane = |format| {
+                let desc = D3D11_RENDER_TARGET_VIEW_DESC { Format: format, ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
                 let mut v = None;
-                dev.CreateShaderResourceView(&source, None, Some(&mut v))?;
-                let v = v.unwrap();
-                // The view keeps the texture alive, so the key stays valid.
-                if sh.inputs.len() < 8 {
-                    sh.inputs.push((key, v.clone()));
-                }
-                v
-            }
-        };
-        let key = target.as_raw() as usize;
-        let planes = match sh.outputs.iter().find(|v| v.0 == key) {
-            Some(v) => v.1.clone(),
-            None => {
-                // The format of the view chooses the plane: one byte = brightness, two bytes = colour.
-                let plane = |format| {
-                    let desc = D3D11_RENDER_TARGET_VIEW_DESC { Format: format, ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
-                    let mut v = None;
-                    dev.CreateRenderTargetView(target, Some(&desc), Some(&mut v)).map(|_| v.unwrap())
-                };
-                let v = [plane(DXGI_FORMAT_R8_UNORM)?, plane(DXGI_FORMAT_R8G8_UNORM)?];
-                if sh.outputs.len() < 16 {
-                    sh.outputs.push((key, v.clone()));
-                }
-                v
-            }
-        };
+                dev.CreateRenderTargetView(target, Some(&desc), Some(&mut v)).map(|_| v.unwrap())
+            };
+            Ok([plane(DXGI_FORMAT_R8_UNORM)?, plane(DXGI_FORMAT_R8G8_UNORM)?])
+        })?;
         let (w, h) = (self.src_w as f32, self.src_h as f32);
         let bars = (fit.2, fit.3) != (self.out_w, self.out_h);
         let on_screen = self.cur_x < self.src_w as i32 && self.cur_y < self.src_h as i32 && self.cur_x + self.cur_w > 0 && self.cur_y + self.cur_h > 0;
@@ -1218,24 +1199,14 @@ impl Capture {
 
     fn convert_with_processor(&mut self, target: &ID3D11Texture2D) -> Result<()> {
         unsafe {
-            let key = target.as_raw() as usize;
-            let ov = match self.out_views.iter().find(|v| v.0 == key) {
-                Some(v) => v.1.clone(),
-                None => {
-                    let od = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
-                    };
-                    let mut ov = None;
-                    self.vdev.CreateVideoProcessorOutputView(target, self.vp_enum.as_ref().unwrap(), &od, Some(&mut ov))?;
-                    let ov = ov.unwrap();
-                    // The view keeps the texture alive, so the key stays valid.
-                    if self.out_views.len() < 16 {
-                        self.out_views.push((key, ov.clone()));
-                    }
-                    ov
-                }
-            };
+            let ov = cached(&mut self.out_views, 16, target, || {
+                let od = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+                };
+                let mut ov = None;
+                self.vdev.CreateVideoProcessorOutputView(target, self.vp_enum.as_ref().unwrap(), &od, Some(&mut ov)).map(|_| ov.unwrap())
+            })?;
             // The input: the desktop image of Windows (direct mode) or our copy.
             let mut input = None;
             if self.mirrored || self.direct && self.frame_held {
@@ -1289,10 +1260,7 @@ impl Capture {
             let mut count = 1;
             if let (true, Some(cv)) = (self.cur_visible, self.cur_view.as_ref()) {
                 // The part of the pointer that is on the screen.
-                let l = self.cur_x.max(crop[0]);
-                let t = self.cur_y.max(crop[1]);
-                let r = (self.cur_x + self.cur_w).min(crop[2]);
-                let b = (self.cur_y + self.cur_h).min(crop[3]);
+                let [l, t, r, b] = both([self.cur_x, self.cur_y, self.cur_x + self.cur_w, self.cur_y + self.cur_h], crop);
                 if r > l && b > t {
                     let src = RECT { left: l - self.cur_x, top: t - self.cur_y, right: r - self.cur_x, bottom: b - self.cur_y };
                     let sx = |v: i32| place.left + (v - crop[0]) * fit.2 as i32 / (crop[2] - crop[0]);
