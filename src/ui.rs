@@ -3302,7 +3302,7 @@ impl Ui {
     unsafe fn add_line(&mut self, c: &Canvas, q: R, text: &str, a: Act, line: f32) {
         let k = self.lit(q, &a);
         c.fill(q, 0.0, wa(0.035 * k));
-        c.fill(r(q.x + 1.0, q.y, q.w - 2.0, 1.0), 0.0, wa(0.06 * line));
+        c.fill(r(q.x + 16.0, q.y, q.w - 32.0, 1.0), 0.0, wa(0.09 * line));
         let col = mix(SUB, WHITE, k);
         c.icon_text(icons::PLUS, r(q.x + 18.0, q.y, 32.0, q.h), 13.5, false, col);
         c.text(text, r(q.x + 46.0, q.y - 0.5, 200.0, q.h), 13.5, false, Al::L, col);
@@ -3325,7 +3325,7 @@ impl Ui {
             let q = r(x, y, w, first.h);
             c.group(a, 0.0, 1.0, q, || {
                 if i > 0 {
-                    c.fill(r(x + 1.0, y, w - 2.0, 1.0), 0.0, wa(0.06));
+                    c.fill(r(x + 16.0, y, w - 32.0, 1.0), 0.0, wa(0.09));
                 }
                 let cy = y + 10.0;
                 let wait = self.capture_key == Some(i);
@@ -3371,7 +3371,7 @@ impl Ui {
             let q = r(x, y, w, first.h);
             c.group(a, 0.0, 1.0, q, || {
                 if i > 0 {
-                    c.fill(r(x + 1.0, y, w - 2.0, 1.0), 0.0, wa(0.06));
+                    c.fill(r(x + 16.0, y, w - 32.0, 1.0), 0.0, wa(0.09));
                 }
                 c.icon_text(icons::DEVICE_GAMEPAD_2, r(x + 18.0, y, 32.0, q.h), 13.5, false, TEXT);
                 let cross = r(x + w - 42.0, y + 10.0, 32.0, 32.0);
@@ -3493,7 +3493,7 @@ impl Ui {
 
     /// The screens at their places, as in the settings of Windows. The recorded one is bright.
     unsafe fn screen_tiles(&mut self, c: &Canvas, b: R) {
-        c.sunk(b, 9.0);
+        c.fill(b, 9.0, C(0x151515, 1.0));
         let list = self.screens.clone();
         if list.is_empty() {
             c.text("No screen found", b, 13.0, false, Al::C, SUB);
@@ -3560,11 +3560,11 @@ impl Ui {
             let a = self.mo.enter(("values", n), if self.is_new() { 12.0 * n as f32 } else { -1.0 }, 36.0);
             c.group(a, 30.0 * (1.0 - a), 1.0, r(x, y - HEAD, w, b.h + HEAD), || {
                 c.text(head, r(x + 2.0, y - HEAD, w, 22.0), 14.0, true, Al::L, TEXT);
-                c.raised(b, 12.0, -0.6);
+                c.well(b, 12.0);
                 for (i, (name, v)) in rows.iter().enumerate() {
                     let ry = y + i as f32 * ROW;
                     if i > 0 {
-                        c.fill(r(x + 1.0, ry, w - 2.0, 1.0), 0.0, wa(0.06));
+                        c.fill(r(x + 16.0, ry, w - 32.0, 1.0), 0.0, wa(0.09));
                     }
                     let nw = c.g.text_width(name, 13.0, false) + 12.0;
                     c.text(name, r(x + 16.0, ry - 0.5, nw, ROW), 13.0, false, Al::L, SUB);
@@ -3714,7 +3714,7 @@ impl Ui {
             let a = self.mo.enter(("group", n), if self.is_new() { 12.0 * n as f32 } else { -1.0 }, 36.0);
             c.group(a, 30.0 * (1.0 - a), 1.0, r(x, y - HEAD, w, b.h + HEAD), || {
             c.text(head, r(x + 2.0, y - HEAD, w, 22.0), 14.0, true, Al::L, TEXT);
-            c.raised(b, 12.0, -0.6);
+            c.well(b, 12.0);
             let mut next = y;
             for (i, (ic, name)) in g.iter().enumerate() {
                 let ry = next;
@@ -3739,7 +3739,7 @@ impl Ui {
                         self.ghost = was;
                         let t = self.mo.on("pattern", typing, 36.0);
                         c.group(open * open, -14.0 * (1.0 - open), 1.0, r(x, ry, w, ROW), || {
-                            c.fill(r(x + 1.0, ry, w - 2.0, 1.0), 0.0, wa(0.06));
+                            c.fill(r(x + 16.0, ry, w - 32.0, 1.0), 0.0, wa(0.09));
                             c.icon_text(ic, r(x + 18.0, ry, 32.0, ROW), 13.5, false, TEXT);
                             c.text(name, r(x + 46.0, ry - 0.5, 80.0, ROW), 13.5, false, Al::L, TEXT);
                             c.sunk(q, 8.0);
@@ -3769,7 +3769,7 @@ impl Ui {
                     if k > 0.0 {
                         let was = std::mem::replace(&mut self.ghost, !on);
                         c.group(k * k, -14.0 * (1.0 - k), 1.0, r(x, ry, w, ROW), || {
-                            c.fill(r(x + 1.0, ry, w - 2.0, 1.0), 0.0, wa(0.06));
+                            c.fill(r(x + 16.0, ry, w - 32.0, 1.0), 0.0, wa(0.09));
                             c.icon_text(ic, r(x + 18.0, ry, 32.0, ROW), 13.5, false, TEXT);
                             c.text(name.split(' ').last().map_or("", |l| if l == "device" { "Device" } else { "Position" }), r(x + 46.0, ry - 0.5, 90.0, ROW), 13.5, false, Al::L, TEXT);
                             let (right, cy) = (x + w - 12.0, ry + 10.0);
@@ -3785,7 +3785,7 @@ impl Ui {
                     continue;
                 }
                 if i > 0 {
-                    c.fill(r(x + 1.0, ry, w - 2.0, 1.0), 0.0, wa(0.06));
+                    c.fill(r(x + 16.0, ry, w - 32.0, 1.0), 0.0, wa(0.09));
                 }
                 c.icon_text(ic, r(x + 18.0, ry, 32.0, ROW), 13.5, false, TEXT);
                 c.text(name, r(x + 46.0, ry - 0.5, 160.0, ROW), 13.5, false, Al::L, TEXT);

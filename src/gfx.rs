@@ -552,6 +552,12 @@ impl Canvas<'_> {
         self.ring(b.grow(-0.5), rad - 0.5, wa(0.11), 1.0);
     }
 
+    /// A box pressed into the page: darker than the page, with a shadow at the top and light at the lower edge.
+    pub unsafe fn well(&self, b: R, rad: f32) {
+        self.fill(b, rad, C(0x080808, 1.0));
+        self.edge(b, rad, wa(0.05), wa(0.13));
+    }
+
     pub unsafe fn text(&self, t: &str, b: R, size: f32, bold: bool, al: Al, c: C) {
         let s: Vec<u16> = t.encode_utf16().collect();
         self.s.rt.DrawText(&s, &self.g.format(size, bold, al), &b.d2(), self.b(c), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
