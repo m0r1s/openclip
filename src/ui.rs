@@ -65,6 +65,8 @@ const WIN: (f32, f32) = (1280.0, 773.0);
 const BAR: f32 = 44.0;
 /// How bright the outline of the window is.
 const LINE: f32 = 0.16;
+/// The round corners of a clip in the library.
+const CARD: f32 = 11.0;
 /// Top of the main panel: the same space under the title bar as at the other sides.
 const TOP: f32 = BAR + GAP;
 /// The place under the mouse, for elements without an own surface. Solid, so no grain shows through.
@@ -1826,7 +1828,7 @@ impl Ui {
             Page::Library => {
                 let top = TOP - self.scroll;
                 for (clip, b) in self.shown.clone().iter().filter(|x| list.contains(&x.0.path)) {
-                    let got = g.picture(b.w, b.h, k, |c| self.card(c, r(0.0, 0.0, b.w, b.h), b.h - 44.0, clip));
+                    let got = g.picture(b.w, b.h, k, |c| self.card(c, r(0.0, 0.0, b.w, b.h), clip));
                     add(&clip.path, r(b.x, top + b.y, b.w, b.h), got);
                 }
             }
@@ -2021,8 +2023,7 @@ impl Ui {
         let inner = p.w - 2.0 * pad;
         let cols = ((inner + gap) / (232.0 + gap)).floor().max(1.0);
         let cw = ((inner + gap) / cols - gap).floor();
-        let ih = ((cw - 12.0) * 9.0 / 16.0).round();
-        let ch = ih + 6.0 + 38.0;
+        let ch = (cw * 9.0 / 16.0).round();
         let zero = p.y - self.scroll;
 
         // Cards that left the list fade out at their last place.
@@ -2031,7 +2032,7 @@ impl Ui {
             let k = self.mo.to(("gone", &clip.path), 1.0, 0.0, 55.0);
             if k > 0.0 {
                 let q = r(b.x, zero + b.y, b.w, b.h);
-                c.group(k, 0.0, 0.94 + 0.06 * k, q, || self.card(c, q, b.h - 44.0, &clip));
+                c.group(k, 0.0, 0.94 + 0.06 * k, q, || self.card(c, q, &clip));
                 self.gone.push((clip, b));
             }
         }
@@ -2076,11 +2077,11 @@ impl Ui {
                 if self.hidden(&clip.path) {
                     self.ask_thumb(&clip.path, false);
                 } else {
-                    c.group(a, 26.0 * (1.0 - a), 0.95 + 0.05 * a, b, || self.card(c, b, ih, clip));
+                    c.group(a, 26.0 * (1.0 - a), 0.95 + 0.05 * a, b, || self.card(c, b, clip));
                 }
                 self.shown.push((clip.clone(), r(x, cy, cw, ch)));
                 if self.land.as_ref().map_or(false, |l| l.0 == clip.path) {
-                    land = Some(r(b.x + 6.0, b.y + 6.0, b.w - 12.0, ih));
+                    land = Some(b);
                 }
             } else if b.bottom() > p.y - p.h && b.y < p.bottom() + p.h {
                 self.ask_thumb(&clip.path, true);
@@ -2099,7 +2100,11 @@ impl Ui {
         if let Some((path, from)) = self.land.clone() {
             let k = self.mo.to(("land", self.turn), 0.0, 1.0, 40.0);
             match (land, self.imgs.get(&path)) {
-                (Some(t), Some(img)) if k < 1.0 => c.image(&path.display().to_string(), img, between(from, t, k), 8.0),
+                (Some(t), Some(img)) if k < 1.0 => {
+                    // At the end it fades, so the text of the card does not jump in.
+                    let a = ((1.0 - k) / 0.35).min(1.0);
+                    c.group(a, 0.0, 1.0, t, || c.image(&path.display().to_string(), img, between(from, t, k), 8.0 + (CARD - 8.0) * k));
+                }
                 _ => self.land = None,
             }
         }
@@ -2236,7 +2241,8 @@ impl Ui {
         }
     }
 
-    unsafe fn card(&mut self, c: &Canvas, b: R, ih: f32, clip: &Clip) {
+    /// A clip in the library: its picture, with the name, the time and the length on it.
+    unsafe fn card(&mut self, c: &Canvas, b: R, clip: &Clip) {
         let menu_here = self.menu.as_ref().map_or(false, |m| m.2 == Menu::Clip(clip.path.clone()));
         self.hit(b, Act::Open(clip.path.clone()));
         // The card stays in its state while the mouse button is down on it or on its menu button.
@@ -2244,16 +2250,16 @@ impl Ui {
         let h = !self.ghost && self.menu.is_none() && mine && b.has(self.mouse.0, self.mouse.1);
         let up = h || menu_here;
         let k = self.mo.on(("up", &clip.path), up, 30.0);
-        // Only the box gets brighter. The picture stays where it is.
-        c.raised(b, 11.0, k);
-        let t = r(b.x + 6.0, b.y + 6.0, b.w - 12.0, ih);
-        self.thumb(c, clip, t, 7.0);
-        self.badge(c, clip, t, 6.0);
+        c.shadow(b, CARD, 5.0 + 5.0 * k, 0.5);
+        self.thumb(c, clip, b, CARD);
+        c.shade(b, CARD, b.bottom() - 92.0);
+        // Only the edge gets brighter. The picture stays where it is.
+        c.edge(b, CARD, wa(0.45 * k), wa(0.10 + 0.35 * k));
         // The mark for the selection.
         let m = self.mo.on("picking", !self.picked.is_empty(), 34.0);
         let o = self.mo.on(("picked", &clip.path), self.picked.contains(&clip.path), 30.0);
         if m > 0.0 {
-            let q = r(t.x + 8.0, t.y + 8.0, 22.0, 22.0);
+            let q = r(b.x + 10.0, b.y + 10.0, 22.0, 22.0);
             c.group(m, 0.0, 0.7 + 0.3 * m, q, || {
                 c.fill(q, 11.0, C(0, 0.55));
                 c.ring(q.grow(-0.75), 10.25, wa(0.85), 1.5);
@@ -2268,28 +2274,31 @@ impl Ui {
         // A favorite has a white star. It is only a sign, not a button.
         let f = self.mo.on(("full", &clip.path), self.favs.contains(&clip.path), 36.0);
         if f > 0.0 {
-            let q = r(t.right() - 30.0, t.y + 6.0, 24.0, 24.0);
+            let q = r(b.right() - 32.0, b.y + 8.0, 24.0, 24.0);
             c.group(f, 0.0, 0.5 + 0.5 * f, q, || {
                 c.fill(q, 6.0, C(0, 0.6));
                 c.icon_full(icons::STAR, q, 13.0, WHITE);
             });
         }
-        let y = t.bottom() + 4.0;
-        let right = if self.s.sort == 3 { size_name(clip.bytes) } else { when(clip) };
-        let rw = c.g.text_width(&right, 12.0, false) + 4.0;
-        c.text(&title(clip), r(b.x + 12.0, y - 0.5, b.w - 34.0 - rw.max(26.0), 30.0), 13.0, true, Al::L, TEXT);
-        // The time changes to the menu button.
-        c.text(&right, r(b.right() - 13.0 - rw, y - 0.5, rw, 30.0), 12.0, false, Al::R, C(SUB.0, 1.0 - k));
+        let y = b.bottom() - 45.0;
+        let len = clip.len.map(clock).unwrap_or_default();
+        let lw = c.g.text_width(&len, 12.5, true) + 4.0;
+        c.text(&title(clip), r(b.x + 12.0, y, b.w - 24.0, 20.0), 13.5, true, Al::L, WHITE);
+        let small = if self.s.sort == 3 { size_name(clip.bytes) } else { when(clip) };
+        c.text(&small, r(b.x + 12.0, y + 18.0, b.w - 34.0 - lw.max(30.0), 18.0), 12.0, false, Al::L, C(0xd0d0d0, 1.0));
+        // The length changes to the menu button.
+        c.text(&len, r(b.right() - 12.0 - lw, y + 18.0, lw, 18.0), 12.5, true, Al::R, C(0xffffff, 1.0 - k));
         if k > 0.0 {
-            let more = r(b.right() - 36.0, y, 30.0, 30.0);
+            let more = r(b.right() - 38.0, b.bottom() - 38.0, 30.0, 30.0);
             let a = Act::Menu(clip.path.clone());
             let was = self.ghost;
             self.ghost |= !up;
             // While the menu is open, its button stays lit.
             let l = if menu_here { self.mo.to(("lit", &a, false), 0.0, 1.0, 45.0) } else { self.lit(more, &a) };
             c.group(k, 0.0, 0.8 + 0.2 * k, more, || {
-                self.glow(c, more, 7.0, l);
-                c.icon(icons::DOTS, more, 18.0, mix(SUB, WHITE, l));
+                c.fill(more, 7.0, C(0, 0.35));
+                c.fill(more, 7.0, wa(0.18 * l.min(1.0) + 0.08 * (l - 1.0).max(0.0)));
+                c.icon(icons::DOTS, more, 18.0, mix(C(0xe0e0e0, 1.0), WHITE, l));
             });
             self.ghost = was;
         }
@@ -4073,7 +4082,7 @@ impl Ui {
                     // From the card that the user opened.
                     let zero = TOP - self.scroll;
                     let card = self.shown.iter().find(|s| Some(&s.0.path) == v.clip.as_ref()).map(|s| s.1);
-                    self.fly = card.map(|b| r(b.x + 6.0, zero + b.y + 6.0, b.w - 12.0, b.h - 50.0));
+                    self.fly = card.map(|b| r(b.x, zero + b.y, b.w, b.h));
                     if self.fly.is_some() {
                         self.side = 0.0;
                     }

@@ -491,6 +491,13 @@ impl Canvas<'_> {
         }
     }
 
+    /// Darken a picture from `y` down to its lower edge, so that white text is easy to read there.
+    pub unsafe fn shade(&self, b: R, rad: f32, y: f32) {
+        if let Some(g) = self.vertical(r(b.x, y, b.w, b.bottom() - y), C(0, 0.0), C(0, 0.88)) {
+            self.s.rt.FillRoundedRectangle(&rr(b, rad), &g);
+        }
+    }
+
     /// A 1 px line inside the edge, from the `top` colour to the `bottom` colour.
     pub unsafe fn edge(&self, b: R, rad: f32, top: C, bottom: C) {
         if let Some(g) = self.vertical(b, top, bottom) {
