@@ -23,13 +23,16 @@ fn entry(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     println!("cargo:rerun-if-changed=openclip.manifest");
+    // This part of the C library is in each Windows 10 and 11. It would add 100 KB. The rest goes into the program.
+    println!("cargo:rustc-link-arg-bins=/NODEFAULTLIB:libucrt.lib");
+    println!("cargo:rustc-link-arg-bins=/DEFAULTLIB:ucrt.lib");
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}\\openclip.manifest");
 
     // A resource file starts with an empty entry.
     let mut res = vec![0, 0, 0, 0, 32, 0, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0];
     res.resize(32, 0);
-    let mut nr = 0u16;
+    let mut done = Vec::<Vec<u8>>::new();
     for (i, name) in ICONS.iter().enumerate() {
         let file = Path::new(&dir).join("assets").join(format!("{name}.ico"));
         println!("cargo:rerun-if-changed={}", file.display());
@@ -37,8 +40,13 @@ fn main() {
         let mut list = ico[..6].to_vec();
         for e in ico[6..6 + 16 * ico[4] as usize].chunks(16) {
             let at = |i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap()) as usize;
-            nr += 1;
-            entry(&mut res, 3, nr, &ico[at(12)..at(12) + at(8)]);
+            // The icon of the program and the one of the tray share their small pictures.
+            let pic = &ico[at(12)..at(12) + at(8)];
+            let nr = done.iter().position(|d| d == pic).unwrap_or(done.len()) as u16 + 1;
+            if nr as usize > done.len() {
+                entry(&mut res, 3, nr, pic);
+                done.push(pic.to_vec());
+            }
             list.extend(&e[..12]);
             list.extend(nr.to_le_bytes());
         }
