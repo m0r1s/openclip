@@ -7,12 +7,12 @@ use crate::recorder::{self, Config, Shared, STATE_RECORDING, WM_APP_SAVED};
 use crate::settings::Settings;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
-use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateMutexW, CreateProcessW, WaitForSingleObject, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -144,22 +144,59 @@ pub fn exe() -> std::io::Result<std::path::PathBuf> {
     })
 }
 
+/// The text that starts a program. A `"` in a name, and each `\` before a `"`, needs one more `\`.
+fn command_line(file: &std::path::Path, args: &[&std::ffi::OsStr]) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    const QUOTE: u16 = b'"' as u16;
+    const BACK: u16 = b'\\' as u16;
+    let mut line = vec![];
+    for a in std::iter::once(&file.as_os_str()).chain(args) {
+        line.push(QUOTE);
+        let mut n = 0;
+        for c in a.encode_wide() {
+            if c == QUOTE {
+                line.resize(line.len() + n + 1, BACK);
+            }
+            n = if c == BACK { n + 1 } else { 0 };
+            line.push(c);
+        }
+        line.resize(line.len() + n, BACK);
+        line.extend([QUOTE, b' ' as u16]);
+    }
+    line.push(0);
+    line
+}
+
+/// Start OpenClip or another program file. `std::process` can do more, but it adds 60 KB.
+pub fn start(file: &std::path::Path, args: &[&std::ffi::OsStr]) -> windows::core::Result<HANDLE> {
+    let mut line = command_line(file, args);
+    let info = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut p = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessW(None, PWSTR(line.as_mut_ptr()), None, None, false, PROCESS_CREATION_FLAGS(0), None, None, &info, &mut p)?;
+        let _ = CloseHandle(p.hThread);
+    }
+    Ok(p.hProcess)
+}
+
+/// Start OpenClip again with these options.
+pub fn again(args: &[&std::ffi::OsStr]) {
+    if let Some(p) = exe().ok().and_then(|e| start(&e, args).ok()) {
+        let _ = unsafe { CloseHandle(p) };
+    }
+}
+
 /// Show a popup. It is its own process and gone after some seconds, so the recorder needs no drawing code in RAM.
 fn popup(kind: &str, what: Option<&std::ffi::OsStr>) {
-    if let Ok(exe) = crate::app::exe() {
-        let mut c = std::process::Command::new(exe);
-        c.arg("--toast").arg(kind);
-        unsafe {
-            if !APP.is_null() {
-                let app = &*APP;
-                c.env(crate::toast::SCREEN, app.shared.screen.lock().unwrap().as_str());
-            }
+    unsafe {
+        if !APP.is_null() {
+            let app = &*APP;
+            std::env::set_var(crate::toast::SCREEN, app.shared.screen.lock().unwrap().as_str());
         }
-        if let Some(p) = what {
-            c.arg(p);
-        }
-        let _ = c.spawn();
     }
+    let mut args = vec!["--toast".as_ref(), kind.as_ref()];
+    args.extend(what);
+    again(&args);
 }
 
 /// Tell the window, when it is open.
@@ -622,11 +659,9 @@ impl App {
 
     /// The menu is its own process, like the popups. So the recorder needs no drawing code in RAM.
     unsafe fn menu(&mut self) {
-        if let Ok(exe) = crate::app::exe() {
-            // The menu must get the keyboard, and it closes when the user clicks somewhere else.
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-            let _ = std::process::Command::new(exe).arg("--tray").spawn();
-        }
+        // The menu must get the keyboard, and it closes when the user clicks somewhere else.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        again(&["--tray".as_ref()]);
     }
 
     unsafe fn open(&self, target: &std::path::Path) {
@@ -643,9 +678,7 @@ impl App {
             }
             CMD_SETTINGS => {
                 // The window is its own process. It is gone when the user closes it.
-                if let Ok(exe) = crate::app::exe() {
-                    let _ = std::process::Command::new(exe).arg("--ui").spawn();
-                }
+                again(&["--ui".as_ref()]);
             }
             CMD_PAUSE => self.pause(),
             CMD_RECORD => self.film(),
@@ -858,9 +891,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// crashes at each start must not start for ever.
 fn start_again() {
     if crate::START.get().map_or(false, |t| t.elapsed().as_secs() > 60) {
-        if let Ok(exe) = crate::app::exe() {
-            let _ = std::process::Command::new(exe).arg("--again").spawn();
-        }
+        again(&["--again".as_ref()]);
     }
 }
 
@@ -985,6 +1016,30 @@ pub fn run(again: bool, paused: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows must read the same parts from the line that we put in.
+    #[test]
+    fn command_lines() {
+        let args = ["--cover", "", "A \"B\" c", "C:\\a b\\", "C:\\", "\\\\", "x\\\"y\\\\\"", "é 日本 🎮", "plain"];
+        let line = command_line("C:\\my dir\\openclip.exe".as_ref(), &args.map(|a| a.as_ref()));
+        let mut n = 0;
+        let got: Vec<String> = unsafe {
+            let p = CommandLineToArgvW(PCWSTR(line.as_ptr()), &mut n);
+            std::slice::from_raw_parts(p, n as usize).iter().map(|a| a.to_string().unwrap()).collect()
+        };
+        assert_eq!(got[0], "C:\\my dir\\openclip.exe");
+        assert_eq!(got[1..], args);
+        let end = |a: &[&std::ffi::OsStr]| unsafe {
+            let p = start("C:\\Windows\\System32\\where.exe".as_ref(), a).unwrap();
+            WaitForSingleObject(p, 10_000);
+            let mut code = 0;
+            windows::Win32::System::Threading::GetExitCodeProcess(p, &mut code).unwrap();
+            code
+        };
+        assert_eq!(end(&["/Q".as_ref(), "cmd.exe".as_ref()]), 0);
+        assert_eq!(end(&["/Q".as_ref(), "no such file".as_ref()]), 1);
+        assert!(start("C:\\no such file.exe".as_ref(), &[]).is_err());
+    }
 
     /// Measurement: what it costs to send the icon and its text to Explorer. An icon is in the tray for a moment.
     #[test]

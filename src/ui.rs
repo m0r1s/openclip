@@ -836,9 +836,7 @@ fn keep_known<'a>(new: &'a mut [Clip], old: &[Clip]) -> Vec<&'a mut Clip> {
 }
 
 pub fn open_window(args: &[String]) {
-    if let Ok(exe) = crate::app::exe() {
-        let _ = std::process::Command::new(exe).args(args).spawn();
-    }
+    crate::app::again(&args.iter().map(|a| a.as_ref()).collect::<Vec<_>>());
 }
 
 /// False when animations are off in Windows. Then nothing moves here too.

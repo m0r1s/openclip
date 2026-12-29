@@ -5,11 +5,11 @@
 use crate::app::{wide, WINDOW_CLASS, WM_APP_COMMAND, WM_APP_EVENT};
 use crate::settings::Settings;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 use windows::core::{w, Error, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Networking::WinHttp::*;
+use windows::Win32::System::Threading::{GetExitCodeProcess, TerminateProcess, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -167,19 +167,19 @@ fn files() -> Option<[PathBuf; 3]> {
 
 /// Start the new file once: does it run on this PC, and is it the right version?
 fn runs(file: &Path, version: &str) -> bool {
-    let Ok(mut p) = Command::new(file).args(["--is", version]).spawn() else { return false };
-    let t = Instant::now();
-    // The first start can wait for a virus scanner.
-    while t.elapsed().as_secs() < 60 {
-        match p.try_wait() {
-            Ok(Some(s)) => return s.success(),
-            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
-            Err(_) => break,
+    let Ok(p) = crate::app::start(file, &["--is".as_ref(), version.as_ref()]) else { return false };
+    unsafe {
+        let mut code = 1;
+        // The first start can wait for a virus scanner.
+        if WaitForSingleObject(p, 60_000) == WAIT_OBJECT_0 {
+            let _ = GetExitCodeProcess(p, &mut code);
+        } else {
+            let _ = TerminateProcess(p, 1);
+            WaitForSingleObject(p, INFINITE);
         }
+        let _ = CloseHandle(p);
+        code == 0
     }
-    let _ = p.kill();
-    let _ = p.wait();
-    false
 }
 
 /// Put `new` in the place of `exe`. Windows can rename a program that runs. After an error the old one is back.
@@ -232,7 +232,6 @@ pub fn clean(all: bool) {
 /// After `install`, when the window is closed: end the old recorder, start the new one and the window.
 /// `state` is the last state of the recorder. One that did not run is not started, and a paused one stays paused.
 pub fn restart(state: isize) {
-    let Ok(exe) = crate::app::exe() else { return };
     unsafe {
         let find = || FindWindowW(WINDOW_CLASS, None).ok().filter(|h| !h.is_invalid());
         if let Some(h) = find() {
@@ -244,13 +243,10 @@ pub fn restart(state: isize) {
         }
     }
     if state != 0 {
-        let mut c = Command::new(&exe);
-        if state == crate::app::PAUSED {
-            c.arg("--paused");
-        }
-        let _ = c.spawn();
+        let paused: &[_] = &["--paused".as_ref()];
+        crate::app::again(if state == crate::app::PAUSED { paused } else { &[] });
     }
-    let _ = Command::new(&exe).args(["--ui", "--updated"]).spawn();
+    crate::app::again(&["--ui".as_ref(), "--updated".as_ref()]);
 }
 
 /// The helper process of the recorder, once per day. A popup tells about each new version one time.
