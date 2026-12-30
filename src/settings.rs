@@ -184,6 +184,8 @@ pub struct Settings {
     pub screen: String,
     /// Record only the game, not the other windows.
     pub only_game: bool,
+    /// Record only while a game runs. Without one, the recorder is off.
+    pub while_game: bool,
     /// Keep the replay in a temporary file, not in RAM.
     pub disk: bool,
     /// Loudness of the microphone in new clips, 0 to 200 percent.
@@ -243,6 +245,7 @@ impl Default for Settings {
             mic_device: String::new(),
             screen: String::new(),
             only_game: false,
+            while_game: false,
             disk: false,
             mic_volume: 100,
             popup: true,
@@ -376,6 +379,7 @@ impl Settings {
                 ("mic_device", _) => s.mic_device = v.into(),
                 ("screen", _) => s.screen = v.into(),
                 ("only_game", _) => s.only_game = flag,
+                ("while_game", _) => s.while_game = flag,
                 ("disk", _) => s.disk = flag,
                 ("corner", Some(n)) => s.corner = n.min(3),
                 ("date", Some(n)) => s.date = n.min(3),
@@ -415,7 +419,7 @@ impl Settings {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let text = format!(
-            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nbitrate={}\r\nencoder={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\nonly_game={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
+            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nbitrate={}\r\nencoder={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\nonly_game={}\r\nwhile_game={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -445,6 +449,7 @@ impl Settings {
             self.sound_device,
             self.mic_device,
             self.only_game as u32,
+            self.while_game as u32,
             self.disk as u32,
             self.corner,
             self.date,
@@ -567,7 +572,8 @@ mod tests {
             &|s| s.only_game = !s.only_game,
             &|s| s.clip_seconds = 600,
         ];
-        let no: [&dyn Fn(&mut Settings); 21] = [
+        let no: [&dyn Fn(&mut Settings); 22] = [
+            &|s| s.while_game = !s.while_game,
             &|s| s.discord_mb = 10,
             &|s| s.discord = !s.discord,
             &|s| s.hotkey_vk = 0x70,

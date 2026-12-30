@@ -387,6 +387,7 @@ fn facts(s: &Settings) -> Vec<(&'static str, String)> {
         ("Encoder", if s.encoder.is_empty() { own("").into() } else { s.encoder.clone() }),
         ("Recorded screen", own(&s.screen).into()),
         ("Only the game", on(s.only_game)),
+        ("Only while a game runs", on(s.while_game)),
         ("Replay", if s.disk { "on the disk" } else { "in RAM" }.into()),
         ("Desktop sound", if s.desktop_audio { format!("on, device {}", own(&s.sound_device)) } else { on(false) }),
         ("Microphone", if s.mic { format!("on, device {}, {} %", own(&s.mic_device), s.mic_volume) } else { on(false) }),

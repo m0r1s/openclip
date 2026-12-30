@@ -32,6 +32,8 @@ pub enum Kind {
     Failed,
     /// Only the game is recorded, and there was no game.
     NoGame,
+    /// The replay is off until a game runs.
+    Waits,
     Hotkey,
     Ready,
     /// The recorder does not work.
@@ -76,6 +78,7 @@ impl Toast {
             Kind::Saved => ("Clip saved".to_string(), self.len.map_or(String::new(), crate::ui::clock), icons::CHECK),
             Kind::Failed => ("Clip not saved".to_string(), "Check the save folder".to_string(), icons::ALERT_TRIANGLE),
             Kind::NoGame => ("No game to clip".to_string(), "\"Only the game\" is on".to_string(), icons::DEVICE_GAMEPAD_2),
+            Kind::Waits => ("Waiting for a game".to_string(), "The replay starts with it".to_string(), icons::DEVICE_GAMEPAD_2),
             Kind::Hotkey => (format!("{} is in use", self.hotkey), "Choose another hotkey".to_string(), icons::KEYBOARD),
             Kind::Ready => ("Replay is on".to_string(), self.keys.clone(), icons::PLAYER_RECORD),
             Kind::Stopped => ("Replay stopped".to_string(), "It starts again by itself".to_string(), icons::ALERT_TRIANGLE),
@@ -222,10 +225,13 @@ fn place(area: RECT, corner: u32, scale: f32) -> (i32, i32) {
 }
 
 pub fn run(kind: &str, path: Option<PathBuf>) {
+    // The user asked for a clip.
+    let asked = kind == "waitsave";
     let kind = match kind {
         "saved" => Kind::Saved,
         "failed" => Kind::Failed,
         "nogame" => Kind::NoGame,
+        "waits" | "waitsave" => Kind::Waits,
         "hotkey" => Kind::Hotkey,
         "stopped" => Kind::Stopped,
         "again" => Kind::Again,
@@ -244,7 +250,7 @@ pub fn run(kind: &str, path: Option<PathBuf>) {
         // These popups come in any case.
         let always = matches!(kind, Kind::Hotkey | Kind::Stopped | Kind::Again | Kind::Update | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept);
         // The start of a recording has no sound: it would be in the recording.
-        if s.sound && (good || matches!(kind, Kind::Failed | Kind::NoGame | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept)) {
+        if s.sound && (good || asked || matches!(kind, Kind::Failed | Kind::NoGame | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept)) {
             crate::sound::play(good, !s.popup && !always);
         }
         if !s.popup && !always {

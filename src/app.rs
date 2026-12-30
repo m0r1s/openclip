@@ -8,7 +8,7 @@ use crate::settings::Settings;
 use crate::num::F;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,7 +30,7 @@ pub const WM_APP_SAVE: u32 = WM_APP + 5;
 pub const WM_APP_PAUSE: u32 = WM_APP + 6;
 /// To the window: 0 = clip not saved, 1 = saved, 2 = a save starts, 3 = another state, 4 = there is a new version,
 /// 5 = a recording was saved, 6 = it was not possible, 7 = its file is not ready yet,
-/// 8 = no clip, because only the game is recorded and there was none.
+/// 8 = no clip, because only the game is recorded and there was none, 9 = no clip, because the replay waits for a game.
 pub const WM_APP_EVENT: u32 = WM_APP + 7;
 /// The tray menu asks for one of the `CMD_` numbers.
 pub const WM_APP_COMMAND: u32 = WM_APP + 8;
@@ -43,6 +43,8 @@ pub const WINDOW_CLASS: PCWSTR = w!("openclip_main");
 pub const UI_CLASS: PCWSTR = w!("openclip_ui");
 /// The answer to `WM_APP_STATUS` while the recorder is paused.
 pub const PAUSED: isize = 4;
+/// The same while the recorder is off because no game runs.
+pub const WAITS: isize = 5;
 
 pub const CMD_SAVE: usize = 1;
 pub const CMD_FOLDER: usize = 2;
@@ -117,6 +119,30 @@ impl Deaf {
     }
 }
 
+/// "Only while a game runs": is the recorder off now?
+#[derive(Default)]
+struct Rest {
+    on: bool,
+    /// Since this time nothing needs the recorder.
+    idle: Option<Instant>,
+}
+
+impl Rest {
+    /// `wanted`: a game runs, or there is another reason to record. True = the recorder must start or stop now.
+    /// It goes on for `keep`, so long the last seconds of the game are in the buffer.
+    fn turns(&mut self, wanted: bool, keep: Duration, now: Instant) -> bool {
+        if wanted {
+            self.idle = None;
+            return std::mem::take(&mut self.on);
+        }
+        if self.on || now - *self.idle.get_or_insert(now) < keep {
+            return false;
+        }
+        (self.on, self.idle) = (true, None);
+        true
+    }
+}
+
 struct App {
     hwnd: HWND,
     settings: Settings,
@@ -129,6 +155,7 @@ struct App {
     flash: bool,
     /// The recorder is stopped by the user. It needs no work and no buffer then.
     paused: bool,
+    rest: Rest,
     /// Keys that another program has: one bit for each key.
     keys_bad: u32,
     record_bad: bool,
@@ -336,9 +363,11 @@ impl App {
         let size = |n: &str| crate::screens::list().iter().find(|s| s.name == n).map(|s| (s.at.2, s.at.3));
         let new_game = game != 0 && game != self.sized_for;
         let other = self.sized != size(&want);
-        crate::log::note(format!("Goes to screen {}", want.trim_start_matches(|c: char| !c.is_ascii_digit())));
+        if !self.rests() {
+            crate::log::note(format!("Goes to screen {}", want.trim_start_matches(|c: char| !c.is_ascii_digit())));
+        }
         self.screen_now = want;
-        let again = other && (new_game || by_user) && !self.paused;
+        let again = other && (new_game || by_user) && !self.rests();
         // A recording must not end in the middle. It goes on with the size that it has.
         self.later |= again && self.filming();
         if again && !self.filming() {
@@ -431,6 +460,45 @@ impl App {
         )
     }
 
+    /// The recorder is off: the user paused it, or it waits for a game.
+    fn rests(&self) -> bool {
+        self.paused || self.rest.on
+    }
+
+    /// Start the recorder, or wait for a game first.
+    unsafe fn begin(&mut self) {
+        if self.settings.while_game {
+            self.watch.see();
+        }
+        self.rest = Rest { on: self.settings.while_game && self.watch.playing.is_none(), idle: None };
+        if self.rest.on {
+            crate::log::note("The replay waits for a game");
+        } else {
+            self.start_recorder();
+        }
+    }
+
+    /// Start the recorder with a game, and stop it `keep` after its end. A recording always goes on.
+    unsafe fn follow_game(&mut self, keep: Duration) {
+        let wanted = !self.settings.while_game || self.watch.playing.is_some() || self.filming();
+        if self.paused || !self.rest.turns(wanted, keep, Instant::now()) {
+            return;
+        }
+        if self.rest.on {
+            crate::log::note("The replay waits for a game");
+            self.stop_recorder();
+        } else {
+            self.start_recorder();
+        }
+        self.tray(NIM_MODIFY);
+        tell(3);
+    }
+
+    /// So long the buffer still has pictures of a game that ended.
+    fn keep(&self) -> Duration {
+        Duration::from_secs(self.settings.longest() as u64)
+    }
+
     fn start_recorder(&mut self) {
         let film = self.filming();
         self.shared = Shared::new();
@@ -460,6 +528,7 @@ impl App {
         }
         *self.shared.film_game.lock().unwrap() = self.game(1);
         self.aim(false);
+        self.follow_game(self.keep());
         self.tell_discord();
     }
 
@@ -481,6 +550,14 @@ impl App {
     unsafe fn save(&mut self, i: usize) {
         let Some(k) = self.settings.keys().get(i).copied() else { return };
         if self.paused {
+            return;
+        }
+        if self.rest.on {
+            crate::log::note("No clip: the replay waits for a game");
+            tell(9);
+            if self.settings.popup || self.settings.sound {
+                popup("waitsave", None);
+            }
             return;
         }
         // While the recorder tries to start again there is no replay. The user must know that at once.
@@ -516,6 +593,10 @@ impl App {
                 self.pause();
             }
             self.look();
+            // The user wants a recording, also without a game.
+            if std::mem::take(&mut self.rest.on) {
+                self.start_recorder();
+            }
             self.film_asked = true;
         }
         self.shared.film.store(on, Ordering::Relaxed);
@@ -542,7 +623,7 @@ impl App {
             if path.is_some() {
                 self.tidy();
             }
-            if self.later && !self.filming() && !self.paused {
+            if self.later && !self.filming() && !self.rests() {
                 self.stop_recorder();
                 self.start_recorder();
             }
@@ -560,7 +641,7 @@ impl App {
 
     /// Does the recorder still work? If not, tell the user and start it again.
     unsafe fn check(&mut self) {
-        if self.paused {
+        if self.rests() {
             return;
         }
         let s = &self.shared;
@@ -613,7 +694,7 @@ impl App {
             }
             let _ = CloseHandle(p);
             self.deaf.helper = None;
-            let (helps, free) = (self.deaf.helps(code), !self.paused && !self.filming());
+            let (helps, free) = (self.deaf.helps(code), !self.rests() && !self.filming());
             crate::log::note(format!("No sound device, but another process gets: {}", ["none", "desktop sound", "the microphone", "both"].get(code as usize).unwrap_or(&"no answer")));
             if helps && free {
                 if let Some(p) = exe().ok().and_then(|e| start(&e, &["--again".as_ref(), "--sound".as_ref()]).ok()) {
@@ -622,7 +703,7 @@ impl App {
                     let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
             }
-        } else if due && !self.paused && !self.filming() {
+        } else if due && !self.rests() && !self.filming() {
             self.deaf.next = (self.deaf.next * 2).min((Instant::now() - self.deaf.since).as_secs() + 3600);
             self.deaf.helper = exe().ok().and_then(|e| start(&e, &["--hears".as_ref()]).ok()).map(|p| (p, Instant::now()));
         }
@@ -636,7 +717,7 @@ impl App {
             self.shared.film.store(false, Ordering::Relaxed);
             self.stop_recorder();
         } else {
-            self.start_recorder();
+            self.begin();
         }
         self.tray(NIM_MODIFY);
         tell(3);
@@ -683,12 +764,12 @@ impl App {
     }
 
     unsafe fn tray(&mut self, action: NOTIFY_ICON_MESSAGE) {
-        let recording = !self.paused && self.shared.state.load(Ordering::Relaxed) == STATE_RECORDING;
+        let recording = !self.rests() && self.shared.state.load(Ordering::Relaxed) == STATE_RECORDING;
         let mark = if self.flash || self.filming() {
             Mark::Saved
         } else if recording {
             Mark::On
-        } else if self.paused {
+        } else if self.rests() {
             Mark::Paused
         } else {
             Mark::Off
@@ -704,6 +785,7 @@ impl App {
         let mut tip = match self.settings.record().filter(|_| self.filming()) {
             Some(k) => format!("OpenClip: recording. {} stops it.", k.name()),
             None if self.filming() => "OpenClip: recording.".to_string(),
+            None if self.rest.on && !self.paused => "OpenClip: waits for a game.".to_string(),
             None => format!(
                 "OpenClip: {}. {} saves a clip.",
                 if recording { "replay on" } else if self.paused { "paused" } else { "replay off" },
@@ -812,7 +894,7 @@ impl App {
         self.shared.mic_volume.store(self.settings.mic_volume, Ordering::Relaxed);
         self.watch.set_own(&self.settings.games);
         *self.shared.name.lock().unwrap() = self.naming();
-        if old.restarts(&self.settings) && !self.paused {
+        if old.restarts(&self.settings) && !self.rests() {
             if self.filming() {
                 // The recording must not end now. The new settings start after it.
                 self.later = true;
@@ -823,6 +905,8 @@ impl App {
         }
         self.watch.see();
         self.aim(true);
+        // The user turned it on: at once, so they see what it does.
+        self.follow_game(if self.settings.while_game && !old.while_game { Duration::ZERO } else { self.keep() });
         self.tell_discord();
         self.tray(NIM_MODIFY);
     }
@@ -868,6 +952,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_APP_PAUSE => app.pause(),
         WM_APP_COMMAND => app.command(wp.0),
         WM_APP_STATUS if app.paused => return LRESULT(PAUSED),
+        WM_APP_STATUS if app.rest.on => return LRESULT(WAITS),
         WM_APP_STATUS => return LRESULT(1 + app.shared.state.load(Ordering::Relaxed) as isize),
         WM_APP_INFO => {
             let v = match wp.0 {
@@ -907,6 +992,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = KillTimer(hwnd, TIMER_FRONT);
             app.watch.see();
             app.aim(true);
+            app.follow_game(app.keep());
             app.tell_discord();
         }
         WM_TIMER => {
@@ -1033,6 +1119,7 @@ pub fn run(again: bool, paused: bool, sound: bool) {
             sent: None,
             flash: false,
             paused,
+            rest: Rest::default(),
             keys_bad: 0,
             record_bad: false,
             film_asked: false,
@@ -1062,7 +1149,7 @@ pub fn run(again: bool, paused: bool, sound: bool) {
         let main = || crate::screens::list().into_iter().find(|s| (s.at.0, s.at.1) == (0, 0)).map(|s| s.name);
         app.screen_now = app.chosen.clone().or_else(main).unwrap_or_default();
         if !paused {
-            app.start_recorder();
+            app.begin();
         }
         app.tray(NIM_ADD);
         app.register_keys(u32::MAX);
@@ -1073,10 +1160,10 @@ pub fn run(again: bool, paused: bool, sound: bool) {
         film::rescue_later(app.settings.folder.clone(), app.naming(), app.shared.clone());
         if app.keys_bad != 0 {
             app.key_alarm();
-        } else if again {
+        } else if again && !app.rest.on {
             popup("again", None);
-        } else if app.settings.popup && !paused {
-            popup("ready", None);
+        } else if app.settings.popup && !again && !paused {
+            popup(if app.rest.on { "waits" } else { "ready" }, None);
         }
         // The icon follows the recorder state.
         // These cost nothing while nothing changes. Not one range: it would also tell each click.
@@ -1118,6 +1205,23 @@ mod tests {
     }
 
     /// Windows must read the same parts from the line that we put in.
+    #[test]
+    fn rests_without_a_game() {
+        let (mut r, start, keep) = (Rest::default(), Instant::now(), Duration::from_secs(30));
+        // Seconds, does a game run? The answer: the recorder starts or stops, and it is off after that.
+        let mut go = |t: u64, game: bool| (r.turns(game, keep, start + Duration::from_secs(t)), r.on);
+        assert_eq!([go(0, true), go(10, true)], [(false, false); 2]);
+        // The game ends. A clip of its last seconds is still possible.
+        assert_eq!([go(12, false), go(41, false)], [(false, false); 2]);
+        // A new window of the game: the time starts again.
+        assert_eq!([go(41, true), go(50, false), go(79, false)], [(false, false); 3]);
+        assert_eq!([go(80, false), go(500, false)], [(true, true), (false, true)]);
+        // The next game: at once, and only one time.
+        assert_eq!([go(502, true), go(504, true)], [(true, false), (false, false)]);
+        // The user turns the switch on without a game: at once.
+        assert!(r.turns(false, Duration::ZERO, start + Duration::from_secs(600)) && r.on);
+    }
+
     #[test]
     fn command_lines() {
         let args = ["--cover", "", "A \"B\" c", "C:\\a b\\", "C:\\", "\\\\", "x\\\"y\\\\\"", "é 日本 🎮", "plain"];

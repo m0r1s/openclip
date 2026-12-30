@@ -97,6 +97,7 @@ impl Tray {
                 2 if self.film > 0 => ("Recording", crate::ui::clock((self.film / 1000) as f64)),
                 2 => ("Replay is on", self.s.keys_text()),
                 app::PAUSED => ("Paused", "Nothing is recorded".to_string()),
+                app::WAITS => ("Waiting for a game", "Nothing is recorded".to_string()),
                 3 => ("No picture", "It starts again by itself".to_string()),
                 _ => ("Starting", String::new()),
             };

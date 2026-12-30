@@ -85,6 +85,8 @@ With more than one screen, click the one you want to record, or leave it on "Aut
 
 Turn on "Only the game" to keep the desktop and other windows out of your clips. If you go to another window, the picture stands still until you are back in the game. Messages and other windows over the game are not in the clip. An overlay that draws inside the picture of the game stays visible, such as some frame counters. Without a game there is no clip. The sound does not change: with desktop sound on, you still hear all programs.
 
+Turn on "Only while a game runs" if OpenClip must not work on the desktop. It starts when a game is in front, and goes on while you look at another window. After the game ends, it stays on for the length of your longest clip, so you can still save the last seconds. A recording that you start yourself works without a game too.
+
 If your clips fill the disk, set a "Storage limit". After each new clip, the oldest ones go to the recycle bin until the rest fits. Favorites and everything from the last 24 hours always stay. Files in the recycle bin still need space until you empty it.
 
 <img src="docs/readme/settings.webp" alt="The settings page">

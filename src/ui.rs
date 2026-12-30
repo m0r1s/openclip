@@ -299,6 +299,7 @@ enum Act {
     Screen(String),
     ScreenAuto,
     OnlyGame,
+    WhileGame,
     /// The menu with the sound devices, true = microphones. Then the choice: the id, empty = the default one.
     DeviceMenu(bool),
     Device(bool, String),
@@ -376,6 +377,8 @@ enum Pill {
     /// The recorder does not run.
     Start,
     Paused,
+    /// It waits for a game.
+    NoGame,
     /// It starts.
     Wait,
     /// It runs.
@@ -425,7 +428,7 @@ impl Pill {
             (v, w)
         };
         match self {
-            Pill::Start | Pill::Paused => {
+            Pill::Start | Pill::Paused | Pill::NoGame => {
                 let (a, b) = ([-3.1, -3.9, -3.1, 3.9], [3.1, -3.9, 3.1, 3.9]);
                 ([a, a, b, b], 3.2)
             }
@@ -1466,6 +1469,7 @@ impl Ui {
             Pill::NoFolder => "No folder",
             Pill::Start => "Start",
             Pill::Paused => "Resume",
+            Pill::NoGame => "No game",
             Pill::Wait => "Starting",
             Pill::Save => "Save clip",
             Pill::Saving => "Saving",
@@ -1479,7 +1483,7 @@ impl Ui {
         let w = self.mo.px("save", b.w, 40.0);
         let q = r(b.right() - w, b.y, w, b.h);
         let bad = self.mo.on("pillbad", matches!(what, Pill::Failed | Pill::Broken | Pill::DiskFull | Pill::NoFolder), 40.0);
-        let dim = self.mo.on("pilldim", matches!(what, Pill::Start | Pill::Paused | Pill::Wait), 36.0);
+        let dim = self.mo.on("pilldim", matches!(what, Pill::Start | Pill::Paused | Pill::NoGame | Pill::Wait), 36.0);
         let new = self.mo.to(("pill", what, filled.is_some()), 0.0, 1.0, 40.0);
         let ink = self.mo.on("pillink", what == Pill::Key, 40.0);
         self.pill_ink = mix(INK, C(0xd9281f, 1.0), ink);
@@ -1631,6 +1635,7 @@ impl Ui {
             (2, _) => self.trouble.unwrap_or(Pill::Save),
             (3, _) => Pill::Broken,
             (4, _) => Pill::Paused,
+            (crate::app::WAITS, _) => Pill::NoGame,
             _ => Pill::Wait,
         }
     }
@@ -1649,7 +1654,7 @@ impl Ui {
         if self.mo.still || now > 0.45 {
             return new;
         }
-        let lines = |s: Pill| s.speed() == 0.0 && !matches!(s, Pill::Start | Pill::Paused);
+        let lines = |s: Pill| s.speed() == 0.0 && !matches!(s, Pill::Start | Pill::Paused | Pill::NoGame);
         // To a check mark or an x: the balls come together in the middle, then the lines grow out of it.
         let middle = ([[0.0; 4]; 4], 4.6);
         if lines(self.pill_now) || self.pill_old.1 < 2.5 {
@@ -3683,7 +3688,7 @@ impl Ui {
         if self.stats.is_empty() {
             last.push(("Recorder", "Does not run".into()));
         } else {
-            let state = match self.state { 1 => "Starts", 2 => "Records", 4 => "Paused", _ => "Cannot record now" };
+            let state = match self.state { 1 => "Starts", 2 => "Records", 4 => "Paused", crate::app::WAITS => "Waits for a game", _ => "Cannot record now" };
             // Of all processor cores together, as in the Task Manager.
             let cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
             last.extend([
@@ -3737,7 +3742,7 @@ impl Ui {
         let groups: [(usize, &str, &[(&'static str, &str)]); 9] = [
             (0, "Clip lengths", &[(icons::KEYBOARD, "Keys")]),
             (0, "Recording", &[(icons::KEYBOARD, "Start and stop")]),
-            (0, "Screen", &[("", "Screens"), (icons::SPARKLES, "Automatic"), (icons::DEVICE_GAMEPAD_2, "Only the game")]),
+            (0, "Screen", &[("", "Screens"), (icons::SPARKLES, "Automatic"), (icons::DEVICE_GAMEPAD_2, "Only the game"), (icons::PLAYER_RECORD, "Only while a game runs")]),
             (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Bitrate"), (icons::SETTINGS, "Encoder"), (icons::STACK_2, "Replay")]),
             (0, "After a save", &[(icons::BELL, "Popup"), (icons::LAYOUT_SIDEBAR, "Popup position"), (icons::MUSIC, "Sound")]),
             (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::HEADSET, "Sound device"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
@@ -3890,6 +3895,11 @@ impl Ui {
                         self.switch(c, right, cy, s.only_game, Act::OnlyGame);
                         let k = self.mo.on("onlygame", s.only_game, 36.0);
                         c.group(k, 0.0, 1.0, r(x, ry, w, ROW), || c.text("On each screen", r(x + 150.0, ry - 0.5, right - 56.0 - x - 150.0, ROW), 13.0, false, Al::R, SUB));
+                    }
+                    "Only while a game runs" => {
+                        self.switch(c, right, cy, s.while_game, Act::WhileGame);
+                        let k = self.mo.on("whilegame", self.state == crate::app::WAITS, 36.0);
+                        c.group(k, 0.0, 1.0, r(x, ry, w, ROW), || c.text("No game now", r(x + 210.0, ry - 0.5, right - 56.0 - x - 210.0, ROW), 13.0, false, Al::R, SUB));
                     }
                     "Replay" => self.seg(c, right, cy, &[(0, "In RAM"), (1, "On the disk")], s.disk as u32, &Act::Disk),
                     "Date" => {
@@ -4578,6 +4588,7 @@ impl Ui {
                 (self.asked_save, self.saved) = (None, None);
                 self.say("No game to clip. \"Only the game\" is on");
             }
+            9 => self.say("No game runs. The replay starts with it"),
             _ => {}
         }
         self.refresh();
@@ -4977,6 +4988,10 @@ impl Ui {
                 self.go(View { page: Page::Settings, clip: None });
                 self.focus = Some(Act::Browse);
             }
+            Act::Save if self.pill() == Pill::NoGame => {
+                self.go(View { page: Page::Settings, clip: None });
+                self.focus = Some(Act::WhileGame);
+            }
             Act::FixKey => {
                 self.go(View { page: Page::Settings, clip: None });
                 self.focus = Some(Act::Hotkey(self.bad_key().unwrap_or(0)));
@@ -5327,6 +5342,7 @@ impl Ui {
                 n.screen = if n.screen.is_empty() { self.screen_now().map_or(String::new(), |s| s.id.clone()) } else { String::new() };
             }
             Act::OnlyGame => n.only_game = !n.only_game,
+            Act::WhileGame => n.while_game = !n.while_game,
             Act::DeviceMenu(mic) => {
                 self.look_at_devices();
                 let b = self.device_at[mic as usize];
@@ -6433,6 +6449,8 @@ fn shots(out: &Path, clips: &Path) {
         (ui.filled, ui.trouble, ui.film) = (None, None, Some(754_000));
         snap(&mut ui, "15-state-e.png", MIN.0, MIN.1);
         ui.film = None;
+        ui.state = crate::app::WAITS;
+        snap(&mut ui, "15-state-f.png", MIN.0, MIN.1);
         ui.state = 0;
         snap(&mut ui, "10-empty-not-running.png", w, h);
 
@@ -6459,14 +6477,14 @@ fn shots(out: &Path, clips: &Path) {
         ui.g.save_png(&bmp, &out.join("13-signs.png")).expect("png");
         ui.mo.still = true;
 
-        // The tray menu, recording and paused.
+        // The tray menu, recording and without a game.
         use crate::tray::{self, Tray};
         let (pw, ph) = (2.0 * (tray::W + 2.0 * tray::PAD), tray::H + 2.0 * tray::PAD);
         let (bmp, s) = ui.g.offscreen((pw * K) as u32, (ph * K) as u32, K).expect("offscreen");
         let c = s.canvas(g);
         s.rt.BeginDraw();
         c.clear(C(0x3d4a55, 1.0));
-        for (i, (state, film)) in [(2, 754_001), (crate::app::PAUSED, 0)].into_iter().enumerate() {
+        for (i, (state, film)) in [(2, 754_001), (crate::app::WAITS, 0)].into_iter().enumerate() {
             c.set_origin(i as f32 * pw / 2.0, 0.0);
             Tray { logo: tray::logo(g, K), state, film, autostart: i == 0, s: ui.s.clone(), at: Some(1), mo: Motion::new(true) }.draw(&c);
         }
@@ -6482,7 +6500,7 @@ fn shots(out: &Path, clips: &Path) {
         c.fill_v(r(0.0, 0.0, pw, ph), 0.0, C(0x8496a3, 1.0), C(0x28323a, 1.0));
         use crate::toast::{Kind, Toast};
         let img = ui.imgs.get(&first).cloned();
-        for (i, kind) in [Kind::Saved, Kind::Ready, Kind::Failed, Kind::NoGame, Kind::Hotkey, Kind::Stopped, Kind::Again, Kind::Update, Kind::Filming, Kind::Filmed, Kind::FilmFull, Kind::FilmFailed, Kind::FilmKept].into_iter().enumerate() {
+        for (i, kind) in [Kind::Saved, Kind::Ready, Kind::Failed, Kind::NoGame, Kind::Waits, Kind::Hotkey, Kind::Stopped, Kind::Again, Kind::Update, Kind::Filming, Kind::Filmed, Kind::FilmFull, Kind::FilmFailed, Kind::FilmKept].into_iter().enumerate() {
             let t = Toast { kind, img: img.clone(), len: Some(30.0), hotkey: "F8".into(), keys: "F8 30 s, F9 2 min".into(), record: Some("Ctrl+F8".into()) };
             let (x, y) = (16.0 + (i % 2) as f32 * 300.0, 4.0 + (i / 2) as f32 * 100.0);
             c.set_origin(x, y);
@@ -7924,8 +7942,9 @@ mod tests {
             click(h, |a| *a == Act::Date(1));
             click(h, |a| *a == Act::Folders);
             click(h, |a| *a == Act::OnlyGame);
+            click(h, |a| *a == Act::WhileGame);
             let f = Settings::load();
-            assert!(f.only_game);
+            assert!(f.only_game && f.while_game);
             assert_eq!((f.disk, f.corner, f.date, f.folders, f.discord), (true, 3, 1, true, false));
             // A mouse button as a key. It must not go back in the views.
             click(h, |a| *a == Act::Hotkey(1));
