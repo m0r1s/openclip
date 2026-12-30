@@ -85,23 +85,19 @@ fn test_mode(args: &[String]) {
             }
             "--save" => save = num(&mut i),
             "--seconds" => cfg.clip_seconds = num(&mut i),
-            "--quality" => cfg.quality = Some(num(&mut i)),
+            "--bitrate" => cfg.rc = RateControl::mean(num(&mut i)),
+            "--encoder" => {
+                i += 1;
+                cfg.encoder = args[i].clone();
+            }
             // The next four are for encoder experiments only.
-            "--cq" => {
-                cfg.quality = None;
-                cfg.rc = RateControl::Quality(num(&mut i));
-            }
-            "--vbr" => {
-                cfg.quality = None;
-                cfg.rc = RateControl::Vbr(num(&mut i) * 1000);
-            }
+            "--cq" => cfg.rc = RateControl::Quality(num(&mut i)),
+            "--vbr" => cfg.rc = RateControl::Vbr(num(&mut i) * 1000),
             "--qmax" => {
-                cfg.quality = None;
                 let q = num(&mut i);
                 cfg.rc = RateControl::QualityMax(q, num(&mut i) * 1000);
             }
             "--pvbr" => {
-                cfg.quality = None;
                 let mean = num(&mut i) * 1000;
                 cfg.rc = RateControl::PeakVbr(mean, num(&mut i) * 1000);
             }

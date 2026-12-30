@@ -33,8 +33,8 @@ pub struct Config {
     /// The length of the buffer: the longest clip.
     pub clip_seconds: u32,
     pub rc: RateControl,
-    /// The quality setting, 1 to 100. When set, it replaces `rc` (see `bitrate_for`).
-    pub quality: Option<u32>,
+    /// The name of the video encoder. Empty = automatic.
+    pub encoder: String,
     /// Output height in pixels. 0 = the height of the screen.
     pub height: u32,
     pub folder: PathBuf,
@@ -161,16 +161,6 @@ pub fn clip_path(folder: &Path, name: &Naming, game: Option<&str>, time: SYSTEMT
         i += 1;
     }
     p
-}
-
-/// The mean video bitrate for a quality setting of 1 to 100.
-/// The encoder uses less for a still screen and keeps this mean for full motion.
-/// Thus the replay buffer has an upper limit: bitrate x clip length.
-/// Quality 70 at 1920x1080 and 60 fps gives 12.2 Mbit/s.
-pub fn bitrate_for(w: u32, h: u32, fps: u32, quality: u32) -> u32 {
-    let q = quality.clamp(1, 100) as f64 / 100.0;
-    let bits_per_pixel = 0.2 * q * q;
-    ((w as f64 * h as f64 * fps as f64 * bits_per_pixel) as u32).max(300_000)
 }
 
 /// Get the sound for video frames `first..=last` from the audio buffer.
@@ -474,14 +464,8 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     }
     let (w, h, fps) = (cap.out_w, cap.out_h, cfg.fps);
     let gop = fps * 2;
-    let rc = match cfg.quality {
-        Some(q) => {
-            let mean = bitrate_for(w, h, fps, q);
-            RateControl::PeakVbr(mean, mean + mean / 2)
-        }
-        None => cfg.rc,
-    };
-    let mut enc = encoder::Encoder::new(&cap.device, w, h, fps, rc, gop)?;
+    let rc = cfg.rc;
+    let mut enc = encoder::Encoder::new(&cap.device, w, h, fps, rc, gop, &cfg.encoder)?;
         crate::stamp("encoder ready");
     if let RateControl::PeakVbr(mean, _) = rc {
         println!("bitrate limit {:.1} Mbit/s, buffer limit about {:.0} MB", F(mean as f64 / 1e6), F(mean as f64 / 8e6 * cfg.clip_seconds as f64));
@@ -941,7 +925,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("openclip-end-{}", std::process::id()));
         for disk in [false, true] {
             let cfg = Config {
-                fps: 60, clip_seconds: 5, rc: RateControl::Quality(70), quality: Some(70), height: 0, folder: folder.clone(), desktop_audio: true, mic: false,
+                fps: 60, clip_seconds: 5, rc: RateControl::mean(12), encoder: String::new(), height: 0, folder: folder.clone(), desktop_audio: true, mic: false,
                 sound_device: String::new(), mic_device: String::new(), disk, only_game: false, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false,
             };
             let shared = Shared::new();

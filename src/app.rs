@@ -249,8 +249,8 @@ pub fn config(s: &Settings) -> Config {
     Config {
         fps: s.fps,
         clip_seconds: s.longest(),
-        rc: crate::encoder::RateControl::Quality(s.quality),
-        quality: Some(s.quality),
+        rc: crate::encoder::RateControl::mean(s.bitrate),
+        encoder: s.encoder.clone(),
         height: s.height,
         folder: s.folder.clone(),
         desktop_audio: s.desktop_audio,

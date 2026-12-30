@@ -107,6 +107,112 @@ fn escape(raw: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// The first part of a sequence parameter set, up to the size of the picture: the number of the set, the bits of
+/// `frame_num` and the number of blocks. None when repeat frames are not possible for this stream.
+fn head(r: &mut BitReader) -> Option<(u32, u32, u32)> {
+    let profile = r.bits(8)?;
+    r.bits(16)?;
+    let sps_id = r.ue()?;
+    if [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].contains(&profile) {
+        if r.ue()? == 3 {
+            r.bit()?;
+        }
+        r.ue()?;
+        r.ue()?;
+        r.bit()?;
+        if r.bit()? != 0 {
+            return None; // scaling lists
+        }
+    }
+    let frame_num_bits = r.ue()? + 4;
+    if r.ue()? != 2 {
+        return None; // picture order type
+    }
+    if r.ue()? != 1 {
+        return None; // more than one reference frame
+    }
+    r.bit()?;
+    let width = r.ue()? + 1;
+    let height = r.ue()? + 1;
+    if r.bit()? != 1 {
+        return None; // interlaced
+    }
+    Some((sps_id, frame_num_bits, width * height))
+}
+
+/// The encoder on the processor does not write that the colours are BT.709. Then some players show them too green.
+/// This gives its sequence parameter set with the same mark that the graphics cards write. None: nothing to add.
+fn with_colours(sps: &[u8]) -> Option<Vec<u8>> {
+    let raw = unescape(sps);
+    let mut r = BitReader { data: &raw, pos: 8 };
+    head(&mut r)?;
+    r.bit()?;
+    if r.bit()? != 0 {
+        // The part of the picture that is visible.
+        for _ in 0..4 {
+            r.ue()?;
+        }
+    }
+    let more = r.bit()? != 0;
+    let mut mark = r.pos;
+    if more {
+        // The shape of a pixel, and if the edge may be cut off.
+        if r.bit()? != 0 && r.bits(8)? == 255 {
+            r.bits(32)?;
+        }
+        if r.bit()? != 0 {
+            r.bit()?;
+        }
+        mark = r.pos;
+        if r.bit()? != 0 {
+            return None;
+        }
+    }
+    let end = raw.len() * 8 - raw.iter().rev().take_while(|b| **b == 0).count() * 8;
+    let end = end - 1 - raw[end / 8 - 1].trailing_zeros() as usize;
+    let mut w = BitWriter::default();
+    let copy = |w: &mut BitWriter, from: usize, to: usize| {
+        let mut r = BitReader { data: &raw, pos: from };
+        (from..to).for_each(|_| w.bits(r.bit().unwrap_or(0), 1));
+    };
+    if more {
+        copy(&mut w, 0, mark);
+    } else {
+        copy(&mut w, 0, mark - 1);
+        w.bits(0b100, 3);
+    }
+    w.bits(1, 1);
+    w.bits(5, 3); // video_format: not known
+    w.bits(0, 1); // the values go from 16 to 235
+    w.bits(1, 1);
+    w.bits(0, 16); // primaries and curve, as the graphics cards write them
+    w.bits(1, 8); // matrix: BT.709
+    if more {
+        copy(&mut w, mark + 1, end);
+    } else {
+        w.bits(0, 6);
+    }
+    let mut out = vec![];
+    escape(&w.finish(), &mut out);
+    Some(out)
+}
+
+/// The same for a frame as the encoder gives it. The parameter sets are in front of the picture.
+pub fn frame_with_colours(d: &[u8]) -> Option<Vec<u8>> {
+    let mut at = crate::mp4::start_code(d, 0)? + 3;
+    loop {
+        match d.get(at)? & 0x1f {
+            7 => {
+                let next = crate::mp4::start_code(d, at)?;
+                let len = d[at..next].iter().rposition(|b| *b != 0)? + 1;
+                return Some([&d[..at], &with_colours(&d[at..at + len])?, &d[at + len..]].concat());
+            }
+            1..=5 => return None,
+            _ => at = crate::mp4::start_code(d, at)? + 3,
+        }
+    }
+}
+
 /// What we must know about the stream to add repeat frames.
 #[derive(Clone)]
 pub struct StreamInfo {
@@ -123,33 +229,7 @@ impl StreamInfo {
     pub fn parse(sps: &[u8], pps: &[u8]) -> Option<StreamInfo> {
         let raw = unescape(sps);
         let mut r = BitReader { data: &raw, pos: 8 };
-        let profile = r.bits(8)?;
-        r.bits(16)?;
-        let sps_id = r.ue()?;
-        if [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].contains(&profile) {
-            if r.ue()? == 3 {
-                r.bit()?;
-            }
-            r.ue()?;
-            r.ue()?;
-            r.bit()?;
-            if r.bit()? != 0 {
-                return None; // scaling lists
-            }
-        }
-        let frame_num_bits = r.ue()? + 4;
-        if r.ue()? != 2 {
-            return None; // picture order type
-        }
-        if r.ue()? != 1 {
-            return None; // more than one reference frame
-        }
-        r.bit()?;
-        let width = r.ue()? + 1;
-        let height = r.ue()? + 1;
-        if r.bit()? != 1 {
-            return None; // interlaced
-        }
+        let (sps_id, frame_num_bits, macroblocks) = head(&mut r)?;
         let raw_pps = unescape(pps);
         let mut p = BitReader { data: &raw_pps, pos: 8 };
         let their_id = p.ue()?;
@@ -177,7 +257,7 @@ impl StreamInfo {
         w.bits(0, 1); // redundant_pic_cnt_present_flag
         let mut nal = vec![0x68]; // reference, type 8
         escape(&w.finish(), &mut nal);
-        Some(StreamInfo { frame_num_bits, macroblocks: width * height, pps_id, pps: nal })
+        Some(StreamInfo { frame_num_bits, macroblocks, pps_id, pps: nal })
     }
 
     fn max_frame_num(&self) -> u32 {
@@ -357,6 +437,62 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The parameter set of the encoder on the processor, and the one of a graphics card, which has the mark already.
+    #[test]
+    fn colours() {
+        let card = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 0xe0, 0x2d, 0x40, 0x00, 0x00, 0x50, 0x00, 0x00, 0x3e, 0x80, 0x00, 0x1d, 0x4c, 0x00, 0xf1, 0xc2, 0xaa];
+        assert!(with_colours(&card).is_none());
+        // High, 1920x1080, one reference frame, order type 2. First without any part for the player, then with the shape
+        // of a pixel and the time.
+        for more in [false, true] {
+            let mut w = BitWriter::default();
+            w.bits(0x6764002a, 32);
+            for v in [0, 1, 0, 0] {
+                w.ue(v);
+            }
+            w.bits(0, 2);
+            for v in [4, 2, 1] {
+                w.ue(v);
+            }
+            w.bits(0, 1);
+            w.ue(119);
+            w.ue(67);
+            w.bits(0b111, 3);
+            for v in [0, 0, 0, 4] {
+                w.ue(v);
+            }
+            w.bits(more as u32, 1);
+            let at = w.used as usize;
+            if more {
+                w.bits(0b1_00000001_0_0_0_1, 13);
+                w.bits(1, 32);
+                w.bits(120, 32);
+                w.bits(0b1_0000, 5);
+            }
+            let mut sps = vec![];
+            escape(&w.finish(), &mut sps);
+            let new = with_colours(&sps).unwrap();
+            let raw = unescape(&new);
+            let mut r = BitReader { data: &raw, pos: at - 1 };
+            assert_eq!(r.bit(), Some(1));
+            assert_eq!(r.bits(if more { 10 } else { 2 }), Some(if more { 0b1_00000001_0 } else { 0 }));
+            assert_eq!((r.bits(6), r.bits(16), r.bits(8)), (Some(0b1_101_0_1), Some(0), Some(1)));
+            if more {
+                assert_eq!((r.bits(2), r.bits(32), r.bits(32), r.bits(5)), (Some(1), Some(1), Some(120), Some(0b1_0000)));
+            } else {
+                assert_eq!(r.bits(6), Some(0));
+            }
+            // The stop bit, and only zeros after it.
+            assert_eq!(r.bit(), Some(1));
+            assert!((r.pos..raw.len() * 8).all(|_| r.bit() == Some(0)) && raw.len() * 8 - at < 8 * 24);
+            assert!(with_colours(&new).is_none());
+            let frame = [&[0, 0, 0, 1, 9, 16, 0, 0, 0, 1][..], &sps, &[0, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 7]].concat();
+            let want = [&[0, 0, 0, 1, 9, 16, 0, 0, 0, 1][..], &new, &[0, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 7]].concat();
+            assert_eq!(frame_with_colours(&frame), Some(want));
+        }
+        assert!(frame_with_colours(&[0, 0, 0, 1, 0x41, 7, 7]).is_none() && frame_with_colours(&[]).is_none());
     }
 
     #[test]

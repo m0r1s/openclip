@@ -18,7 +18,7 @@ pub struct Frame {
 
 /// The place of the next 0 0 1 at or after `from`. Looks at each third byte only: when that one
 /// is larger than 1, no start code can touch it. This runs over all bytes of the recording.
-fn start_code(src: &[u8], from: usize) -> Option<usize> {
+pub fn start_code(src: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
     while let Some(c) = src.get(i + 2) {
         match c {

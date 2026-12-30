@@ -95,10 +95,10 @@ If your clips fill the disk, set a "Storage limit". After each new clip, the old
 |---|---|
 | Program | 1.5 MB |
 | RAM on a still screen, with an almost empty buffer | 3 MB |
-| Replay in memory (30 seconds, 1080p60, default quality) | 46 MB at most |
+| Replay in memory (30 seconds, 1080p60, default bitrate) | 46 MB at most |
 | CPU with full-screen motion and sound at 1080p60 | 2.3 % of one core |
 
-I measured this on Windows 10 with an RTX 4060 Ti and a 1920 x 1080 screen. Longer clips and higher quality need more memory. If that is too much, put the replay on the disk in the settings: then about 6 MB of those 46 stay in memory.
+I measured this on Windows 10 with an RTX 4060 Ti and a 1920 x 1080 screen. Longer clips and a higher bitrate need more memory. If that is too much, put the replay on the disk in the settings: then about 6 MB of those 46 stay in memory.
 
 It gets there by leaving the picture on the graphics card until it is encoded, and by encoding nothing while the screen doesn't change. The window is a separate process, so closing it frees its memory.
 

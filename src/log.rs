@@ -348,7 +348,8 @@ fn facts(s: &Settings) -> Vec<(&'static str, String)> {
     vec![
         ("Keys", s.keys().iter().map(|k| format!("{} {} s", k.name(), k.seconds)).collect::<Vec<_>>().join(", ")),
         ("Recording key", s.record().map_or("none".into(), |k| k.name())),
-        ("Video", format!("{}, {} fps, quality {}", if s.height == 0 { "size of the screen".into() } else { format!("{} lines", s.height) }, s.fps, s.quality)),
+        ("Video", format!("{}, {} fps, {} Mbit/s", if s.height == 0 { "size of the screen".into() } else { format!("{} lines", s.height) }, s.fps, s.bitrate)),
+        ("Encoder", if s.encoder.is_empty() { own("").into() } else { s.encoder.clone() }),
         ("Recorded screen", own(&s.screen).into()),
         ("Only the game", on(s.only_game)),
         ("Replay", if s.disk { "on the disk" } else { "in RAM" }.into()),

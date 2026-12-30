@@ -1,9 +1,10 @@
-//! H.264 encode on the GPU with the hardware encoder of Media Foundation.
+//! H.264 encode with Media Foundation, on the graphics card or on the processor.
 //! This works with NVIDIA, AMD and Intel GPUs and needs no extra files.
 
 use crate::mf::{self, pack};
 use windows::core::{Interface, Result, GUID, PWSTR, VARIANT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -19,13 +20,83 @@ pub enum RateControl {
     Vbr(u32),
 }
 
+impl RateControl {
+    /// The bitrate of the settings, in Mbit/s. The encoder uses less for a still screen and keeps this mean for full motion.
+    /// Thus the replay buffer has an upper limit: bitrate x clip length.
+    pub fn mean(mbit: u32) -> Self {
+        RateControl::PeakVbr(mbit * 1_000_000, mbit * 1_500_000)
+    }
+}
+
+/// The encoder of Windows that runs on the processor, as the settings write it.
+pub const PROCESSOR: &str = "Processor";
+
+/// The H.264 encoders of this PC and their names: the ones of the graphics cards, or the one on the processor.
+unsafe fn all(processor: bool) -> Result<Vec<(IMFActivate, String)>> {
+    let out_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+    let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    let kind = if processor { MFT_ENUM_FLAG_SYNCMFT } else { MFT_ENUM_FLAG_HARDWARE };
+    MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, kind | MFT_ENUM_FLAG_SORTANDFILTER, None, Some(&out_info), &mut acts, &mut count)?;
+    if acts.is_null() {
+        return Ok(vec![]);
+    }
+    let mut v = vec![];
+    for act in std::slice::from_raw_parts_mut(acts, count as usize).iter_mut().filter_map(|a| a.take()) {
+        let (mut name, mut p, mut len) = (String::new(), PWSTR::null(), 0);
+        if processor {
+            name = PROCESSOR.into();
+        } else if act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut p, &mut len).is_ok() {
+            name = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+        }
+        v.push((act, name));
+    }
+    CoTaskMemFree(Some(acts as *const _));
+    // Windows has one. More would be of other programs.
+    if processor {
+        v.truncate(1);
+    }
+    Ok(v)
+}
+
+/// The names of all encoders that the user can choose.
+pub fn names() -> Vec<String> {
+    unsafe {
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+        let v = [false, true].into_iter().flat_map(|p| all(p).unwrap_or_default()).map(|e| e.1).collect();
+        let _ = MFShutdown();
+        v
+    }
+}
+
+/// Is this encoder a part of the graphics card with the pictures?
+unsafe fn same_card(act: &IMFActivate, device: &ID3D11Device) -> bool {
+    #[cfg(test)]
+    if tests::ELSEWHERE.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let card = || device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc();
+    let (mut p, mut len) = (PWSTR::null(), 0);
+    let (Ok(card), Ok(())) = (card(), act.GetAllocatedString(&MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, &mut p, &mut len)) else { return true };
+    // For example "VEN_10DE".
+    let vendor = p.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(p.0 as *const _));
+    u32::from_str_radix(vendor.trim_start_matches("VEN_"), 16).map_or(true, |v| v == card.VendorId)
+}
+
 pub struct Encoder {
     activate: IMFActivate,
     mft: IMFTransform,
     api: ICodecAPI,
     /// The encoder can make a keyframe on request. Then the recorder decides when keyframes come.
     pub can_force: bool,
-    events: IMFMediaEventGenerator,
+    /// None: the encoder on the processor. It gives each frame at once.
+    events: Option<IMFMediaEventGenerator>,
+    /// The encoder cannot read the textures of this graphics card, so each picture goes through the RAM.
+    by_ram: bool,
+    /// Room for one frame of the encoder on the processor.
+    room: Option<IMFSample>,
     alloc: IMFVideoSampleAllocatorEx,
     _manager: IMFDXGIDeviceManager,
     need_input: u32,
@@ -50,74 +121,79 @@ unsafe fn video_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMedi
 }
 
 impl Encoder {
-    pub fn new(device: &ID3D11Device, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32) -> Result<Self> {
+    /// `want` is a name of `names`. Empty = the first encoder that accepts our GPU.
+    pub fn new(device: &ID3D11Device, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32, want: &str) -> Result<Self> {
         unsafe {
-            let manager = mf::manager(device)?;
-
-            // List the hardware H.264 encoders. Use the first one that accepts our GPU.
-            let out_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
-            let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();
-            let mut count = 0u32;
-            MFTEnumEx(
-                MFT_CATEGORY_VIDEO_ENCODER,
-                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-                None,
-                Some(&out_info),
-                &mut acts,
-                &mut count,
-            )?;
-            crate::stamp("encoder list read");
-            let list: Vec<IMFActivate> =
-                std::slice::from_raw_parts_mut(acts, count as usize).iter_mut().filter_map(|a| a.take()).collect();
-            CoTaskMemFree(Some(acts as *const _));
-
-            let mut last_err = windows::core::Error::from(MF_E_TOPO_CODEC_NOT_FOUND);
-            for act in list {
-                let mut name = String::new();
-                let mut p = PWSTR::null();
-                let mut len = 0;
-                if act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut p, &mut len).is_ok() {
-                    name = p.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(p.0 as *const _));
-                }
-                match Self::try_init(&act, &manager, w, h, fps, rc, gop_frames) {
-                    Ok((mft, notes, can_force)) => {
-        crate::stamp("encoder opened and set");
-                        let events: IMFMediaEventGenerator = mft.cast()?;
-                        let api: ICodecAPI = mft.cast()?;
-                        let alloc = Self::make_allocator(&manager, w, h, fps)?;
-        crate::stamp("sample pool made");
-                        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-                        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-                        return Ok(Encoder {
-                            activate: act,
-                            mft,
-                            api,
-                            can_force,
-                            events,
-                            alloc,
-                            _manager: manager,
-                            need_input: 0,
-                            pending: 0,
-                            last: None,
-                            frame_time: 10_000_000 / fps as i64,
-                            name,
-                            notes,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = act.ShutdownObject();
-                        last_err = e;
-                    }
+            let mut failed = None;
+            if !want.is_empty() {
+                let r = all(want == PROCESSOR).and_then(|v| Self::first(device, w, h, fps, rc, gop_frames, v.into_iter().filter(|e| e.1 == want).collect(), true));
+                match r {
+                    Ok(e) => return Ok(e),
+                    Err(e) => failed = Some(format!("The chosen encoder does not work, so this is automatic: {want}: {e}")),
                 }
             }
-            Err(last_err)
+            let list = all(false)?;
+            crate::stamp("encoder list read");
+            let mut e = Self::first(device, w, h, fps, rc, gop_frames, list, false)?;
+            e.notes.extend(failed);
+            Ok(e)
         }
+    }
+
+    /// The first of these encoders that works. `chosen`: by the user, so it can also be at another graphics card.
+    unsafe fn first(device: &ID3D11Device, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32, list: Vec<(IMFActivate, String)>, chosen: bool) -> Result<Self> {
+        let manager = mf::manager(device)?;
+        let mut last_err = windows::core::Error::from(MF_E_TOPO_CODEC_NOT_FOUND);
+        for (act, name) in list {
+            let processor = name == PROCESSOR;
+            let by_ram = processor || chosen && !same_card(&act, device);
+            match Self::try_init(&act, (!by_ram).then_some(&manager), processor, w, h, fps, rc, gop_frames) {
+                Ok((mft, notes, can_force)) => {
+                    crate::stamp("encoder opened and set");
+                    let api: ICodecAPI = mft.cast()?;
+                    let events = if processor { None } else { Some(mft.cast()?) };
+                    let room = if processor {
+                        let s = MFCreateSample()?;
+                        s.AddBuffer(&MFCreateMemoryBuffer(mft.GetOutputStreamInfo(0)?.cbSize)?)?;
+                        Some(s)
+                    } else {
+                        None
+                    };
+                    let alloc = Self::make_allocator(&manager, w, h, fps)?;
+                    crate::stamp("sample pool made");
+                    mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+                    mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+                    return Ok(Encoder {
+                        activate: act,
+                        mft,
+                        api,
+                        can_force,
+                        events,
+                        by_ram,
+                        room,
+                        alloc,
+                        _manager: manager,
+                        need_input: 0,
+                        pending: 0,
+                        last: None,
+                        frame_time: 10_000_000 / fps as i64,
+                        name,
+                        notes,
+                    });
+                }
+                Err(e) => {
+                    let _ = act.ShutdownObject();
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
     }
 
     unsafe fn try_init(
         act: &IMFActivate,
-        manager: &IMFDXGIDeviceManager,
+        manager: Option<&IMFDXGIDeviceManager>,
+        processor: bool,
         w: u32,
         h: u32,
         fps: u32,
@@ -126,9 +202,12 @@ impl Encoder {
     ) -> Result<(IMFTransform, Vec<String>, bool)> {
         let mft: IMFTransform = act.ActivateObject()?;
         crate::stamp("  encoder object made");
-        let attrs = mft.GetAttributes()?;
-        attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
-        mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+        if !processor {
+            mft.GetAttributes()?.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+        }
+        if let Some(m) = manager {
+            mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, m.as_raw() as usize)?;
+        }
         crate::stamp("  encoder got the GPU");
 
         let mut notes = Vec::new();
@@ -215,16 +294,24 @@ impl Encoder {
 
     /// Give one frame to the encoder. Finished frames go to `sink(data, time)`.
     pub fn encode(&mut self, sample: &IMFSample, index: u64, keyframe: bool, sink: &mut dyn FnMut(&[u8], i64)) -> Result<()> {
+        if self.by_ram {
+            let sample = unsafe { in_ram(sample)? };
+            return self.give(&sample, index, keyframe, sink);
+        }
+        self.give(sample, index, keyframe, sink)
+    }
+
+    fn give(&mut self, sample: &IMFSample, index: u64, keyframe: bool, sink: &mut dyn FnMut(&[u8], i64)) -> Result<()> {
         unsafe {
             if keyframe && self.can_force {
                 self.api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))?;
             }
             sample.SetSampleTime(index as i64 * self.frame_time)?;
             sample.SetSampleDuration(self.frame_time)?;
-            while self.need_input == 0 {
+            while self.events.is_some() && self.need_input == 0 {
                 self.pump(true, sink)?;
             }
-            self.need_input -= 1;
+            self.need_input = self.need_input.saturating_sub(1);
             self.mft.ProcessInput(0, sample, 0)?;
             self.pending += 1;
             self.last = Some(sample.clone());
@@ -244,7 +331,7 @@ impl Encoder {
             return Ok(false);
         }
         let Some(sample) = self.last.clone() else { return Ok(false) };
-        self.encode(&sample, index, true, sink)?;
+        self.give(&sample, index, true, sink)?;
         Ok(true)
     }
 
@@ -255,10 +342,14 @@ impl Encoder {
 
     /// Handle encoder events. With `wait`, block until one event comes.
     unsafe fn pump(&mut self, wait: bool, sink: &mut dyn FnMut(&[u8], i64)) -> Result<()> {
+        let Some(events) = self.events.clone() else {
+            while self.pending > 0 && self.output(sink)? {}
+            return Ok(());
+        };
         let mut wait = wait;
         loop {
             let flags = if wait { MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0) } else { MF_EVENT_FLAG_NO_WAIT };
-            let ev = match self.events.GetEvent(flags) {
+            let ev = match events.GetEvent(flags) {
                 Ok(ev) => ev,
                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
                 Err(e) => return Err(e),
@@ -273,8 +364,9 @@ impl Encoder {
         }
     }
 
-    unsafe fn output(&mut self, sink: &mut dyn FnMut(&[u8], i64)) -> Result<()> {
-        let mut out = [MFT_OUTPUT_DATA_BUFFER::default()];
+    /// False: there is no more frame now.
+    unsafe fn output(&mut self, sink: &mut dyn FnMut(&[u8], i64)) -> Result<bool> {
+        let mut out = [MFT_OUTPUT_DATA_BUFFER { pSample: std::mem::ManuallyDrop::new(self.room.clone()), ..Default::default() }];
         let mut status = 0;
         let r = self.mft.ProcessOutput(0, &mut out, &mut status);
         let sample = std::mem::ManuallyDrop::take(&mut out[0].pSample);
@@ -283,17 +375,36 @@ impl Encoder {
             Ok(()) => {}
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                 let t = self.mft.GetOutputAvailableType(0, 0)?;
-                return self.mft.SetOutputType(0, &t, 0);
+                return self.mft.SetOutputType(0, &t, 0).map(|_| true);
             }
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(false),
             Err(e) => return Err(e),
         }
         if let Some(sample) = sample {
             self.pending = self.pending.saturating_sub(1);
             let time = sample.GetSampleTime().unwrap_or(0);
-            mf::data(&sample, &mut |b| sink(b, time))?;
+            let processor = self.room.is_some();
+            mf::data(&sample, &mut |b| match if processor { crate::h264::frame_with_colours(b) } else { None } {
+                Some(b) => sink(&b, time),
+                None => sink(b, time),
+            })?;
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+/// A copy of the picture in RAM. This waits until the graphics card has drawn it.
+unsafe fn in_ram(sample: &IMFSample) -> Result<IMFSample> {
+    let from: IMF2DBuffer = sample.GetBufferByIndex(0)?.cast()?;
+    let len = from.GetContiguousLength()?;
+    let to = MFCreateMemoryBuffer(len)?;
+    to.SetCurrentLength(len)?;
+    let mut done = Ok(());
+    mf::bytes(&to, &mut |b| done = from.ContiguousCopyTo(b))?;
+    done?;
+    let s = MFCreateSample()?;
+    s.AddBuffer(&to)?;
+    Ok(s)
 }
 
 impl Drop for Encoder {
@@ -315,29 +426,115 @@ mod tests {
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
+    /// All encoders count as parts of another graphics card.
+    pub static ELSEWHERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    unsafe fn card() -> (ID3D11Device, ID3D11DeviceContext) {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
+        let (mut device, mut ctx) = (None, None);
+        let how = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, how, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx)).unwrap();
+        let (device, ctx) = (device.unwrap(), ctx.unwrap());
+        let _ = device.cast::<ID3D11Multithread>().unwrap().SetMultithreadProtected(true);
+        (device, ctx)
+    }
+
+    /// Each encoder of this PC with 3 s of moving pictures, 1 s of a still one, and a keyframe on request. No screen is read.
+    /// The frames go to `openclip-encoders` in the temporary folder, for a check with another program.
+    #[test]
+    #[ignore]
+    fn all_choices() {
+        const W: usize = 1920;
+        const H: usize = 1080;
+        let (device, ctx) = unsafe { card() };
+        let folder = std::env::temp_dir().join("openclip-encoders");
+        std::fs::create_dir_all(&folder).unwrap();
+        // A tall picture with detail. It moves up.
+        let mut x = 1u32;
+        let tall: Vec<u8> = (0..W * (H * 2))
+            .map(|i| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (60 + (i % W / 16 + i / W / 9) % 120) as u8 + (x >> 28) as u8
+            })
+            .collect();
+        let found = names();
+        println!("{found:?}");
+        assert!(found.iter().any(|n| n == PROCESSOR));
+        let mut runs: Vec<(String, bool)> = vec![(String::new(), false), ("Not there".into(), false)];
+        for n in found {
+            runs.extend((n != PROCESSOR).then(|| (n.clone(), true)));
+            runs.push((n, false));
+        }
+        for (want, elsewhere) in runs {
+            ELSEWHERE.store(elsewhere, std::sync::atomic::Ordering::Relaxed);
+            let mut enc = Encoder::new(&device, W as u32, H as u32, 60, RateControl::PeakVbr(12_000_000, 18_000_000), 120, &want).unwrap();
+            assert_eq!(enc.by_ram, elsewhere || want == PROCESSOR);
+            assert!(want.is_empty() || (enc.name == want) != (want == "Not there"));
+            let (mut raw, mut times, mut keys, mut sps, mut pps) = (vec![], vec![], vec![], vec![], vec![]);
+            let mut sink = |d: &[u8], t: i64| {
+                let mut out = vec![];
+                if crate::mp4::annexb_to_avcc(d, &mut out, &mut sps, &mut pps) {
+                    keys.push(times.len());
+                }
+                raw.extend_from_slice(d);
+                times.push((t + enc_time() / 2) / enc_time());
+            };
+            let cpu = || unsafe {
+                let mut t = [windows::Win32::Foundation::FILETIME::default(); 4];
+                let [a, b, c, d] = &mut t;
+                windows::Win32::System::Threading::GetProcessTimes(windows::Win32::System::Threading::GetCurrentProcess(), a, b, c, d).unwrap();
+                (t[2].dwLowDateTime + t[3].dwLowDateTime) as f64 / 1e4
+            };
+            let (start, before) = (std::time::Instant::now(), cpu());
+            let (mut sum, mut max, mut late) = (0.0, 0f64, 0);
+            for n in 0..240u64 {
+                std::thread::sleep(std::time::Duration::from_micros(n * 16_667).saturating_sub(start.elapsed()));
+                let at = (n.min(180) as usize * 6) % H;
+                let mut pic = tall[at * W..(at + H) * W].to_vec();
+                pic.extend((0..W * H / 2).map(|i| 110 + (i / W / 30) as u8));
+                let t = std::time::Instant::now();
+                unsafe {
+                    let (sample, tex) = enc.alloc_frame(&mut sink).unwrap();
+                    ctx.UpdateSubresource(&tex, 0, None, pic.as_ptr() as *const _, W as u32, 0);
+                    enc.encode(&sample, n, n % 120 == 0, &mut sink).unwrap();
+                }
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                (sum, max, late) = (sum + ms, max.max(ms), late + (ms > 16.6) as u32);
+            }
+            let used = (cpu() - before) / start.elapsed().as_secs_f64() / 10.0;
+            let t = std::time::Instant::now();
+            while !enc.idle() && t.elapsed().as_secs() < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                enc.poll(&mut sink).unwrap();
+            }
+            assert!(enc.idle() && enc.keyframe_again(240, &mut sink).unwrap());
+            while !enc.idle() && t.elapsed().as_secs() < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                enc.poll(&mut sink).unwrap();
+            }
+            println!(
+                "'{want}' elsewhere {elsewhere}: {} {:?}, {} frames, keys {keys:?}, {:.1} Mbit/s, call mean {:.2} max {max:.1} ms, over a frame {late}, CPU {used:.0} % of a core with the test, repeat frames {}",
+                enc.name, enc.notes, times.len(), raw.len() as f64 * 8.0 / 4.0 / 1e6, sum / 240.0, crate::h264::StreamInfo::parse(&sps, &pps).is_some()
+            );
+            std::fs::write(folder.join(format!("{}-{elsewhere}.h264", if want.is_empty() { "automatic" } else { &want })), &raw).unwrap();
+            assert!(times.iter().copied().eq(0..241), "{times:?}");
+            assert_eq!(keys, [0, 120, 240]);
+        }
+        ELSEWHERE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn enc_time() -> i64 {
+        10_000_000 / 60
+    }
+
     /// Measurement: the cost of each call for one frame, at 60 fps with changing pictures. No screen is read.
     #[test]
     #[ignore]
     fn call_costs() {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            let (mut device, mut ctx) = (None, None);
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut ctx),
-            )
-            .unwrap();
-            let (device, ctx) = (device.unwrap(), ctx.unwrap());
-            let _ = device.cast::<ID3D11Multithread>().unwrap().SetMultithreadProtected(true);
-            let mut enc = Encoder::new(&device, 1920, 1080, 60, RateControl::PeakVbr(12_200_000, 18_300_000), 120).unwrap();
+            let (device, ctx) = card();
+            let mut enc = Encoder::new(&device, 1920, 1080, 60, RateControl::PeakVbr(12_200_000, 18_300_000), 120, "").unwrap();
             let names = ["wait", "AllocateSample", "texture of the sample", "clear (stands for convert)", "times", "event before", "ProcessInput", "keep sample", "event after", "ProcessOutput", "buffer, lock", "end"];
             let mut sums = [0u64; 12];
             let mut last = 0u64;
@@ -376,7 +573,7 @@ mod tests {
                 sample.SetSampleDuration(enc.frame_time).unwrap();
                 sums[4] += cyc();
                 while enc.need_input == 0 {
-                    let ev = enc.events.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)).unwrap();
+                    let ev = enc.events.as_ref().unwrap().GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)).unwrap();
                     if ev.GetType().unwrap() == METransformNeedInput.0 as u32 {
                         enc.need_input += 1;
                     } else {
@@ -390,7 +587,7 @@ mod tests {
                 enc.last = Some(sample.clone());
                 sums[7] += cyc();
                 loop {
-                    let ev = enc.events.GetEvent(MF_EVENT_FLAG_NO_WAIT);
+                    let ev = enc.events.as_ref().unwrap().GetEvent(MF_EVENT_FLAG_NO_WAIT);
                     let ty = ev.map(|e| e.GetType().unwrap());
                     sums[8] += cyc();
                     match ty {

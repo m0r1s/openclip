@@ -291,7 +291,7 @@ enum Act {
     Length(usize, u32),
     Fps(u32),
     Height(u32),
-    Quality,
+    Bitrate,
     Desktop,
     Mic,
     MicVolume,
@@ -302,6 +302,9 @@ enum Act {
     /// The menu with the sound devices, true = microphones. Then the choice: the id, empty = the default one.
     DeviceMenu(bool),
     Device(bool, String),
+    /// The menu with the video encoders. Then the choice: the name, empty = automatic.
+    EncoderMenu,
+    Encoder(String),
     /// The replay: 0 = in RAM, 1 = on the disk.
     Disk(u32),
     Popup,
@@ -346,6 +349,7 @@ enum Menu {
     Parts,
     /// The sound devices, true = microphones.
     Devices(bool),
+    Encoders,
     /// The open programs, to add a missing game.
     Games,
 }
@@ -473,6 +477,8 @@ enum Done {
     Cut(PathBuf, Option<PathBuf>, bool),
     /// The sound devices: desktop sound, microphones.
     Devices([Vec<(String, String)>; 2]),
+    /// The names of the video encoders.
+    Encoders(Vec<String>),
     /// What is known about a new version.
     Update(update::State),
     /// The new version is in place, or it is not.
@@ -639,6 +645,8 @@ struct Ui {
     devices: Option<[Vec<(String, String)>; 2]>,
     /// The places of the two buttons with the devices.
     device_at: [R; 2],
+    encoders: Option<Vec<String>>,
+    encoder_at: R,
     /// The open programs when the menu for a missing game opened, and the place of its button.
     programs: Vec<(String, String)>,
     games_at: R,
@@ -755,6 +763,11 @@ pub fn length_short(seconds: u32) -> String {
 /// For more than one: "1 clip", "2 clips".
 fn clips_name(n: usize) -> String {
     format!("{n} clip{}", if n == 1 { "" } else { "s" })
+}
+
+/// The name of a video encoder for people: "NVIDIA H.264 Encoder MFT" is "NVIDIA H.264".
+fn encoder_name(n: &str) -> String {
+    n.replace(" Encoder", "").replace(" MFT", "")
 }
 
 fn size_name(b: u64) -> String {
@@ -1108,6 +1121,8 @@ impl Ui {
             screens: vec![],
             devices: None,
             device_at: [R::default(); 2],
+            encoders: None,
+            encoder_at: R::default(),
             programs: vec![],
             games_at: R::default(),
             stats: HashMap::new(),
@@ -2339,6 +2354,11 @@ impl Ui {
                 v.extend(self.devices.iter().flat_map(|d| &d[list]).take(16).map(|(id, name)| item(name, "", Act::Device(*mic, id.clone()), id == want)));
                 (DEVICE_W, v)
             }
+            Menu::Encoders => {
+                let mut v = vec![item("Automatic", "", Act::Encoder(String::new()), self.s.encoder.is_empty())];
+                v.extend(self.encoders.iter().flatten().take(8).map(|n| item(&encoder_name(n), "", Act::Encoder(n.clone()), *n == self.s.encoder)));
+                (DEVICE_W, v)
+            }
             Menu::Games => {
                 let mut v = vec![Line::Head("Start the game, or choose its file")];
                 v.extend(self.programs.iter().take(12).map(|(exe, name)| item(name, icons::DEVICE_GAMEPAD_2, Act::GameAdd(exe.clone(), name.clone()), false)));
@@ -3451,7 +3471,7 @@ impl Ui {
             c.group(come, 0.0, 1.0, b, || {
                 let track = r(b.x + 18.0, b.y + 14.0, w - VALUE - 6.0 - 36.0, 4.0);
                 // The knob stops at each step, but it glides there.
-                self.slider(c, track, settings::stop_place(self.ink.seconds), 9.0, Act::Span(i), if self.is_down(&Act::Span(i)) { 16.0 } else { 36.0 });
+                self.slider(c, track, settings::stop_place(&settings::stops(), self.ink.seconds), 9.0, Act::Span(i), if self.is_down(&Act::Span(i)) { 16.0 } else { 36.0 });
             });
             c.group(if known.is_some() { come } else { 1.0 }, 0.0, 1.0, b, || {
                 if typing {
@@ -3541,10 +3561,27 @@ impl Ui {
             Some(d) => d[mic as usize].iter().find(|d| d.0 == *want).map_or("Not connected, same as Windows".into(), |d| d.1.clone()),
             None => String::new(),
         };
-        let k = self.lit(b, &Act::DeviceMenu(mic));
+        self.menu_button(c, b, &name, &Act::DeviceMenu(mic));
+    }
+
+    /// The same for the video encoders.
+    unsafe fn encoder_button(&mut self, c: &Canvas, b: R) {
+        self.encoder_at = b;
+        let want = &self.s.encoder;
+        let name = match &self.encoders {
+            _ if want.is_empty() => "Automatic".to_string(),
+            Some(l) if !l.contains(want) => "Not on this PC, so automatic".into(),
+            _ => encoder_name(want),
+        };
+        self.menu_button(c, b, &name, &Act::EncoderMenu);
+    }
+
+    /// A button that opens a menu below it.
+    unsafe fn menu_button(&mut self, c: &Canvas, b: R, name: &str, act: &Act) {
+        let k = self.lit(b, act);
         c.group(1.0, 0.0, 1.0 - 0.03 * (k - 1.0).max(0.0), b, || {
             c.flat(b, 8.0, k);
-            c.text(&name, r(b.x + 12.0, b.y - 0.5, b.w - 44.0, b.h), 13.0, true, Al::L, TEXT);
+            c.text(name, r(b.x + 12.0, b.y - 0.5, b.w - 44.0, b.h), 13.0, true, Al::L, TEXT);
             c.icon_text(icons::CHEVRON_DOWN, r(b.right() - 26.0, b.y, 16.0, b.h), 13.0, true, TEXT);
         });
     }
@@ -3610,7 +3647,7 @@ impl Ui {
                 ("Capture restarts", t("lost")),
             ]));
             let bits = per("bytes").map_or("...".to_string(), |b| format!("{:.1} Mbit/s", F(b * 8.0 / 1e6)));
-            let limit = if v("limit") > 0.0 { format!("{:.1} Mbit/s", F(v("limit") / 1e6)) } else { "Set by the quality".into() };
+            let limit = if v("limit") > 0.0 { format!("{:.1} Mbit/s", F(v("limit") / 1e6)) } else { "Set by the picture".into() };
             out.push((0, "Video", vec![
                 ("Size of the clips", format!("{} x {}", t("w"), t("h"))),
                 ("Frame rate", format!("{} of {}", per("frames").map_or("...".into(), |f| format!("{:.0}", F(f))), t("fps"))),
@@ -3673,7 +3710,7 @@ impl Ui {
         let mut ys = [top; 2];
         let s = self.s.clone();
         let near = |l: &[(u32, &str)], v: u32| l.iter().min_by_key(|e| (e.0 as i64 - v as i64).abs()).unwrap().0;
-        let preset = settings::PRESETS.iter().find(|q| (q.2, q.3, q.4) == (s.height, s.fps, s.quality)).map_or(9, |q| q.0);
+        let preset = settings::PRESETS.iter().find(|q| (q.2, q.3, settings::good_rate(q.2, q.3, q.4)) == (s.height, s.fps, s.bitrate)).map_or(9, |q| q.0);
         let typing = matches!(self.field, Some((_, Field::Text)));
         let (own, parts) = settings::name_parts(&s.name);
         // The row for the own text opens when that part is on.
@@ -3696,7 +3733,7 @@ impl Ui {
             (0, "Clip lengths", &[(icons::KEYBOARD, "Keys")]),
             (0, "Recording", &[(icons::KEYBOARD, "Start and stop")]),
             (0, "Screen", &[("", "Screens"), (icons::SPARKLES, "Automatic"), (icons::DEVICE_GAMEPAD_2, "Only the game")]),
-            (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Quality"), (icons::STACK_2, "Replay")]),
+            (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Bitrate"), (icons::SETTINGS, "Encoder"), (icons::STACK_2, "Replay")]),
             (0, "After a save", &[(icons::BELL, "Popup"), (icons::LAYOUT_SIDEBAR, "Popup position"), (icons::MUSIC, "Sound")]),
             (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::HEADSET, "Sound device"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
             (1, "Clips", &[(icons::TAG, "Clip names"), (icons::CURSOR_TEXT, "Text"), (icons::CALENDAR, "Date"), (icons::EYE, "Example"), (icons::FOLDER, "Folder"), (icons::DEVICE_GAMEPAD_2, "A folder for each game"), (icons::BRAND_DISCORD, "Discord limit"), (icons::CHART_BAR, "Used space"), (icons::DATABASE, "Storage limit")]),
@@ -3871,12 +3908,12 @@ impl Ui {
                     "Storage limit" => self.seg(c, right, cy, &tidy::LIMITS, near(&tidy::LIMITS, s.limit_gb), &Act::Limit),
                     "Discord limit" => self.seg(c, right, cy, &crate::share::LIMITS, near(&crate::share::LIMITS, s.discord_mb), &Act::DiscordMb),
                     "Frame rate" => self.seg(c, right, cy, &RATES, near(&RATES, s.fps), &Act::Fps),
-                    "Quality" => {
-                        c.text(&s.quality.to_string(), r(right - 40.0, ry - 0.5, 36.0, ROW), 13.0, true, Al::R, TEXT);
-                        let part = (s.quality.clamp(30, 100) - 30) as f32 / 70.0;
-                        let ms = if self.is_down(&Act::Quality) { 0.0 } else { 60.0 };
-                        self.slider(c, r(right - 270.0, ry + ROW / 2.0 - 2.0, 216.0, 4.0), part, 9.0, Act::Quality, ms);
+                    "Bitrate" => {
+                        c.text(&format!("{} Mbit/s", s.bitrate), r(right - 84.0, ry - 0.5, 80.0, ROW), 13.0, true, Al::R, TEXT);
+                        let ms = if self.is_down(&Act::Bitrate) { 0.0 } else { 60.0 };
+                        self.slider(c, r(right - 310.0, ry + ROW / 2.0 - 2.0, 216.0, 4.0), settings::stop_place(&settings::RATES, s.bitrate), 9.0, Act::Bitrate, ms);
                     }
+                    "Encoder" => self.encoder_button(c, r(right - DEVICE_W, cy, DEVICE_W, 32.0)),
                     "Desktop sound" => self.switch(c, right, cy, s.desktop_audio, Act::Desktop),
                     "Microphone" => {
                         self.switch(c, right, cy, s.mic, Act::Mic);
@@ -4316,6 +4353,7 @@ impl Ui {
                     }
                 }
                 Done::Devices(d) => self.devices = Some(d),
+                Done::Encoders(l) => self.encoders = Some(l),
                 // While a version comes, an older question has no meaning.
                 Done::Update(u) => {
                     if !matches!((&self.update, &u), (update::State::Loading(..), n) if !matches!(n, update::State::Loading(..))) {
@@ -4578,6 +4616,7 @@ impl Ui {
         self.screens = screens::list();
         self.in_thread(|tell| {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            tell(Done::Encoders(crate::encoder::names()));
             tell(Done::Devices([crate::audio::devices(false), crate::audio::devices(true)]))
         });
     }
@@ -4975,7 +5014,7 @@ impl Ui {
             Act::Column => n.column = !n.column,
             Act::Preset(v) => {
                 if let Some(q) = settings::PRESETS.iter().find(|q| q.0 == v) {
-                    (n.height, n.fps, n.quality) = (q.2, q.3, q.4);
+                    (n.height, n.fps, n.bitrate) = (q.2, q.3, settings::good_rate(q.2, q.3, q.4));
                 }
             }
             Act::Part(3) => {
@@ -5288,6 +5327,11 @@ impl Ui {
                 let b = self.device_at[mic as usize];
                 self.menu = Some((b.right() - DEVICE_W, b.bottom() + 4.0, Menu::Devices(mic)));
             }
+            Act::EncoderMenu => {
+                let b = self.encoder_at;
+                self.menu = Some((b.right() - DEVICE_W, b.bottom() + 4.0, Menu::Encoders));
+            }
+            Act::Encoder(name) => n.encoder = name,
             Act::Device(true, id) => n.mic_device = id,
             Act::Device(false, id) => n.sound_device = id,
             Act::Disk(v) => n.disk = v == 1,
@@ -5339,7 +5383,7 @@ impl Ui {
                 let t = crate::app::wide_path(&self.s.folder);
                 ShellExecuteW(self.hwnd, w!("open"), PCWSTR(t.as_ptr()), None, None, SW_SHOWNORMAL);
             }
-            Act::Nothing | Act::CloseMenu | Act::Span(_) | Act::Quality | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) | Act::Pan | Act::Gain | Act::PartLevel(_) => {}
+            Act::Nothing | Act::CloseMenu | Act::Span(_) | Act::Bitrate | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) | Act::Pan | Act::Gain | Act::PartLevel(_) => {}
         }
         self.apply(n);
         self.redraw();
@@ -5368,9 +5412,10 @@ impl Ui {
         // The place on a slider.
         let part = ((x - b.x - 9.0) / (b.w - 18.0)).within(0.0, 1.0);
         match a {
-            Act::Quality => {
+            Act::Bitrate => {
                 // Written to the file when the mouse button goes up.
-                self.s.quality = (30.0 + 70.0 * part).round() as u32;
+                let s = settings::RATES;
+                self.s.bitrate = s[(part * (s.len() - 1) as f32).round() as usize];
             }
             Act::Span(i) if self.field.map_or(false, |f| f.1 == Field::Length(i)) => {
                 let s = settings::stops();
@@ -5543,9 +5588,10 @@ impl Ui {
             }
             VK_LEFT if alt => self.act(Act::Back),
             VK_RIGHT if alt => self.act(Act::Forward),
-            VK_LEFT | VK_RIGHT if self.focus == Some(Act::Quality) => {
+            VK_LEFT | VK_RIGHT if self.focus == Some(Act::Bitrate) => {
                 let mut n = self.s.clone();
-                n.quality = if k == VK_LEFT { n.quality.saturating_sub(5).max(30) } else { (n.quality + 5).min(100) };
+                let next = if k == VK_LEFT { settings::RATES.iter().rev().find(|v| **v < n.bitrate) } else { settings::RATES.iter().find(|v| **v > n.bitrate) };
+                n.bitrate = next.copied().unwrap_or(n.bitrate);
                 self.apply(n);
             }
             VK_LEFT | VK_RIGHT if self.focus == Some(Act::MicVolume) => {
@@ -5790,7 +5836,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 ui.down = Some((a, b, ui.mouse.0, ui.mouse.1));
                 SetCapture(hwnd);
-                if matches!(ui.down.as_ref().unwrap().0, Act::Span(_) | Act::Quality | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) | Act::PartLevel(_)) {
+                if matches!(ui.down.as_ref().unwrap().0, Act::Span(_) | Act::Bitrate | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::End(..) | Act::PartLevel(_)) {
                     ui.drag();
                 }
             }
@@ -5802,7 +5848,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some((a, b, ..)) = ui.down.take() {
                 let (x, y) = ui.mouse;
                 match a {
-                    Act::Quality | Act::MicVolume | Act::Volume => {
+                    Act::Bitrate | Act::MicVolume | Act::Volume => {
                         // `drag` changed the value in place. Compare with the file, write and tell the recorder.
                         let n = ui.s.clone();
                         ui.s = Settings::load();
@@ -6123,6 +6169,7 @@ unsafe fn create() -> Option<HWND> {
 fn samples(ui: &mut Ui) {
     ui.screens = [(1, 0, "XG27AQ"), (2, -1920, "DELL P2419H"), (3, 2560, "")].iter().map(|(n, x, m)| screens::Screen { name: format!("\\\\.\\DISPLAY{n}"), id: n.to_string(), model: m.to_string(), at: (*x, if *n == 1 { 0 } else { 200 }, if *n == 1 { 2560 } else { 1920 }, if *n == 1 { 1440 } else { 1080 }), hz: 60 }).collect();
     ui.devices = Some([vec![("a".into(), "Speakers (USB Audio)".into()), ("b".into(), "Headphones (Wireless Headset with a long name)".into())], vec![("m".into(), "Microphone (USB Audio)".into())]]);
+    ui.encoders = Some(["NVIDIA H.264 Encoder MFT", "Intel\u{ae} Quick Sync Video H.264 Encoder MFT", crate::encoder::PROCESSOR].map(String::from).to_vec());
 }
 
 /// Draw each view to a PNG file with the same code as the window. No window opens.
@@ -6292,6 +6339,18 @@ fn shots(out: &Path, clips: &Path) {
         let b = ui.device_at[0];
         ui.menu = Some((b.right() - DEVICE_W, b.bottom() + 4.0, Menu::Devices(false)));
         snap(&mut ui, "09-settings-devices.png", w, h);
+        ui.menu = None;
+        ui.s.encoder = "Intel\u{ae} Quick Sync Video H.264 Encoder MFT".into();
+        ui.s.bitrate = 200;
+        snap(&mut ui, "09-settings-encoder.png", w, 1100.0);
+        let b = ui.encoder_at;
+        ui.menu = Some((b.right() - DEVICE_W, b.bottom() + 4.0, Menu::Encoders));
+        snap(&mut ui, "09-settings-encoders.png", w, 1100.0);
+        ui.s.encoder = "gone".into();
+        ui.menu = None;
+        snap(&mut ui, "09-settings-encoder-gone.png", MIN.0, 1340.0);
+        ui.s.encoder = String::new();
+        ui.s.bitrate = 12;
         (ui.menu, ui.menu_was) = (None, None);
         let sample = "screen=\\\\.\\DISPLAY1\nsrc_w=2560\nsrc_h=1440\nhz=144\nw=2560\nh=1440\nfps=60\nencoder=NVIDIA H.264 Encoder MFT\nconversion=Own shader\nlimit=24000000\nms=95000\nframes=5700\nlate=2\nimages=5600\nencoded=5600\nbytes=250000000\nring=85000000\nram=85000000\ndisk=0\nlost=1\nsound=1900000\ntracks=2\nsound_device=b\nmic_device=m\nopens=2\njumps=0\nsaved_ms=85\nsaved_bytes=62000000\nprivate=150000000\nworking=120000000\ncpu_ms=5000\nfails=0";
         let map = |t: &str| t.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
@@ -7838,6 +7897,16 @@ mod tests {
                     assert_eq!(if mic { f.mic_device } else { f.sound_device }, id);
                 }
             }
+            // The video encoders: each one, then automatic.
+            let found = ui.encoders.clone().expect("encoders");
+            assert!(found.iter().any(|n| n == crate::encoder::PROCESSOR), "{found:?}");
+            for n in found.into_iter().chain([String::new()]) {
+                settle();
+                click(h, |a| *a == Act::EncoderMenu);
+                settle();
+                click(h, |a| *a == Act::Encoder(n.clone()));
+                assert_eq!(Settings::load().encoder, n);
+            }
             settle();
             click(h, |a| *a == Act::Disk(1));
             click(h, |a| *a == Act::Corner(3));
@@ -7865,10 +7934,17 @@ mod tests {
             click(h, |a| *a == Act::Sound);
             click(h, |a| *a == Act::Hotkey(0));
             SendMessageW(h, WM_KEYDOWN, WPARAM(0x79), LPARAM(0)); // F10
-            let q = place(|a| *a == Act::Quality);
+            let q = place(|a| *a == Act::Bitrate);
             mouse(h, WM_LBUTTONDOWN, q.x + 60.0, q.y + 15.0);
             mouse(h, WM_MOUSEMOVE, q.right() - 1.0, q.y + 15.0);
             mouse(h, WM_LBUTTONUP, q.right() - 1.0, q.y + 15.0);
+            // The arrow keys go from stop to stop, also from a value between two stops.
+            ui.focus = Some(Act::Bitrate);
+            for (from, k, want) in [(200, VK_RIGHT, 200), (200, VK_LEFT, 170), (9, VK_LEFT, 8), (9, VK_RIGHT, 10), (1, VK_LEFT, 1), (170, VK_RIGHT, 200)] {
+                ui.apply(Settings { bitrate: from, ..Settings::load() });
+                SendMessageW(h, WM_KEYDOWN, WPARAM(k.0 as usize), LPARAM(0));
+                assert_eq!(Settings::load().bitrate, want);
+            }
             // The loudness of the microphone: to the end, and near the middle it is exactly 100 %.
             settle();
             let q = place(|a| *a == Act::MicVolume);
@@ -7880,12 +7956,12 @@ mod tests {
             }
             let f = Settings::load();
             assert!(!f.sound);
-            assert_eq!((f.clip_seconds, f.fps, f.height, f.mic, f.popup, f.hotkey_vk, f.quality), (60, 30, 720, true, false, 0x79, 100));
+            assert_eq!((f.clip_seconds, f.fps, f.height, f.mic, f.popup, f.hotkey_vk, f.bitrate), (60, 30, 720, true, false, 0x79, 200));
 
             click(h, |a| *a == Act::Preset(1));
             // Clip names: parts on and off, and the own text.
             let name = || Settings::load().name;
-            assert_eq!((Settings::load().height, Settings::load().fps, Settings::load().quality, name().as_str()), (1080, 60, 60, "{game} {date} {time}"));
+            assert_eq!((Settings::load().height, Settings::load().fps, Settings::load().bitrate, name().as_str()), (1080, 60, settings::good_rate(1080, 60, 60), "{game} {date} {time}"));
             click(h, |a| *a == Act::Part(1));
             assert_eq!(name(), "{game} {time}");
             click(h, |a| *a == Act::Part(3));

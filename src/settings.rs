@@ -49,15 +49,35 @@ pub fn stops() -> Vec<u32> {
     (5..60).step_by(5).chain((60..120).step_by(15)).chain((120..300).step_by(30)).chain((300..=600).step_by(60)).collect()
 }
 
-/// The place of a length on that slider, from 0 to 1.
-pub fn stop_place(seconds: u32) -> f32 {
-    let s = stops();
-    let i = s.iter().rposition(|v| *v <= seconds).unwrap_or(0);
-    let more = s.get(i + 1).map_or(0.0, |n| seconds.saturating_sub(s[i]) as f32 / (n - s[i]) as f32);
+/// The place of a value on a slider with these stops, from 0 to 1.
+pub fn stop_place(s: &[u32], value: u32) -> f32 {
+    let i = s.iter().rposition(|v| *v <= value).unwrap_or(0);
+    let more = s.get(i + 1).map_or(0.0, |n| value.saturating_sub(s[i]) as f32 / (n - s[i]) as f32);
     (i as f32 + more) / (s.len() - 1) as f32
 }
 
-/// Recorder presets: name, height, frame rate, quality. A height of 0 is the height of the screen.
+/// The stops of the slider for the bitrate, in Mbit/s.
+pub const RATES: [u32; 27] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 18, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 120, 140, 170, 200];
+
+/// The bitrate in Mbit/s that fits a size, a frame rate and a quality of 1 to 100.
+/// Quality 70 with 1920x1080 and 60 fps gives 12.
+fn rate_of(screen: (u32, u32), height: u32, fps: u32, quality: u32) -> u32 {
+    let (w, h) = (screen.0.max(1) as f64, screen.1.max(1) as f64);
+    let q = quality.clamp(1, 100) as f64 / 100.0;
+    // A clip is never larger than the screen.
+    let small = if height == 0 { 1.0 } else { (height as f64 / h).min(1.0) };
+    let bits_per_pixel = 0.2 * q * q;
+    ((w * h * small * small * fps as f64 * bits_per_pixel / 1e6).round() as u32).clamp(1, RATES[RATES.len() - 1])
+}
+
+/// The same for the main screen.
+pub fn good_rate(height: u32, fps: u32, quality: u32) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN).max(0) as u32, GetSystemMetrics(SM_CYSCREEN).max(0) as u32) };
+    rate_of(screen, height, fps, quality)
+}
+
+/// Recorder presets: name, height, frame rate, quality (see `good_rate`). A height of 0 is the height of the screen.
 pub const PRESETS: [(u32, &str, u32, u32, u32); 4] = [(0, "Light", 720, 30, 60), (1, "Balanced", 1080, 60, 60), (2, "High", 0, 60, 70), (3, "Max", 0, 120, 90)];
 
 /// A text that Windows takes as a file name.
@@ -139,8 +159,10 @@ pub struct Settings {
     pub fps: u32,
     /// Output height in pixels. 0 = the height of the screen.
     pub height: u32,
-    /// 1 to 100. Higher is a better picture and a larger buffer.
-    pub quality: u32,
+    /// The mean for full motion, in Mbit/s. Higher is a better picture and a larger buffer.
+    pub bitrate: u32,
+    /// The name of the video encoder. Empty = automatic. See `encoder::names`.
+    pub encoder: String,
     /// Windows virtual key code. 0x77 is F8.
     pub hotkey_vk: u32,
     /// 1 = Alt, 2 = Ctrl, 4 = Shift, 8 = Win. Add the numbers.
@@ -206,7 +228,8 @@ impl Default for Settings {
             clip_seconds: 30,
             fps: 60,
             height: 0,
-            quality: 70,
+            bitrate: good_rate(0, 60, 70),
+            encoder: String::new(),
             hotkey_vk: 0x77,
             hotkey_mods: 0,
             more: vec![],
@@ -306,6 +329,8 @@ impl Settings {
 
     fn load_from(path: &std::path::Path) -> Self {
         let mut s = Settings::default();
+        // Up to version 0.3.0 the file had a quality in place of the bitrate.
+        let (mut quality, mut rate) = (70, None);
         let text = match read_text(path) {
             Ok(text) => text,
             Err(e) => {
@@ -324,7 +349,9 @@ impl Settings {
                 ("clip_seconds", Some(n)) => s.clip_seconds = n,
                 ("fps", Some(n)) => s.fps = n,
                 ("height", Some(n)) => s.height = n,
-                ("quality", Some(n)) => s.quality = n,
+                ("quality", Some(n)) => quality = n,
+                ("bitrate", Some(n)) => rate = Some(n),
+                ("encoder", _) => s.encoder = v.into(),
                 ("hotkey_vk", Some(n)) => s.hotkey_vk = n,
                 ("hotkey_mods", Some(n)) => s.hotkey_mods = n,
                 ("key", _) => {
@@ -366,7 +393,7 @@ impl Settings {
         }
         s.clip_seconds = s.clip_seconds.clamp(5, 600);
         s.fps = s.fps.clamp(10, 240);
-        s.quality = s.quality.clamp(1, 100);
+        s.bitrate = rate.unwrap_or_else(|| good_rate(s.height, s.fps, quality)).clamp(1, RATES[RATES.len() - 1]);
         s.hotkey_mods &= 15;
         if s.hotkey_vk == 0 || s.hotkey_vk > 0xfe {
             s.hotkey_vk = 0x77;
@@ -388,11 +415,12 @@ impl Settings {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let text = format!(
-            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\nonly_game={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
+            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nbitrate={}\r\nencoder={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\nonly_game={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
             self.clip_seconds,
             self.fps,
             self.height,
-            self.quality,
+            self.bitrate,
+            self.encoder,
             self.hotkey_vk,
             self.hotkey_mods,
             self.more.iter().map(|k| format!("key={},{},{}\r\n", k.seconds, k.vk, k.mods)).collect::<String>(),
@@ -436,8 +464,8 @@ impl Settings {
     /// Does the recorder need a new start for these settings?
     pub fn restarts(&self, new: &Settings) -> bool {
         // The buffer depends only on the longest clip.
-        let part = |s: &Settings| (s.fps, s.height, s.quality, s.desktop_audio, s.mic, s.disk, s.only_game, s.unread, s.longest());
-        let names = |s: &Settings| [s.folder.clone().into(), s.sound_device.clone().into(), s.mic_device.clone().into()] as [std::ffi::OsString; 3];
+        let part = |s: &Settings| (s.fps, s.height, s.bitrate, s.desktop_audio, s.mic, s.disk, s.only_game, s.unread, s.longest());
+        let names = |s: &Settings| [s.folder.clone().into(), s.sound_device.clone().into(), s.mic_device.clone().into(), s.encoder.clone().into()] as [std::ffi::OsString; 4];
         part(self) != part(new) || names(self) != names(new)
     }
 
@@ -524,10 +552,11 @@ mod tests {
             assert!(new != old, "the test changes nothing");
             old.restarts(&new)
         };
-        let yes: [&dyn Fn(&mut Settings); 11] = [
+        let yes: [&dyn Fn(&mut Settings); 12] = [
             &|s| s.fps = 30,
             &|s| s.height = 720,
-            &|s| s.quality = 50,
+            &|s| s.bitrate = 50,
+            &|s| s.encoder = "x".into(),
             &|s| s.folder = "D:\\x".into(),
             &|s| s.desktop_audio = !s.desktop_audio,
             &|s| s.mic = !s.mic,
@@ -585,7 +614,7 @@ mod tests {
         // The old code page is different on each PC. The other lines are right in all of them.
         std::fs::write(&p, b"fps=30\r\nname=Caf\xe9\r\nquality=33").unwrap();
         let s = Settings::load_from(&p);
-        assert!((s.fps, s.quality) == (30, 33) && s.name.starts_with("Caf") && !s.unread);
+        assert!((s.fps, s.bitrate) == (30, good_rate(0, 30, 33)) && s.name.starts_with("Caf") && !s.unread);
         write_whole(&p, "a").unwrap();
         let held = std::os::windows::fs::OpenOptionsExt::share_mode(&mut std::fs::File::options(), 0).read(true).open(&p).unwrap();
         assert!(Settings::load_from(&p).unread && Settings::load_from(&p).save().is_err());
@@ -630,15 +659,40 @@ mod tests {
         assert_eq!(name_pattern("", [false; 3]), "");
     }
 
+    /// The files of 0.3.0 have a quality. It becomes the bitrate that the recorder made of it.
+    #[test]
+    fn bitrates() {
+        const HD: (u32, u32) = (1920, 1080);
+        let old = |w: f64, h: f64, fps: f64, q: f64| w * h * fps * 0.2 * q * q / 1e6;
+        for (screen, height, size) in [(HD, 0, (1920.0, 1080.0)), (HD, 720, (1280.0, 720.0)), (HD, 1440, (1920.0, 1080.0)), ((3840, 2160), 0, (3840.0, 2160.0)), ((3440, 1440), 1080, (2580.0, 1080.0))] {
+            for q in [30, 60, 70, 100] {
+                let was: f64 = old(size.0, size.1, 60.0, q as f64 / 100.0);
+                assert!((rate_of(screen, height, 60, q) as f64 - was.max(1.0)).abs() <= 0.5, "{screen:?} {height} {q}: {was}");
+            }
+        }
+        assert_eq!(PRESETS.map(|p| rate_of(HD, p.2, p.3, p.4)), [2, 9, 12, 40]);
+        assert_eq!((rate_of((0, 0), 0, 60, 70), rate_of((7680, 4320), 0, 240, 100)), (1, 200));
+
+        let p = std::env::temp_dir().join(format!("openclip-rate-{}.ini", std::process::id()));
+        for (text, want) in [("height=720\nquality=60\nfps=30", good_rate(720, 30, 60)), ("fps=30", good_rate(0, 30, 70)), ("quality=60\nbitrate=33", 33), ("bitrate=33\nquality=60", 33), ("bitrate=0", 1), ("bitrate=9999", 200)] {
+            std::fs::write(&p, text).unwrap();
+            assert_eq!(Settings::load_from(&p).bitrate, want, "{text}");
+        }
+        std::fs::write(&p, "encoder=Intel\u{ae} Quick Sync Video H.264 Encoder MFT").unwrap();
+        assert_eq!(Settings::load_from(&p).encoder, "Intel\u{ae} Quick Sync Video H.264 Encoder MFT");
+        std::fs::remove_file(p).unwrap();
+        assert!(RATES.windows(2).all(|w| w[0] < w[1]));
+    }
+
     #[test]
     fn slider_lengths() {
         let s = stops();
         assert!(s.windows(2).all(|w| w[0] < w[1]) && (s[0], s[s.len() - 1]) == (5, 600), "{s:?}");
         assert!([15, 30, 60, 120, 300, 600].iter().all(|v| s.contains(v)));
         for (i, v) in s.iter().enumerate() {
-            assert!((stop_place(*v) - i as f32 / (s.len() - 1) as f32).abs() < 0.001);
+            assert!((stop_place(&s, *v) - i as f32 / (s.len() - 1) as f32).abs() < 0.001);
         }
-        assert!(stop_place(95) > stop_place(90) && stop_place(95) < stop_place(105));
+        assert!(stop_place(&s, 95) > stop_place(&s, 90) && stop_place(&s, 95) < stop_place(&s, 105));
     }
 
     #[test]
