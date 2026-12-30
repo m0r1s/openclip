@@ -49,7 +49,7 @@ All your clips on one page, with search, favorites, sorting and a filter per gam
 
 ### Editor
 
-Drag the two ends to the part you want and save it as a new clip, or overwrite the old one. The video is copied, not re-encoded, so a cut looks like the original. Only the first moment is encoded again, so nothing from before the start stays in the file. If that is not possible, the window tells you.
+Drag the two ends to the part you want and save it as a new clip, or overwrite the old one. The video is copied, not re-encoded, so a cut looks like the original. In H.264 clips, only the first moment is encoded again, so nothing from before the start stays in the file. With the other formats that is not possible, and the window tells you.
 
 <img src="docs/readme/editor.webp" alt="The editor, with a PEAK clip cut to four seconds">
 
@@ -63,7 +63,7 @@ If your friend was too loud, turn them down afterwards. OpenClip can record the 
 
 For more than a clip, press <kbd>Ctrl</kbd> + <kbd>F8</kbd> or click "Record", and do the same to stop. The replay goes on, so you can still save clips in the middle. The recording goes straight to the disk. If the PC crashes or loses power, OpenClip saves the recording at the next start. Only the last seconds can be missing.
 
-Clips are H.264, which plays everywhere. If your graphics card can do it, you can choose HEVC or AV1 in the settings: a better picture with the same bitrate. Windows itself needs an extension from the Microsoft Store to play them, and the settings tell you if it is missing.
+Clips are AV1 if your PC can record and play it, and H.264 if not. You can choose H.264, HEVC or AV1 in the settings. H.264 plays everywhere. AV1 and HEVC give a better picture with the same bitrate, but Windows needs an extension from the Microsoft Store to play them. The settings tell you if it is missing.
 
 ### Player
 

@@ -35,8 +35,8 @@ pub struct Config {
     pub rc: RateControl,
     /// The name of the video encoder. Empty = automatic.
     pub encoder: String,
-    /// The video format of the clips.
-    pub format: codec::Format,
+    /// The video format of the clips, as in the settings.
+    pub format: u32,
     /// Output height in pixels. 0 = the height of the screen.
     pub height: u32,
     pub folder: PathBuf,
@@ -469,7 +469,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let (w, h, fps) = (cap.out_w, cap.out_h, cfg.fps);
     let gop = fps * 2;
     let rc = cfg.rc;
-    let mut enc = encoder::Encoder::new(&cap.device, w, h, fps, rc, gop, cfg.format, &cfg.encoder)?;
+    let mut enc = encoder::Encoder::new(&cap.device, w, h, fps, rc, gop, encoder::pick(cfg.format), &cfg.encoder)?;
         crate::stamp("encoder ready");
     if let RateControl::PeakVbr(mean, _) = rc {
         println!("bitrate limit {:.1} Mbit/s, buffer limit about {:.0} MB", F(mean as f64 / 1e6), F(mean as f64 / 8e6 * cfg.clip_seconds as f64));
@@ -938,7 +938,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("openclip-end-{}", std::process::id()));
         for disk in [false, true] {
             let cfg = Config {
-                fps: 60, clip_seconds: 5, rc: RateControl::mean(12), encoder: String::new(), format: codec::Format::H264, height: 0, folder: folder.clone(), desktop_audio: true, mic: false,
+                fps: 60, clip_seconds: 5, rc: RateControl::mean(12), encoder: String::new(), format: 0, height: 0, folder: folder.clone(), desktop_audio: true, mic: false,
                 sound_device: String::new(), mic_device: String::new(), disk, only_game: false, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false,
             };
             let shared = Shared::new();

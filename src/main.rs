@@ -87,7 +87,7 @@ fn test_mode(args: &[String]) {
             "--save" => save = num(&mut i),
             "--seconds" => cfg.clip_seconds = num(&mut i),
             "--bitrate" => cfg.rc = RateControl::mean(num(&mut i)),
-            "--format" => cfg.format = codec::Format::of(num(&mut i)),
+            "--format" => cfg.format = num(&mut i),
             "--encoder" => {
                 i += 1;
                 cfg.encoder = args[i].clone();

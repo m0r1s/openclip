@@ -163,7 +163,7 @@ pub struct Settings {
     pub bitrate: u32,
     /// The name of the video encoder. Empty = automatic. See `encoder::names`.
     pub encoder: String,
-    /// The video format of the clips: a number in `codec::ALL`.
+    /// The video format of the clips: a number in `codec::ALL`, or `codec::AUTO` until the user chooses one.
     pub format: u32,
     /// Windows virtual key code. 0x77 is F8.
     pub hotkey_vk: u32,
@@ -234,7 +234,7 @@ impl Default for Settings {
             height: 0,
             bitrate: good_rate(0, 60, 70),
             encoder: String::new(),
-            format: 0,
+            format: crate::codec::AUTO,
             hotkey_vk: 0x77,
             hotkey_mods: 0,
             more: vec![],
@@ -358,7 +358,7 @@ impl Settings {
                 ("quality", Some(n)) => quality = n,
                 ("bitrate", Some(n)) => rate = Some(n),
                 ("encoder", _) => s.encoder = v.into(),
-                ("format", Some(n)) => s.format = n.min(2),
+                ("format", Some(n)) => s.format = n.min(crate::codec::AUTO),
                 ("hotkey_vk", Some(n)) => s.hotkey_vk = n,
                 ("hotkey_mods", Some(n)) => s.hotkey_mods = n,
                 ("key", _) => {
@@ -551,6 +551,17 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file of an older version has no format: then it is automatic, and a choice stays.
+    #[test]
+    fn format_of_an_old_file() {
+        let p = std::env::temp_dir().join(format!("openclip-format-{}.ini", std::process::id()));
+        for (text, want) in [("fps=30", crate::codec::AUTO), ("format=0", 0), ("format=1", 1), ("format=2", 2), ("format=77", crate::codec::AUTO)] {
+            std::fs::write(&p, text).unwrap();
+            assert_eq!(Settings::load_from(&p).format, want, "{text}");
+        }
+        std::fs::remove_file(&p).unwrap();
+    }
 
     /// A new start of the recorder loses the replay.
     #[test]

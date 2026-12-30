@@ -316,7 +316,7 @@ pub fn config(s: &Settings) -> Config {
         clip_seconds: s.longest(),
         rc: crate::encoder::RateControl::mean(s.bitrate),
         encoder: s.encoder.clone(),
-        format: crate::codec::Format::of(s.format),
+        format: s.format,
         height: s.height,
         folder: s.folder.clone(),
         desktop_audio: s.desktop_audio,

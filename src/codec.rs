@@ -21,6 +21,17 @@ pub enum Format {
 /// In the order of the settings.
 pub const ALL: [(Format, &str); 3] = [(Format::H264, "H.264"), (Format::Hevc, "HEVC"), (Format::Av1, "AV1")];
 
+/// The setting before the user chooses a format: AV1 where the PC can record and play it, else H.264.
+pub const AUTO: u32 = 3;
+
+/// The number of the format for a setting. `av1` = this PC can record and play AV1.
+pub fn choose(setting: u32, av1: bool) -> u32 {
+    match setting {
+        AUTO.. => 2 * av1 as u32,
+        n => n,
+    }
+}
+
 impl Format {
     /// The number in the settings.
     pub fn of(n: u32) -> Format {
@@ -266,6 +277,7 @@ mod tests {
             let e = entry(1920, 1080, &hex(sps), &[], &[]);
             assert_eq!(e.as_ref().map(|e| &e[20..24]), name.map(|n| &n[..]));
         }
+        assert_eq!([(0, true), (1, false), (2, false), (AUTO, true), (AUTO, false)].map(|(s, av1)| choose(s, av1)), [0, 1, 2, 2, 0]);
         assert_eq!([0, 1, 2, 9].map(|n| Format::of(n).name()), ["H.264", "HEVC", "AV1", "H.264"]);
     }
 }

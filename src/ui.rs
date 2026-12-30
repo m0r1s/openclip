@@ -2369,7 +2369,7 @@ impl Ui {
             }
             Menu::Encoders => {
                 let mut v = vec![item("Automatic", "", Act::Encoder(String::new()), self.s.encoder.is_empty())];
-                v.extend(self.encoders.iter().flat_map(|l| &l[self.s.format as usize].0).take(8).map(|n| item(&encoder_name(n), "", Act::Encoder(n.clone()), *n == self.s.encoder)));
+                v.extend(self.encoders.iter().flat_map(|l| &l[self.format()].0).take(8).map(|n| item(&encoder_name(n), "", Act::Encoder(n.clone()), *n == self.s.encoder)));
                 (DEVICE_W, v)
             }
             Menu::Games => {
@@ -3583,7 +3583,7 @@ impl Ui {
         let want = &self.s.encoder;
         let name = match &self.encoders {
             _ if want.is_empty() => "Automatic".to_string(),
-            Some(l) if !l[self.s.format as usize].0.contains(want) => "Not on this PC, so automatic".into(),
+            Some(l) if !l[self.format()].0.contains(want) => "Not on this PC, so automatic".into(),
             _ => encoder_name(want),
         };
         self.menu_button(c, b, &name, &Act::EncoderMenu);
@@ -3743,7 +3743,7 @@ impl Ui {
         let mic = self.mo.on("devmic", s.mic, 36.0);
         let spot = self.mo.on("popupspot", s.popup, 36.0);
         // Windows has no player for the chosen format.
-        let lacks = self.encoders.as_ref().is_some_and(|l| !l[s.format as usize].1);
+        let lacks = self.encoders.as_ref().is_some_and(|l| !l[self.format()].1);
         let lack = self.mo.on("extension", lacks, 36.0);
         let groups: [(usize, &str, &[(&'static str, &str)]); 9] = [
             (0, "Clip lengths", &[(icons::KEYBOARD, "Keys")]),
@@ -3946,9 +3946,9 @@ impl Ui {
                     }
                     "Format" => {
                         // Only the formats that this PC can make.
-                        let can = |i: usize| i == 0 || i as u32 == s.format || self.encoders.as_ref().map_or(true, |l| !l[i].0.is_empty());
+                        let can = |i: usize| i == 0 || i == self.format() || self.encoders.as_ref().map_or(true, |l| !l[i].0.is_empty());
                         let l: Vec<(u32, &str)> = crate::codec::ALL.iter().enumerate().filter(|f| can(f.0)).map(|(i, f)| (i as u32, f.1)).collect();
-                        self.seg(c, right, cy, &l, s.format, &Act::Format)
+                        self.seg(c, right, cy, &l, self.format() as u32, &Act::Format)
                     }
                     "Encoder" => self.encoder_button(c, r(right - DEVICE_W, cy, DEVICE_W, 32.0)),
                     "Desktop sound" => self.switch(c, right, cy, s.desktop_audio, Act::Desktop),
@@ -4647,6 +4647,11 @@ impl Ui {
         if let Some(t) = tray_window() {
             let _ = PostMessageW(t, WM_APP_RELOAD, WPARAM(0), LPARAM(0));
         }
+    }
+
+    /// The place of the video format in `codec::ALL`. Automatic: the same choice as in `encoder::pick`.
+    fn format(&self) -> usize {
+        crate::codec::choose(self.s.format, self.encoders.as_ref().map_or(true, |l| !l[2].0.is_empty() && l[2].1)) as usize
     }
 
     /// The lists come from a thread: some sound drivers need a moment.
@@ -5376,10 +5381,14 @@ impl Ui {
             }
             Act::Encoder(name) => n.encoder = name,
             // Each format has its own encoders.
-            Act::Format(v) if v != n.format => (n.format, n.encoder) = (v, String::new()),
-            Act::Format(_) => {}
+            Act::Format(v) => {
+                if v != self.format() as u32 {
+                    n.encoder = String::new();
+                }
+                n.format = v;
+            }
             Act::Extension => {
-                let t = wide(&format!("ms-windows-store://search/?query={}%20Video%20Extension", crate::codec::Format::of(n.format).name()));
+                let t = wide(&format!("ms-windows-store://search/?query={}%20Video%20Extension", crate::codec::Format::of(self.format() as u32).name()));
                 ShellExecuteW(self.hwnd, w!("open"), PCWSTR(t.as_ptr()), None, None, SW_SHOWNORMAL);
             }
             Act::Device(true, id) => n.mic_device = id,
@@ -6391,6 +6400,7 @@ fn shots(out: &Path, clips: &Path) {
         ui.menu = Some((b.right() - DEVICE_W, b.bottom() + 4.0, Menu::Devices(false)));
         snap(&mut ui, "09-settings-devices.png", w, h);
         ui.menu = None;
+        ui.s.format = 0;
         ui.s.encoder = "Intel\u{ae} Quick Sync Video H.264 Encoder MFT".into();
         ui.s.bitrate = 200;
         snap(&mut ui, "09-settings-encoder.png", w, 1100.0);
@@ -6403,6 +6413,8 @@ fn shots(out: &Path, clips: &Path) {
         ui.s.encoder = String::new();
         ui.s.format = 1;
         snap(&mut ui, "09-settings-format.png", w, 1100.0);
+        ui.s.format = crate::codec::AUTO;
+        snap(&mut ui, "09-settings-format-auto.png", w, 1100.0);
         ui.s.format = 0;
         ui.s.bitrate = 12;
         (ui.menu, ui.menu_was) = (None, None);

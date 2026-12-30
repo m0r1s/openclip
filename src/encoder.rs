@@ -75,6 +75,12 @@ pub fn names() -> [(Vec<String>, bool); 3] {
     }
 }
 
+/// The format for the setting. Media Foundation must run.
+pub fn pick(setting: u32) -> Format {
+    let av1 = || unsafe { all(false, Format::Av1).is_ok_and(|l| !l.is_empty()) && plays(Format::Av1) };
+    Format::of(crate::codec::choose(setting, setting == crate::codec::AUTO && av1()))
+}
+
 /// Does Windows have a decoder? For HEVC and AV1 it is an extension from the Microsoft Store.
 unsafe fn plays(format: Format) -> bool {
     let info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: format.id() };
