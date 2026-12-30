@@ -97,6 +97,8 @@ pub struct Stats {
     pub devices: [String; 2],
     pub opens: u32,
     pub jumps: u32,
+    /// See `AudioShared::missing`.
+    pub missing: u32,
     /// The last save: time in ms, and bytes.
     pub saved: (u32, u64),
 }
@@ -834,6 +836,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                 let r = a.rings.lock().unwrap();
                 (s.sound, s.tracks) = (r.iter().map(|r| r.bytes()).sum(), r.len());
                 (s.opens, s.jumps) = (a.opens.load(Ordering::Relaxed), a.resyncs.load(Ordering::Relaxed));
+                s.missing = a.missing.load(Ordering::Relaxed);
                 s.devices.clone_from(&a.devices.lock().unwrap());
             }
         }

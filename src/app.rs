@@ -8,12 +8,13 @@ use crate::settings::Settings;
 use crate::num::F;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
-use windows::Win32::System::Threading::{CreateMutexW, CreateProcessW, WaitForSingleObject, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW};
+use windows::Win32::System::Threading::{CreateMutexW, CreateProcessW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -80,6 +81,42 @@ pub enum Mark {
     Saved = 5,
 }
 
+/// Watches for sound devices that stay away. When the audio service of Windows hung, a process that lived through it
+/// can get no device any more, but a new process gets one at once.
+struct Deaf {
+    missing: u32,
+    since: Instant,
+    /// After so many seconds a helper process tries the devices.
+    next: u64,
+    /// The first value of `next`. Longer after a new start for this reason, so OpenClip never starts again and again.
+    first: u64,
+    helper: Option<(HANDLE, Instant)>,
+}
+
+impl Deaf {
+    fn new(again: bool) -> Deaf {
+        let first = if again { 1800 } else { 120 };
+        Deaf { missing: 0, since: Instant::now(), next: first, first, helper: None }
+    }
+
+    /// Is it time for the helper? `worked`: this process had a device already.
+    fn due(&mut self, missing: u32, worked: bool, now: Instant) -> bool {
+        if missing == 0 && worked {
+            self.first = 120;
+        }
+        if missing & !self.missing != 0 {
+            (self.since, self.next) = (now, self.first);
+        }
+        self.missing = missing;
+        missing != 0 && (now - self.since).as_secs() >= self.next
+    }
+
+    /// The answer of the helper: the devices that it got. The number of a crash is larger.
+    fn helps(&self, code: u32) -> bool {
+        code <= 3 && code & self.missing != 0
+    }
+}
+
 struct App {
     hwnd: HWND,
     settings: Settings,
@@ -100,6 +137,7 @@ struct App {
     /// New settings wait for the end of the recording.
     later: bool,
     guard: recorder::Guard,
+    deaf: Deaf,
     last_saved: String,
     taskbar_created: u32,
     watch: crate::games::Watch,
@@ -560,6 +598,36 @@ impl App {
         tell(3);
     }
 
+    /// Is the sound away for long? When another process gets it, only a new start helps. Never during a recording.
+    unsafe fn listen(&mut self) {
+        let (missing, worked) = self.shared.stats.lock().map_or((0, false), |s| (s.missing, s.opens > 0));
+        let due = self.deaf.due(missing, worked, Instant::now());
+        if let Some((p, at)) = self.deaf.helper {
+            let mut code = u32::MAX;
+            if WaitForSingleObject(p, 0) == WAIT_OBJECT_0 {
+                let _ = GetExitCodeProcess(p, &mut code);
+            } else if at.elapsed().as_secs() < 60 {
+                return;
+            } else {
+                let _ = TerminateProcess(p, 0);
+            }
+            let _ = CloseHandle(p);
+            self.deaf.helper = None;
+            let (helps, free) = (self.deaf.helps(code), !self.paused && !self.filming());
+            crate::log::note(format!("No sound device, but another process gets: {}", ["none", "desktop sound", "the microphone", "both"].get(code as usize).unwrap_or(&"no answer")));
+            if helps && free {
+                if let Some(p) = exe().ok().and_then(|e| start(&e, &["--again".as_ref(), "--sound".as_ref()]).ok()) {
+                    let _ = CloseHandle(p);
+                    // The new one waits until this one is gone.
+                    let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        } else if due && !self.paused && !self.filming() {
+            self.deaf.next = (self.deaf.next * 2).min((Instant::now() - self.deaf.since).as_secs() + 3600);
+            self.deaf.helper = exe().ok().and_then(|e| start(&e, &["--hears".as_ref()]).ok()).map(|p| (p, Instant::now()));
+        }
+    }
+
     /// Stop the recorder and free its buffer, or start it again.
     unsafe fn pause(&mut self) {
         self.paused = !self.paused;
@@ -858,6 +926,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     tell(3);
                 }
                 app.check();
+                app.listen();
             }
             app.tray(NIM_MODIFY);
         }
@@ -921,8 +990,9 @@ unsafe extern "system" fn front_changed(_: HWINEVENTHOOK, _: u32, _: HWND, _: i3
 /// So long the program waits at its end for a clip that goes to a slow disk.
 pub const LAST_SAVE: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// `again` = the program before this one crashed. `paused` = it was paused before an update.
-pub fn run(again: bool, paused: bool) {
+/// `again` = the program before this one crashed, or with `sound`, it got no sound device any more.
+/// `paused` = it was paused before an update.
+pub fn run(again: bool, paused: bool, sound: bool) {
     // The code of the graphics driver runs in this process too. Its faults come to `crashed`.
     std::panic::set_hook(Box::new(|e| {
         eprintln!("{e}");
@@ -968,6 +1038,7 @@ pub fn run(again: bool, paused: bool) {
             film_asked: false,
             later: false,
             guard: Default::default(),
+            deaf: Deaf::new(sound),
             last_saved: String::new(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             watch: Default::default(),
@@ -985,7 +1056,7 @@ pub fn run(again: bool, paused: bool) {
         });
         APP = Box::into_raw(app);
         let app = &mut *APP;
-        crate::log::begin(if again { "OpenClip starts again after a crash" } else if paused { "OpenClip starts and stays paused" } else { "OpenClip starts" }, &app.settings);
+        crate::log::begin(if sound { "OpenClip starts again to get the sound back" } else if again { "OpenClip starts again after a crash" } else if paused { "OpenClip starts and stays paused" } else { "OpenClip starts" }, &app.settings);
         app.watch.set_own(&app.settings.games);
         app.find_screen();
         let main = || crate::screens::list().into_iter().find(|s| (s.at.0, s.at.1) == (0, 0)).map(|s| s.name);
@@ -1024,6 +1095,27 @@ pub fn run(again: bool, paused: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sound is away: the helper comes after 2 minutes, then more and more rarely.
+    #[test]
+    fn sound_stays_away() {
+        let t = Instant::now();
+        let at = |s: u64| t + std::time::Duration::from_secs(s);
+        let mut d = Deaf::new(false);
+        // The start: no device yet, then both.
+        assert!(!d.due(3, false, at(0)) && !d.due(3, false, at(14)) && !d.due(0, true, at(16)));
+        assert!(!d.due(3, true, at(1000)) && !d.due(3, true, at(1119)) && d.due(3, true, at(1120)));
+        assert!(d.helps(1) && d.helps(2) && d.helps(3) && !d.helps(0) && !d.helps(101) && !d.helps(0xc0000005) && !d.helps(u32::MAX));
+        // A microphone that is not there. When the desktop sound goes too, the time starts from zero.
+        assert!(!d.due(0, true, at(2000)) && !d.due(2, true, at(2010)) && d.due(2, true, at(2130)));
+        assert!(!d.helps(1) && d.helps(2));
+        d.next = 100_000;
+        assert!(!d.due(2, true, at(9000)) && !d.due(3, true, at(9002)) && d.due(3, true, at(9122)));
+        // A program that started for this reason waits longer, until the sound worked in it.
+        let mut d = Deaf::new(true);
+        assert!(!d.due(0, false, at(0)) && !d.due(3, false, at(2)) && !d.due(3, false, at(1800)) && d.due(3, false, at(1802)));
+        assert!(!d.due(0, true, at(1900)) && !d.due(1, true, at(1902)) && d.due(1, true, at(2022)));
+    }
 
     /// Windows must read the same parts from the line that we put in.
     #[test]

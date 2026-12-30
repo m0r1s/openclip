@@ -176,6 +176,7 @@ fn main() {
             "--update" => "update",
             "--cover" => "discord",
             "--tidy" => "storage",
+            "--hears" => "sound",
             _ => "recorder",
         });
     }
@@ -190,6 +191,9 @@ fn main() {
         update::helper();
     } else if args.iter().any(|a| a == "--ui") {
         ui::run(args.iter().any(|a| a == "--updated"));
+    } else if first == "--hears" {
+        let s = settings::Settings::load();
+        std::process::exit(audio::hears(s.desktop_audio.then_some(&s.sound_device), s.mic.then_some(&s.mic_device)) as i32);
     } else if args.first().map_or(false, |a| a == "--toast") {
         toast::run(args.get(1).map_or("", |s| s), args.get(2).map(PathBuf::from));
     } else if args.first().map_or(false, |a| a == "--cover") && args.len() == 3 {
@@ -199,7 +203,7 @@ fn main() {
     } else if args.first().map_or(false, |a| a == "--tray") {
         tray::run();
     } else {
-        app::run(args.iter().any(|a| a == "--again"), args.iter().any(|a| a == "--paused"));
+        app::run(args.iter().any(|a| a == "--again"), args.iter().any(|a| a == "--paused"), args.iter().any(|a| a == "--sound"));
     }
     log::finish(std::time::Duration::from_secs(1));
 }

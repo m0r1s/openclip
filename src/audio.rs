@@ -93,6 +93,8 @@ pub struct AudioShared {
     waker: Mutex<Option<std::thread::Thread>>,
     /// The ids of the devices in use: desktop sound, microphone.
     pub devices: Mutex<[String; 2]>,
+    /// The sources without a device now: 1 = desktop sound, 2 = microphone.
+    pub missing: AtomicU32,
     /// Loudness of the microphone in percent. It can change while the recorder runs.
     mic_volume: Arc<AtomicU32>,
 }
@@ -324,6 +326,15 @@ type Failed = (&'static str, windows::core::Error);
 
 fn no_device((step, e): &Failed) -> String {
     format!("no device works now: {step}: {e}")
+}
+
+/// For a new process: which devices does it get? The same bits as in `AudioShared::missing`.
+pub fn hears(desktop: Option<&str>, mic: Option<&str>) -> u32 {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let works = |flow, want: Option<&str>| want.map_or(false, |w| open_device(flow, w).is_ok()) as u32;
+    works(eRender, desktop) | works(eCapture, mic) << 1
 }
 
 /// For the log: the name of the device with this id, or why there is none.
@@ -832,6 +843,7 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
             if moved.swap(false, Ordering::Relaxed) {
                 sources.iter_mut().for_each(|s| s.0.check_at = 0);
             }
+            let mut missing = 0;
             for (s, lane) in sources.iter_mut() {
                 if apart && *lane == 0 {
                     continue;
@@ -882,7 +894,11 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
                     s.client = None;
                     s.check_at = 0;
                 }
+                if s.client.is_none() {
+                    missing |= if s.flow == eCapture { 2 } else { 1 };
+                }
             }
+            sh.missing.store(missing, Ordering::Relaxed);
             mark(1);
             let now_pos = to_pos(now_100ns);
             // Half a second of both sources is there: compare them.
@@ -995,6 +1011,13 @@ pub mod tests {
             assert_eq!(Arc::strong_count(&moved), 1);
             CoUninitialize();
         }).join().unwrap();
+    }
+
+    /// Opens the desktop sound for a moment. No microphone.
+    #[test]
+    #[ignore]
+    fn a_new_process_hears() {
+        assert_eq!((hears(Some(""), None), hears(None, None)), (1, 0));
     }
 
     /// Opens the sound of each output device for a moment. No microphone.
