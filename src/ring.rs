@@ -195,11 +195,13 @@ pub struct Ring {
     writer: Option<Writer>,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
+    /// Only HEVC has it.
+    pub vps: Vec<u8>,
 }
 
 impl Ring {
     pub fn new(max_frames: u64) -> Self {
-        Ring { frames: VecDeque::new(), keys: VecDeque::new(), max_frames, bytes: 0, ram: 0, writer: None, sps: Vec::new(), pps: Vec::new() }
+        Ring { frames: VecDeque::new(), keys: VecDeque::new(), max_frames, bytes: 0, ram: 0, writer: None, sps: Vec::new(), pps: Vec::new(), vps: Vec::new() }
     }
 
     /// Keep the frames in this file. Only the newest seconds are in RAM.

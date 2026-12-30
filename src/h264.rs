@@ -17,19 +17,19 @@
 use crate::mp4::Frame;
 use std::sync::Arc;
 
-struct BitReader<'a> {
-    data: &'a [u8],
-    pos: usize,
+pub struct BitReader<'a> {
+    pub data: &'a [u8],
+    pub pos: usize,
 }
 
 impl<'a> BitReader<'a> {
-    fn bit(&mut self) -> Option<u32> {
+    pub fn bit(&mut self) -> Option<u32> {
         let byte = *self.data.get(self.pos / 8)?;
         let b = (byte >> (7 - self.pos % 8)) & 1;
         self.pos += 1;
         Some(b as u32)
     }
-    fn bits(&mut self, n: u32) -> Option<u32> {
+    pub fn bits(&mut self, n: u32) -> Option<u32> {
         let mut v = 0;
         for _ in 0..n {
             v = (v << 1) | self.bit()?;
@@ -37,7 +37,7 @@ impl<'a> BitReader<'a> {
         Some(v)
     }
     /// Unsigned Exp-Golomb number.
-    fn ue(&mut self) -> Option<u32> {
+    pub fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0;
         while self.bit()? == 0 {
             zeros += 1;
@@ -80,7 +80,7 @@ impl BitWriter {
 }
 
 /// Remove the "emulation prevention" bytes (00 00 03 -> 00 00).
-fn unescape(nal: &[u8]) -> Vec<u8> {
+pub fn unescape(nal: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(nal.len());
     let mut zeros = 0;
     for &b in nal {

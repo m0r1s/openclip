@@ -2,7 +2,7 @@
 
 use crate::audio::qpc;
 use crate::encoder::RateControl;
-use crate::{audio, capture, encoder, film, h264, mp4, ring};
+use crate::{audio, capture, codec, encoder, film, h264, mp4, ring};
 use crate::num::F;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -35,6 +35,8 @@ pub struct Config {
     pub rc: RateControl,
     /// The name of the video encoder. Empty = automatic.
     pub encoder: String,
+    /// The video format of the clips.
+    pub format: codec::Format,
     /// Output height in pixels. 0 = the height of the screen.
     pub height: u32,
     pub folder: PathBuf,
@@ -377,7 +379,7 @@ fn save_clip(cfg: &Config, shared: &Arc<Shared>, ring: &ring::Ring, from: u64, n
     let frames = ring.snapshot(clip_start);
     let fill2 = fill.cloned();
     let clip_end = n;
-    let (sps, pps) = (ring.sps.clone(), ring.pps.clone());
+    let (sps, pps, vps) = (ring.sps.clone(), ring.pps.clone(), ring.vps.clone());
     let game = shared.game.lock().unwrap().clone();
     let (folder, name, time) = (cfg.folder.clone(), shared.name.lock().unwrap().clone(), unsafe { GetLocalTime() });
     let open = Open::new();
@@ -388,7 +390,7 @@ fn save_clip(cfg: &Config, shared: &Arc<Shared>, ring: &ring::Ring, from: u64, n
         let path = clip_path(&folder, &name, game.as_deref(), time);
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         let frames = h264::fill(frames, clip_start, clip_end, fill2.as_ref());
-        let pps2 = fill2.as_ref().map(|f| &f.pps[..]);
+        let pps2 = fill2.as_ref().map(|f| &f.pps[..]).or((!vps.is_empty()).then_some(&vps));
         let info = mp4::VideoInfo { width: w, height: h, fps, sps: &sps, pps: &pps, pps2 };
         let sound = match (ash, frames.first(), frames.last()) {
             (Some(sh), Some(f0), Some(f1)) => clip_audio(&sh, f0.index, f1.index, fps),
@@ -467,7 +469,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let (w, h, fps) = (cap.out_w, cap.out_h, cfg.fps);
     let gop = fps * 2;
     let rc = cfg.rc;
-    let mut enc = encoder::Encoder::new(&cap.device, w, h, fps, rc, gop, &cfg.encoder)?;
+    let mut enc = encoder::Encoder::new(&cap.device, w, h, fps, rc, gop, cfg.format, &cfg.encoder)?;
         crate::stamp("encoder ready");
     if let RateControl::PeakVbr(mean, _) = rc {
         println!("bitrate limit {:.1} Mbit/s, buffer limit about {:.0} MB", F(mean as f64 / 1e6), F(mean as f64 / 8e6 * cfg.clip_seconds as f64));
@@ -710,9 +712,9 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         } else {
             idle_passes = idle_passes.saturating_add(1);
         }
-        if !fill_checked && !ring.sps.is_empty() && !ring.pps.is_empty() {
+        if !fill_checked && codec::ready(&ring.sps, &ring.pps) {
             fill_checked = true;
-            if enc.can_force && !cfg.no_fill {
+            if enc.can_force && !cfg.no_fill && enc.format == codec::Format::H264 {
                 fill = h264::StreamInfo::parse(&ring.sps, &ring.pps);
             }
             // With repeat frames, an image is only necessary when it is new. Then no copy is necessary.
@@ -726,13 +728,14 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         let key_due = encoded == 0 || begins || n.saturating_sub(key_at) >= gop as u64;
         let mut produced = true;
         {
+            let format = enc.format;
             let ring = &mut ring;
             let film = &mut film;
             let scratch = &mut scratch;
             let bytes_total = &mut bytes_total;
             let mut sink = |data: &[u8], time: i64| {
                 scratch.clear();
-                let key = mp4::annexb_to_avcc(data, scratch, &mut ring.sps, &mut ring.pps);
+                let key = codec::frame(format, data, scratch, &mut ring.sps, &mut ring.pps, &mut ring.vps);
                 *bytes_total += scratch.len() as u64;
                 let index = ((time + frame_time / 2) / frame_time) as u64;
                 let f = mp4::Frame { data: scratch[..].into(), key, index };
@@ -803,6 +806,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                 fps,
                 sps: ring.sps.clone(),
                 pps: ring.pps.clone(),
+                vps: ring.vps.clone(),
                 info: fill.clone(),
                 audio: audio.as_ref().map(|a| a.0.clone()),
             };
@@ -934,7 +938,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("openclip-end-{}", std::process::id()));
         for disk in [false, true] {
             let cfg = Config {
-                fps: 60, clip_seconds: 5, rc: RateControl::mean(12), encoder: String::new(), height: 0, folder: folder.clone(), desktop_audio: true, mic: false,
+                fps: 60, clip_seconds: 5, rc: RateControl::mean(12), encoder: String::new(), format: codec::Format::H264, height: 0, folder: folder.clone(), desktop_audio: true, mic: false,
                 sound_device: String::new(), mic_device: String::new(), disk, only_game: false, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false,
             };
             let shared = Shared::new();

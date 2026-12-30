@@ -1,4 +1,4 @@
-//! Minimal MP4 writer: one H.264 video track and up to four AAC audio tracks.
+//! Minimal MP4 writer: one video track (H.264, or see codec.rs) and up to four AAC audio tracks.
 //!
 //! The clip is complete in RAM at save time. Thus the index (`moov`) goes
 //! before the data (`mdat`), and players can start the clip at once.
@@ -30,10 +30,8 @@ pub fn start_code(src: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// Convert one H.264 access unit from Annex B (start codes) to MP4 form.
-/// SPS and PPS go to `sps`/`pps` and not to `out`. Returns true for a keyframe.
-pub fn annexb_to_avcc(src: &[u8], out: &mut Vec<u8>, sps: &mut Vec<u8>, pps: &mut Vec<u8>) -> bool {
-    let mut key = false;
+/// The NAL units of a stream with start codes (Annex B): H.264 or HEVC.
+pub fn each_nal(src: &[u8], f: &mut dyn FnMut(&[u8])) {
     let mut start = start_code(src, 0).map(|i| i + 3);
     while let Some(s) = start {
         // Find the next start code, or the end.
@@ -44,33 +42,39 @@ pub fn annexb_to_avcc(src: &[u8], out: &mut Vec<u8>, sps: &mut Vec<u8>, pps: &mu
         while end > s && src[end - 1] == 0 {
             end -= 1;
         }
-        let nal = &src[s..end];
-        if !nal.is_empty() {
-            match nal[0] & 0x1f {
-                7 => {
-                    if sps.as_slice() != nal {
-                        sps.clear();
-                        sps.extend_from_slice(nal);
-                    }
-                }
-                8 => {
-                    if pps.as_slice() != nal {
-                        pps.clear();
-                        pps.extend_from_slice(nal);
-                    }
-                }
-                9 => {} // access unit delimiter: not necessary in MP4
-                t => {
-                    if t == 5 {
-                        key = true;
-                    }
-                    out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                    out.extend_from_slice(nal);
-                }
-            }
+        if end > s {
+            f(&src[s..end]);
         }
         start = next;
     }
+}
+
+/// Convert one H.264 access unit from Annex B (start codes) to MP4 form.
+/// SPS and PPS go to `sps`/`pps` and not to `out`. Returns true for a keyframe.
+pub fn annexb_to_avcc(src: &[u8], out: &mut Vec<u8>, sps: &mut Vec<u8>, pps: &mut Vec<u8>) -> bool {
+    let mut key = false;
+    each_nal(src, &mut |nal| match nal[0] & 0x1f {
+        7 => {
+            if sps.as_slice() != nal {
+                sps.clear();
+                sps.extend_from_slice(nal);
+            }
+        }
+        8 => {
+            if pps.as_slice() != nal {
+                pps.clear();
+                pps.extend_from_slice(nal);
+            }
+        }
+        9 => {} // access unit delimiter: not necessary in MP4
+        t => {
+            if t == 5 {
+                key = true;
+            }
+            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+    });
     key
 }
 
@@ -120,7 +124,7 @@ pub struct VideoInfo<'a> {
     pub fps: u32,
     pub sps: &'a [u8],
     pub pps: &'a [u8],
-    /// A second picture parameter set, for the repeat frames (see h264.rs).
+    /// A second picture parameter set, for the repeat frames (see h264.rs). For HEVC the video parameter set.
     pub pps2: Option<&'a [u8]>,
 }
 
@@ -428,7 +432,7 @@ pub fn mp4a(bitrate: u32) -> Vec<u8> {
     aac(A_RATE, 2, bitrate, &[0x11, 0x90])
 }
 
-/// The format of the picture of OpenClip: H.264.
+/// The format of the picture of OpenClip, when it is H.264.
 fn avc1(v: &VideoInfo) -> Vec<u8> {
     fn put(m: &mut Vec<u8>, p: &[u8]) {
         u16b(m, p.len() as u16);
@@ -460,7 +464,8 @@ pub fn moov(v: &VideoInfo, video: &Track, lengths: &[(u32, u32)], keys: &[u32], 
     let ms = (span * 1000 / v.fps as u64) as u32;
     // A very long recording needs larger units.
     let unit = if span * 1000 > u32::MAX as u64 { 1 } else { 1000 };
-    let (kind, format, size) = (hdlr(b"vide", "OpenClip"), avc1(v), place(v.width, v.height));
+    let format = crate::codec::entry(v.width, v.height, v.sps, v.pps, v.pps2.unwrap_or(&[])).unwrap_or_else(|| avc1(v));
+    let (kind, size) = (hdlr(b"vide", "OpenClip"), place(v.width, v.height));
     // With no missing frame this is one entry: constant frame rate.
     let lengths: Vec<_> = lengths.iter().map(|l| (l.0, l.1.wrapping_mul(unit))).collect();
     let mut list = vec![Trak { on: true, id: 1, len: ms, edit: None, place: &size, scale: v.fps * unit, total: (span as u32).wrapping_mul(unit), hdlr: &kind, head: PICTURE, stsd: &format, lengths: &lengths, shifts: &[], keys: Some(keys), data: video }];
@@ -523,7 +528,7 @@ pub fn mdat(m: &mut Vec<u8>, len: u64, long: bool) {
 
 /// Write a clip. `frames` must start with a keyframe.
 pub fn write(path: &Path, v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) -> io::Result<(u64, std::path::PathBuf)> {
-    if frames.is_empty() || v.sps.len() < 4 || v.pps.is_empty() {
+    if frames.is_empty() || !crate::codec::ready(v.sps, v.pps) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "no video data"));
     }
     let (head, data_len) = header(v, frames, audio);

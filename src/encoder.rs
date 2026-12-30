@@ -1,6 +1,7 @@
-//! H.264 encode with Media Foundation, on the graphics card or on the processor.
+//! H.264, HEVC and AV1 encode with Media Foundation, on the graphics card, or H.264 on the processor.
 //! This works with NVIDIA, AMD and Intel GPUs and needs no extra files.
 
+use crate::codec::Format;
 use crate::mf::{self, pack};
 use windows::core::{Interface, Result, GUID, PWSTR, VARIANT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET};
@@ -31,9 +32,13 @@ impl RateControl {
 /// The encoder of Windows that runs on the processor, as the settings write it.
 pub const PROCESSOR: &str = "Processor";
 
-/// The H.264 encoders of this PC and their names: the ones of the graphics cards, or the one on the processor.
-unsafe fn all(processor: bool) -> Result<Vec<(IMFActivate, String)>> {
-    let out_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+/// The encoders of this PC for a format, and their names: the ones of the graphics cards, or the one on the processor.
+unsafe fn all(processor: bool, format: Format) -> Result<Vec<(IMFActivate, String)>> {
+    // The other formats are too much work for the processor.
+    if processor && format != Format::H264 {
+        return Ok(vec![]);
+    }
+    let out_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: format.id() };
     let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
     let kind = if processor { MFT_ENUM_FLAG_SYNCMFT } else { MFT_ENUM_FLAG_HARDWARE };
@@ -60,14 +65,26 @@ unsafe fn all(processor: bool) -> Result<Vec<(IMFActivate, String)>> {
     Ok(v)
 }
 
-/// The names of all encoders that the user can choose.
-pub fn names() -> Vec<String> {
+/// The names of all encoders that the user can choose, for each format. And can Windows play it?
+pub fn names() -> [(Vec<String>, bool); 3] {
     unsafe {
         let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-        let v = [false, true].into_iter().flat_map(|p| all(p).unwrap_or_default()).map(|e| e.1).collect();
+        let v = crate::codec::ALL.map(|(f, _)| ([false, true].into_iter().flat_map(|p| all(p, f).unwrap_or_default()).map(|e| e.1).collect(), plays(f)));
         let _ = MFShutdown();
         v
     }
+}
+
+/// Does Windows have a decoder? For HEVC and AV1 it is an extension from the Microsoft Store.
+unsafe fn plays(format: Format) -> bool {
+    let info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: format.id() };
+    let (mut acts, mut count): (*mut Option<IMFActivate>, u32) = (std::ptr::null_mut(), 0);
+    let r = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL, Some(&info), None, &mut acts, &mut count);
+    if !acts.is_null() {
+        std::slice::from_raw_parts_mut(acts, count as usize).iter_mut().for_each(|a| drop(a.take()));
+        CoTaskMemFree(Some(acts as *const _));
+    }
+    r.is_ok() && count > 0
 }
 
 /// Is this encoder a part of the graphics card with the pictures?
@@ -106,6 +123,8 @@ pub struct Encoder {
     last: Option<IMFSample>,
     frame_time: i64,
     pub name: String,
+    /// Not always the wanted one.
+    pub format: Format,
     pub notes: Vec<String>,
 }
 
@@ -121,33 +140,40 @@ unsafe fn video_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMedi
 }
 
 impl Encoder {
-    /// `want` is a name of `names`. Empty = the first encoder that accepts our GPU.
-    pub fn new(device: &ID3D11Device, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32, want: &str) -> Result<Self> {
+    /// `want` is a name of `names`. Empty = the first encoder that accepts our GPU. When there is none for the format, it is H.264.
+    pub fn new(device: &ID3D11Device, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32, format: Format, want: &str) -> Result<Self> {
         unsafe {
             let mut failed = None;
             if !want.is_empty() {
-                let r = all(want == PROCESSOR).and_then(|v| Self::first(device, w, h, fps, rc, gop_frames, v.into_iter().filter(|e| e.1 == want).collect(), true));
+                let r = all(want == PROCESSOR, format).and_then(|v| Self::first(device, w, h, fps, rc, gop_frames, format, v.into_iter().filter(|e| e.1 == want).collect(), true));
                 match r {
                     Ok(e) => return Ok(e),
                     Err(e) => failed = Some(format!("The chosen encoder does not work, so this is automatic: {want}: {e}")),
                 }
             }
-            let list = all(false)?;
+            let list = all(false, format)?;
             crate::stamp("encoder list read");
-            let mut e = Self::first(device, w, h, fps, rc, gop_frames, list, false)?;
+            let mut e = match Self::first(device, w, h, fps, rc, gop_frames, format, list, false) {
+                Err(e) if format != Format::H264 => {
+                    let mut h = Self::new(device, w, h, fps, rc, gop_frames, Format::H264, "")?;
+                    h.notes.push(format!("{} does not work, so the clips are H.264: {e}", format.name()));
+                    h
+                }
+                r => r?,
+            };
             e.notes.extend(failed);
             Ok(e)
         }
     }
 
     /// The first of these encoders that works. `chosen`: by the user, so it can also be at another graphics card.
-    unsafe fn first(device: &ID3D11Device, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32, list: Vec<(IMFActivate, String)>, chosen: bool) -> Result<Self> {
+    unsafe fn first(device: &ID3D11Device, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32, format: Format, list: Vec<(IMFActivate, String)>, chosen: bool) -> Result<Self> {
         let manager = mf::manager(device)?;
         let mut last_err = windows::core::Error::from(MF_E_TOPO_CODEC_NOT_FOUND);
         for (act, name) in list {
             let processor = name == PROCESSOR;
             let by_ram = processor || chosen && !same_card(&act, device);
-            match Self::try_init(&act, (!by_ram).then_some(&manager), processor, w, h, fps, rc, gop_frames) {
+            match Self::try_init(&act, (!by_ram).then_some(&manager), processor, w, h, fps, rc, gop_frames, format) {
                 Ok((mft, notes, can_force)) => {
                     crate::stamp("encoder opened and set");
                     let api: ICodecAPI = mft.cast()?;
@@ -178,6 +204,7 @@ impl Encoder {
                         last: None,
                         frame_time: 10_000_000 / fps as i64,
                         name,
+                        format,
                         notes,
                     });
                 }
@@ -199,6 +226,7 @@ impl Encoder {
         fps: u32,
         rc: RateControl,
         gop_frames: u32,
+        format: Format,
     ) -> Result<(IMFTransform, Vec<String>, bool)> {
         let mft: IMFTransform = act.ActivateObject()?;
         crate::stamp("  encoder object made");
@@ -250,9 +278,11 @@ impl Encoder {
         set("keyframe distance", &CODECAPI_AVEncMPVGOPSize, VARIANT::from(gop_frames));
         crate::stamp("  encoder settings done");
 
-        let out = video_type(&MFVideoFormat_H264, w, h, fps)?;
+        let out = video_type(&format.id(), w, h, fps)?;
         out.SetUINT32(&MF_MT_AVG_BITRATE, mean_bitrate)?;
-        out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        // Each with 8 bits and 4:2:0 colours.
+        let profile = [eAVEncH264VProfile_High.0, eAVEncH265VProfile_Main_420_8.0, eAVEncAV1VProfile_Main_420_8.0][format as usize];
+        out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
         mft.SetOutputType(0, &out, 0)?;
         crate::stamp("  output type set");
         let inp = video_type(&MFVideoFormat_NV12, w, h, fps)?;
@@ -460,23 +490,33 @@ mod tests {
             .collect();
         let found = names();
         println!("{found:?}");
-        assert!(found.iter().any(|n| n == PROCESSOR));
-        let mut runs: Vec<(String, bool)> = vec![(String::new(), false), ("Not there".into(), false)];
-        for n in found {
-            runs.extend((n != PROCESSOR).then(|| (n.clone(), true)));
-            runs.push((n, false));
+        assert!(found[0].0.iter().any(|n| n == PROCESSOR));
+        // `OPENCLIP_TEST_FORMAT`: only this one.
+        let only: Option<u32> = std::env::var("OPENCLIP_TEST_FORMAT").ok().map(|n| n.parse().unwrap());
+        let mut runs: Vec<(Format, String, bool)> = vec![];
+        for (i, (l, _)) in found.into_iter().enumerate().filter(|f| only.map_or(true, |n| n == f.0 as u32)) {
+            let f = Format::of(i as u32);
+            runs.extend([(f, String::new(), false), (f, "Not there".into(), false)]);
+            for n in l {
+                runs.extend((n != PROCESSOR).then(|| (f, n.clone(), true)));
+                runs.push((f, n, false));
+            }
         }
-        for (want, elsewhere) in runs {
+        for (format, want, elsewhere) in runs {
             ELSEWHERE.store(elsewhere, std::sync::atomic::Ordering::Relaxed);
-            let mut enc = Encoder::new(&device, W as u32, H as u32, 60, RateControl::PeakVbr(12_000_000, 18_000_000), 120, &want).unwrap();
+            let mut enc = Encoder::new(&device, W as u32, H as u32, 60, RateControl::PeakVbr(12_000_000, 18_000_000), 120, format, &want).unwrap();
+            assert!(enc.format == format, "{:?}", enc.notes);
             assert_eq!(enc.by_ram, elsewhere || want == PROCESSOR);
             assert!(want.is_empty() || (enc.name == want) != (want == "Not there"));
-            let (mut raw, mut times, mut keys, mut sps, mut pps) = (vec![], vec![], vec![], vec![], vec![]);
+            let (mut raw, mut times, mut keys, mut sps, mut pps, mut vps, mut frames) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
             let mut sink = |d: &[u8], t: i64| {
                 let mut out = vec![];
-                if crate::mp4::annexb_to_avcc(d, &mut out, &mut sps, &mut pps) {
+                let key = crate::codec::frame(format, d, &mut out, &mut sps, &mut pps, &mut vps);
+                if key {
                     keys.push(times.len());
                 }
+                assert!(crate::codec::whole(&sps, &out));
+                frames.push(crate::mp4::Frame { data: out.into(), key, index: frames.len() as u64 });
                 raw.extend_from_slice(d);
                 times.push((t + enc_time() / 2) / enc_time());
             };
@@ -514,10 +554,16 @@ mod tests {
                 enc.poll(&mut sink).unwrap();
             }
             println!(
-                "'{want}' elsewhere {elsewhere}: {} {:?}, {} frames, keys {keys:?}, {:.1} Mbit/s, call mean {:.2} max {max:.1} ms, over a frame {late}, CPU {used:.0} % of a core with the test, repeat frames {}",
+                "{format:?} '{want}' elsewhere {elsewhere}: {} {:?}, {} frames, keys {keys:?}, {:.1} Mbit/s, call mean {:.2} max {max:.1} ms, over a frame {late}, CPU {used:.0} % of a core with the test, repeat frames {}",
                 enc.name, enc.notes, times.len(), raw.len() as f64 * 8.0 / 4.0 / 1e6, sum / 240.0, crate::h264::StreamInfo::parse(&sps, &pps).is_some()
             );
-            std::fs::write(folder.join(format!("{}-{elsewhere}.h264", if want.is_empty() { "automatic" } else { &want })), &raw).unwrap();
+            let name = format!("{format:?}-{}-{elsewhere}", if want.is_empty() { "automatic" } else { &want });
+            std::fs::write(folder.join(format!("{name}.raw")), &raw).unwrap();
+            println!("  sps {sps:02x?}\n  pps {pps:02x?}\n  vps {vps:02x?}");
+            let file = folder.join(format!("{name}.mp4"));
+            let _ = std::fs::remove_file(&file);
+            let v = crate::mp4::VideoInfo { width: W as u32, height: H as u32, fps: 60, sps: &sps, pps: &pps, pps2: (!vps.is_empty()).then_some(&vps) };
+            crate::mp4::write(&file, &v, &frames, &[]).unwrap();
             assert!(times.iter().copied().eq(0..241), "{times:?}");
             assert_eq!(keys, [0, 120, 240]);
         }
@@ -534,7 +580,7 @@ mod tests {
     fn call_costs() {
         unsafe {
             let (device, ctx) = card();
-            let mut enc = Encoder::new(&device, 1920, 1080, 60, RateControl::PeakVbr(12_200_000, 18_300_000), 120, "").unwrap();
+            let mut enc = Encoder::new(&device, 1920, 1080, 60, RateControl::PeakVbr(12_200_000, 18_300_000), 120, Format::H264, "").unwrap();
             let names = ["wait", "AllocateSample", "texture of the sample", "clear (stands for convert)", "times", "event before", "ProcessInput", "keep sample", "event after", "ProcessOutput", "buffer, lock", "end"];
             let mut sums = [0u64; 12];
             let mut last = 0u64;

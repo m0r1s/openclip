@@ -70,6 +70,8 @@ pub struct Setup {
     pub fps: u32,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
+    /// Only HEVC has it.
+    pub vps: Vec<u8>,
     pub info: Option<StreamInfo>,
     pub audio: Option<Arc<AudioShared>>,
 }
@@ -332,7 +334,7 @@ fn pair(folder: &Path, name: &str) -> io::Result<((File, PathBuf), (File, PathBu
 
 impl Writer {
     fn new(s: Setup) -> io::Result<Writer> {
-        if s.sps.len() < 4 || s.pps.is_empty() {
+        if !crate::codec::ready(&s.sps, &s.pps) {
             return Err(io::Error::new(ErrorKind::InvalidData, "no video data"));
         }
         std::fs::create_dir_all(&s.folder)?;
@@ -350,8 +352,8 @@ impl Writer {
         for x in [t.wYear, t.wMonth, t.wDayOfWeek, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds] {
             v.extend_from_slice(&x.to_le_bytes());
         }
-        let pps2 = s.info.as_ref().map_or(&[][..], |i| &i.pps);
-        for x in [&s.sps[..], &s.pps, pps2] {
+        let pps2 = s.info.as_ref().map_or(&s.vps, |i| &i.pps);
+        for x in [&s.sps, &s.pps, pps2] {
             v.extend_from_slice(&(x.len() as u32).to_le_bytes());
             v.extend_from_slice(x);
         }
@@ -552,7 +554,7 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
         fps: u32_at(8)?, size: (u32_at(12)?, u32_at(16)?), time, sets, video: Track::default(), lengths: vec![], keys: vec![],
         sound: Default::default(), lead: 0, parts: None, game: None, end: head().len() as u64, read: at, unsure: vec![],
     };
-    if !(1..=1000).contains(&f.fps) || f.sets[0].len() < 4 || f.sets[1].is_empty() {
+    if !(1..=1000).contains(&f.fps) || !crate::codec::ready(&f.sets[0], &f.sets[1]) {
         return None;
     }
     let mut before = u32::MAX;
@@ -660,7 +662,7 @@ fn finish(mut f: File, data: &Path, list: &Path, folder: &Path, name: &Naming, c
             return Err(io::Error::new(ErrorKind::InvalidData, "no picture"));
         };
         if check {
-            if let Some(bad) = first_bad(&mut f, &film.unsure)? {
+            if let Some(bad) = first_bad(&mut f, &film.sets[0], &film.unsure)? {
                 limit = bad;
                 shorter = true;
                 check = false;
@@ -708,7 +710,7 @@ fn finish(mut f: File, data: &Path, list: &Path, folder: &Path, name: &Naming, c
 }
 
 /// The first sample that is not on the disk. After a power cut Windows gives zeros in its place.
-fn first_bad(f: &mut File, l: &[(u64, u32, bool)]) -> io::Result<Option<u64>> {
+fn first_bad(f: &mut File, sps: &[u8], l: &[(u64, u32, bool)]) -> io::Result<Option<u64>> {
     let mut b = vec![];
     for (at, size, picture) in l {
         b.resize(*size as usize, 0);
@@ -716,16 +718,8 @@ fn first_bad(f: &mut File, l: &[(u64, u32, bool)]) -> io::Result<Option<u64>> {
         f.read_exact(&mut b)?;
         let good = if *picture {
             // A picture is a row of parts: a length, then the data. The lengths must fit.
-            let mut i = 0;
-            while i + 4 < b.len() {
-                let n = u32::from_be_bytes(b[i..i + 4].try_into().unwrap()) as usize;
-                if n == 0 || b[i + 4] == 0 {
-                    break;
-                }
-                i = i.saturating_add(4 + n);
-            }
             // The file has whole blocks of zeros, so the end tells it for the middle.
-            i == b.len() && b[b.len() - b.len().min(16)..].iter().any(|x| *x != 0) && !b.chunks(4096).any(|c| c.len() == 4096 && c.iter().all(|x| *x == 0))
+            crate::codec::whole(sps, &b) && b[b.len() - b.len().min(16)..].iter().any(|x| *x != 0) && !b.chunks(4096).any(|c| c.len() == 4096 && c.iter().all(|x| *x == 0))
         } else {
             b.iter().any(|x| *x != 0)
         };
@@ -882,12 +876,24 @@ mod tests {
     /// A power cut can come at any moment: all sizes of the two files, and zeros for what was not on the disk yet.
     #[test]
     fn power_cuts() {
-        let dir = std::env::temp_dir().join(format!("openclip-power-{}", std::process::id()));
+        // H.264, HEVC and AV1. A picture of the last one is a row of OBUs, here one with a size of 3 bytes.
+        let av1 = |n: usize| [&[0x32, n as u8 | 128, (n >> 7) as u8 | 128, 0][..], &vec![7; n]].concat();
+        for (i, (sps, pps, picture)) in [
+            (vec![0x67, 0x64, 0, 42, 1], vec![0x68, 1], &picture as &dyn Fn(usize) -> Vec<u8>),
+            (vec![0x42, 1, 1, 0x21, 0x60], vec![0x44, 1], &picture),
+            (vec![0x0a, 2, 0, 0], vec![], &av1),
+        ].into_iter().enumerate() {
+            power_cuts_of(i, sps, pps, picture);
+        }
+    }
+
+    fn power_cuts_of(format: usize, sps: Vec<u8>, pps: Vec<u8>, picture: &dyn Fn(usize) -> Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!("openclip-power-{}-{format}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let shared = Shared::new();
         let name = shared.name.lock().unwrap().clone();
-        let s = Setup { folder: dir.clone(), size: (64, 64), fps: 60, sps: vec![0x67, 0x64, 0, 42, 1], pps: vec![0x68, 1], info: None, audio: None };
+        let s = Setup { folder: dir.clone(), size: (64, 64), fps: 60, sps, pps, vps: vec![], info: None, audio: None };
         let mut w = Writer::new(s).unwrap();
         for part in 0..4 {
             for i in 0..30 {
@@ -958,7 +964,7 @@ mod tests {
     #[ignore]
     fn over_4_gb() {
         let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_OUT").unwrap());
-        let s = Setup { folder: dir, size: (64, 64), fps: 60, sps: vec![0x67, 0x64, 0, 42, 1], pps: vec![0x68, 1], info: None, audio: None };
+        let s = Setup { folder: dir, size: (64, 64), fps: 60, sps: vec![0x67, 0x64, 0, 42, 1], pps: vec![0x68, 1], vps: vec![], info: None, audio: None };
         let mut w = Writer::new(s).unwrap();
         for i in 0..46 {
             w.push(&Frame { data: picture(100_000_000 + i as usize).into(), key: i % 10 == 0, index: i });
@@ -986,7 +992,7 @@ mod tests {
         let shared = Shared::new();
         let sh = AudioShared::new(60, Arc::new(std::sync::atomic::AtomicU32::new(100)));
         let setup = |folder: &Path, sound: bool| Setup {
-            folder: folder.into(), size: (64, 64), fps: 60, sps: vec![0x67, 0x64, 0, 42, 1], pps: vec![0x68, 1], info: None, audio: sound.then(|| sh.clone()),
+            folder: folder.into(), size: (64, 64), fps: 60, sps: vec![0x67, 0x64, 0, 42, 1], pps: vec![0x68, 1], vps: vec![], info: None, audio: sound.then(|| sh.clone()),
         };
         let frame = |i: u64| Frame { data: picture(100 + i as usize % 9).into(), key: i % 60 == 0, index: i };
         let files = |d: &Path, e: &str| std::fs::read_dir(d).map_or(0, |r| r.flatten().filter(|f| f.path().extension().map_or(false, |x| x == e)).count());
@@ -1120,7 +1126,7 @@ mod tests {
         let sh = AudioShared::new(600, Arc::new(std::sync::atomic::AtomicU32::new(100)));
         let info = StreamInfo::parse(&sets[0], &sets[1]);
         assert!(info.is_some());
-        let s = Setup { folder: out.clone(), size: (size(0), size(1)), fps, sps: sets[0].clone(), pps: sets[1].clone(), info, audio: Some(sh.clone()) };
+        let s = Setup { folder: out.clone(), size: (size(0), size(1)), fps, sps: sets[0].clone(), pps: sets[1].clone(), vps: vec![], info, audio: Some(sh.clone()) };
         let frame = |f: &(Vec<u8>, bool, u64), plus: u64| Frame { data: f.0[..].into(), key: f.1, index: f.2 + plus };
         let half = video.iter().position(|f| f.1 && f.2 > video.len() as u64 / 3).unwrap_or(video.len() / 2);
         let push = |a: usize, b: usize| (a..b).for_each(|i| sh.rings.lock().unwrap().iter_mut().for_each(|r| r.push(Arc::from(&sound[i % sound.len()][..]))));

@@ -163,6 +163,8 @@ pub struct Settings {
     pub bitrate: u32,
     /// The name of the video encoder. Empty = automatic. See `encoder::names`.
     pub encoder: String,
+    /// The video format of the clips: a number in `codec::ALL`.
+    pub format: u32,
     /// Windows virtual key code. 0x77 is F8.
     pub hotkey_vk: u32,
     /// 1 = Alt, 2 = Ctrl, 4 = Shift, 8 = Win. Add the numbers.
@@ -232,6 +234,7 @@ impl Default for Settings {
             height: 0,
             bitrate: good_rate(0, 60, 70),
             encoder: String::new(),
+            format: 0,
             hotkey_vk: 0x77,
             hotkey_mods: 0,
             more: vec![],
@@ -355,6 +358,7 @@ impl Settings {
                 ("quality", Some(n)) => quality = n,
                 ("bitrate", Some(n)) => rate = Some(n),
                 ("encoder", _) => s.encoder = v.into(),
+                ("format", Some(n)) => s.format = n.min(2),
                 ("hotkey_vk", Some(n)) => s.hotkey_vk = n,
                 ("hotkey_mods", Some(n)) => s.hotkey_mods = n,
                 ("key", _) => {
@@ -419,12 +423,13 @@ impl Settings {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let text = format!(
-            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nbitrate={}\r\nencoder={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\nonly_game={}\r\nwhile_game={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
+            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nbitrate={}\r\nencoder={}\r\nformat={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\nonly_game={}\r\nwhile_game={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
             self.clip_seconds,
             self.fps,
             self.height,
             self.bitrate,
             self.encoder,
+            self.format,
             self.hotkey_vk,
             self.hotkey_mods,
             self.more.iter().map(|k| format!("key={},{},{}\r\n", k.seconds, k.vk, k.mods)).collect::<String>(),
@@ -469,7 +474,7 @@ impl Settings {
     /// Does the recorder need a new start for these settings?
     pub fn restarts(&self, new: &Settings) -> bool {
         // The buffer depends only on the longest clip.
-        let part = |s: &Settings| (s.fps, s.height, s.bitrate, s.desktop_audio, s.mic, s.disk, s.only_game, s.unread, s.longest());
+        let part = |s: &Settings| (s.fps, s.height, (s.bitrate, s.format), s.desktop_audio, s.mic, s.disk, s.only_game, s.unread, s.longest());
         let names = |s: &Settings| [s.folder.clone().into(), s.sound_device.clone().into(), s.mic_device.clone().into(), s.encoder.clone().into()] as [std::ffi::OsString; 4];
         part(self) != part(new) || names(self) != names(new)
     }
@@ -557,7 +562,8 @@ mod tests {
             assert!(new != old, "the test changes nothing");
             old.restarts(&new)
         };
-        let yes: [&dyn Fn(&mut Settings); 12] = [
+        let yes: [&dyn Fn(&mut Settings); 13] = [
+            &|s| s.format = 2,
             &|s| s.fps = 30,
             &|s| s.height = 720,
             &|s| s.bitrate = 50,

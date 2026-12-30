@@ -63,6 +63,8 @@ If your friend was too loud, turn them down afterwards. OpenClip can record the 
 
 For more than a clip, press <kbd>Ctrl</kbd> + <kbd>F8</kbd> or click "Record", and do the same to stop. The replay goes on, so you can still save clips in the middle. The recording goes straight to the disk. If the PC crashes or loses power, OpenClip saves the recording at the next start. Only the last seconds can be missing.
 
+Clips are H.264, which plays everywhere. If your graphics card can do it, you can choose HEVC or AV1 in the settings: a better picture with the same bitrate. Windows itself needs an extension from the Microsoft Store to play them, and the settings tell you if it is missing.
+
 ### Player
 
 <img src="docs/readme/viewer.webp" alt="A Minecraft clip in the player">

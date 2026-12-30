@@ -306,6 +306,9 @@ enum Act {
     /// The menu with the video encoders. Then the choice: the name, empty = automatic.
     EncoderMenu,
     Encoder(String),
+    /// The video format: a number in `codec::ALL`. And the page of the Store with its player.
+    Format(u32),
+    Extension,
     /// The replay: 0 = in RAM, 1 = on the disk.
     Disk(u32),
     Popup,
@@ -480,8 +483,8 @@ enum Done {
     Cut(PathBuf, Option<PathBuf>, bool),
     /// The sound devices: desktop sound, microphones.
     Devices([Vec<(String, String)>; 2]),
-    /// The names of the video encoders.
-    Encoders(Vec<String>),
+    /// For each format: the names of the video encoders, and if Windows can play it.
+    Encoders([(Vec<String>, bool); 3]),
     /// What is known about a new version.
     Update(update::State),
     /// The new version is in place, or it is not.
@@ -648,7 +651,7 @@ struct Ui {
     devices: Option<[Vec<(String, String)>; 2]>,
     /// The places of the two buttons with the devices.
     device_at: [R; 2],
-    encoders: Option<Vec<String>>,
+    encoders: Option<[(Vec<String>, bool); 3]>,
     encoder_at: R,
     /// The open programs when the menu for a missing game opened, and the place of its button.
     programs: Vec<(String, String)>,
@@ -2366,7 +2369,7 @@ impl Ui {
             }
             Menu::Encoders => {
                 let mut v = vec![item("Automatic", "", Act::Encoder(String::new()), self.s.encoder.is_empty())];
-                v.extend(self.encoders.iter().flatten().take(8).map(|n| item(&encoder_name(n), "", Act::Encoder(n.clone()), *n == self.s.encoder)));
+                v.extend(self.encoders.iter().flat_map(|l| &l[self.s.format as usize].0).take(8).map(|n| item(&encoder_name(n), "", Act::Encoder(n.clone()), *n == self.s.encoder)));
                 (DEVICE_W, v)
             }
             Menu::Games => {
@@ -3580,7 +3583,7 @@ impl Ui {
         let want = &self.s.encoder;
         let name = match &self.encoders {
             _ if want.is_empty() => "Automatic".to_string(),
-            Some(l) if !l.contains(want) => "Not on this PC, so automatic".into(),
+            Some(l) if !l[self.s.format as usize].0.contains(want) => "Not on this PC, so automatic".into(),
             _ => encoder_name(want),
         };
         self.menu_button(c, b, &name, &Act::EncoderMenu);
@@ -3739,11 +3742,14 @@ impl Ui {
         let sound = self.mo.on("devsound", s.desktop_audio, 36.0);
         let mic = self.mo.on("devmic", s.mic, 36.0);
         let spot = self.mo.on("popupspot", s.popup, 36.0);
+        // Windows has no player for the chosen format.
+        let lacks = self.encoders.as_ref().is_some_and(|l| !l[s.format as usize].1);
+        let lack = self.mo.on("extension", lacks, 36.0);
         let groups: [(usize, &str, &[(&'static str, &str)]); 9] = [
             (0, "Clip lengths", &[(icons::KEYBOARD, "Keys")]),
             (0, "Recording", &[(icons::KEYBOARD, "Start and stop")]),
             (0, "Screen", &[("", "Screens"), (icons::SPARKLES, "Automatic"), (icons::DEVICE_GAMEPAD_2, "Only the game"), (icons::PLAYER_RECORD, "Only while a game runs")]),
-            (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Bitrate"), (icons::SETTINGS, "Encoder"), (icons::STACK_2, "Replay")]),
+            (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Bitrate"), (icons::FILE, "Format"), (icons::ALERT_TRIANGLE, "Extension"), (icons::SETTINGS, "Encoder"), (icons::STACK_2, "Replay")]),
             (0, "After a save", &[(icons::BELL, "Popup"), (icons::LAYOUT_SIDEBAR, "Popup position"), (icons::MUSIC, "Sound")]),
             (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::HEADSET, "Sound device"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
             (1, "Clips", &[(icons::TAG, "Clip names"), (icons::CURSOR_TEXT, "Text"), (icons::CALENDAR, "Date"), (icons::EYE, "Example"), (icons::FOLDER, "Folder"), (icons::DEVICE_GAMEPAD_2, "A folder for each game"), (icons::BRAND_DISCORD, "Discord limit"), (icons::CHART_BAR, "Used space"), (icons::DATABASE, "Storage limit")]),
@@ -3761,6 +3767,7 @@ impl Ui {
                 "Sound device" => ROW * sound,
                 "Microphone device" => ROW * mic,
                 "Popup position" => ROW * spot,
+                "Extension" => ROW * lack,
                 _ => ROW,
             };
             let b = r(x, y, w, g.iter().map(|q| size(q.1)).sum());
@@ -3817,6 +3824,7 @@ impl Ui {
                     "Sound device" => Some((sound, s.desktop_audio)),
                     "Microphone device" => Some((mic, s.mic)),
                     "Popup position" => Some((spot, s.popup)),
+                    "Extension" => Some((lack, lacks)),
                     _ => None,
                 };
                 if let Some((k, on)) = part {
@@ -3825,11 +3833,19 @@ impl Ui {
                         c.group(k * k, -14.0 * (1.0 - k), 1.0, r(x, ry, w, ROW), || {
                             c.fill(r(x + 16.0, ry, w - 32.0, 1.0), 0.0, wa(0.09));
                             c.icon_text(ic, r(x + 18.0, ry, 32.0, ROW), 13.5, false, TEXT);
-                            c.text(name.split(' ').last().map_or("", |l| if l == "device" { "Device" } else { "Position" }), r(x + 46.0, ry - 0.5, 90.0, ROW), 13.5, false, Al::L, TEXT);
+                            let text = match *name {
+                                "Popup position" => "Position",
+                                "Extension" => "Windows needs an extension to play it",
+                                _ => "Device",
+                            };
+                            c.text(text, r(x + 46.0, ry - 0.5, w - 46.0, ROW), 13.5, false, Al::L, TEXT);
                             let (right, cy) = (x + w - 12.0, ry + 10.0);
                             if *name == "Popup position" {
                                 let l: Vec<(u32, &str)> = settings::CORNERS.iter().enumerate().map(|(i, t)| (i as u32, *t)).collect();
                                 self.seg_in(c, right, cy, &l, s.corner, &Act::Corner, w - 140.0);
+                            } else if *name == "Extension" {
+                                let bw = c.g.text_width("Get it", 13.0, true) + 28.0;
+                                self.button(c, r(right - bw, cy, bw, 32.0), None, "Get it", Act::Extension, false);
                             } else {
                                 self.device_button(c, r(right - DEVICE_W, cy, DEVICE_W, 32.0), *name == "Microphone device");
                             }
@@ -3927,6 +3943,12 @@ impl Ui {
                         c.text(&format!("{} Mbit/s", s.bitrate), r(right - 84.0, ry - 0.5, 80.0, ROW), 13.0, true, Al::R, TEXT);
                         let ms = if self.is_down(&Act::Bitrate) { 0.0 } else { 60.0 };
                         self.slider(c, r(right - 310.0, ry + ROW / 2.0 - 2.0, 216.0, 4.0), settings::stop_place(&settings::RATES, s.bitrate), 9.0, Act::Bitrate, ms);
+                    }
+                    "Format" => {
+                        // Only the formats that this PC can make.
+                        let can = |i: usize| i == 0 || i as u32 == s.format || self.encoders.as_ref().map_or(true, |l| !l[i].0.is_empty());
+                        let l: Vec<(u32, &str)> = crate::codec::ALL.iter().enumerate().filter(|f| can(f.0)).map(|(i, f)| (i as u32, f.1)).collect();
+                        self.seg(c, right, cy, &l, s.format, &Act::Format)
                     }
                     "Encoder" => self.encoder_button(c, r(right - DEVICE_W, cy, DEVICE_W, 32.0)),
                     "Desktop sound" => self.switch(c, right, cy, s.desktop_audio, Act::Desktop),
@@ -5353,6 +5375,13 @@ impl Ui {
                 self.menu = Some((b.right() - DEVICE_W, b.bottom() + 4.0, Menu::Encoders));
             }
             Act::Encoder(name) => n.encoder = name,
+            // Each format has its own encoders.
+            Act::Format(v) if v != n.format => (n.format, n.encoder) = (v, String::new()),
+            Act::Format(_) => {}
+            Act::Extension => {
+                let t = wide(&format!("ms-windows-store://search/?query={}%20Video%20Extension", crate::codec::Format::of(n.format).name()));
+                ShellExecuteW(self.hwnd, w!("open"), PCWSTR(t.as_ptr()), None, None, SW_SHOWNORMAL);
+            }
             Act::Device(true, id) => n.mic_device = id,
             Act::Device(false, id) => n.sound_device = id,
             Act::Disk(v) => n.disk = v == 1,
@@ -6190,7 +6219,8 @@ unsafe fn create() -> Option<HWND> {
 fn samples(ui: &mut Ui) {
     ui.screens = [(1, 0, "XG27AQ"), (2, -1920, "DELL P2419H"), (3, 2560, "")].iter().map(|(n, x, m)| screens::Screen { name: format!("\\\\.\\DISPLAY{n}"), id: n.to_string(), model: m.to_string(), at: (*x, if *n == 1 { 0 } else { 200 }, if *n == 1 { 2560 } else { 1920 }, if *n == 1 { 1440 } else { 1080 }), hz: 60 }).collect();
     ui.devices = Some([vec![("a".into(), "Speakers (USB Audio)".into()), ("b".into(), "Headphones (Wireless Headset with a long name)".into())], vec![("m".into(), "Microphone (USB Audio)".into())]]);
-    ui.encoders = Some(["NVIDIA H.264 Encoder MFT", "Intel\u{ae} Quick Sync Video H.264 Encoder MFT", crate::encoder::PROCESSOR].map(String::from).to_vec());
+    let l = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    ui.encoders = Some([(l(&["NVIDIA H.264 Encoder MFT", "Intel\u{ae} Quick Sync Video H.264 Encoder MFT", crate::encoder::PROCESSOR]), true), (l(&["NVIDIA HEVC Encoder MFT"]), false), (l(&["NVIDIA AV1 Encoder MFT"]), true)]);
 }
 
 /// Draw each view to a PNG file with the same code as the window. No window opens.
@@ -6371,6 +6401,9 @@ fn shots(out: &Path, clips: &Path) {
         ui.menu = None;
         snap(&mut ui, "09-settings-encoder-gone.png", MIN.0, 1340.0);
         ui.s.encoder = String::new();
+        ui.s.format = 1;
+        snap(&mut ui, "09-settings-format.png", w, 1100.0);
+        ui.s.format = 0;
         ui.s.bitrate = 12;
         (ui.menu, ui.menu_was) = (None, None);
         let sample = "screen=\\\\.\\DISPLAY1\nsrc_w=2560\nsrc_h=1440\nhz=144\nw=2560\nh=1440\nfps=60\nencoder=NVIDIA H.264 Encoder MFT\nconversion=Own shader\nlimit=24000000\nms=95000\nframes=5700\nlate=2\nimages=5600\nencoded=5600\nbytes=250000000\nring=85000000\nram=85000000\ndisk=0\nlost=1\nsound=1900000\ntracks=2\nsound_device=b\nmic_device=m\nopens=2\njumps=0\nsaved_ms=85\nsaved_bytes=62000000\nprivate=150000000\nworking=120000000\ncpu_ms=5000\nfails=0";
@@ -7927,7 +7960,13 @@ mod tests {
                 }
             }
             // The video encoders: each one, then automatic.
-            let found = ui.encoders.clone().expect("encoders");
+            let all = ui.encoders.clone().expect("encoders");
+            for i in (0..3).filter(|i| *i > 0 && !all[*i].0.is_empty()).chain([0]) {
+                click(h, |a| *a == Act::Format(i as u32));
+                assert_eq!(Settings::load().format, i as u32);
+                settle();
+            }
+            let found = all[0].0.clone();
             assert!(found.iter().any(|n| n == crate::encoder::PROCESSOR), "{found:?}");
             for n in found.into_iter().chain([String::new()]) {
                 settle();
