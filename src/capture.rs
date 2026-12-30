@@ -347,6 +347,15 @@ pub struct Capture {
     cursor: (isize, (i32, i32)),
 }
 
+/// The device of a start that failed because there was no screen, its screen, and how often it failed.
+static SPARE: std::sync::Mutex<Option<(ID3D11Device, String, u32)>> = std::sync::Mutex::new(None);
+
+/// False after a reset of the graphics driver, and when a card or a screen is new or gone.
+unsafe fn still_good(d: &ID3D11Device) -> bool {
+    let list = || d.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent::<IDXGIFactory1>();
+    d.GetDeviceRemovedReason().is_ok() && list().is_ok_and(|f| f.IsCurrent().as_bool())
+}
+
 /// After a fault of the mirror, record the screen for this many seconds. Each more fault makes it four times longer.
 const NO_MIRROR: u64 = 30;
 
@@ -359,27 +368,35 @@ impl Capture {
     /// `target` is the name of the screen, see there.
     pub fn new(fps: u32, height: u32, use_shader: bool, target: &str) -> Result<Self> {
         unsafe {
-            let mut device = None;
-            let mut context = None;
-            // The first graphics card has the main screen. Only another card must be named.
-            let card = find(target).filter(|f| f.0 > 0).map(|f| f.1);
-            D3D11CreateDevice(
-                card.as_ref(),
-                if card.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
-                HMODULE::default(),
-                // No extra worker threads in Direct3D: OpenClip draws nothing, so they are idle.
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT
-                    | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
-                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
+            // A new device makes the graphics card run at its highest clock for 3 seconds. The recorder tries again every
+            // 2 seconds while there is no screen, so it takes the same device again.
+            let (mut device, mut tries) = (None, 0);
+            if let Some((d, of, n)) = SPARE.lock().unwrap().take() {
+                if of == target && n < 150 && still_good(&d) {
+                    (device, tries) = (Some(d), n);
+                }
+            }
+            if device.is_none() {
+                // The first graphics card has the main screen. Only another card must be named.
+                let card = find(target).filter(|f| f.0 > 0).map(|f| f.1);
+                D3D11CreateDevice(
+                    card.as_ref(),
+                    if card.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
+                    HMODULE::default(),
+                    // No extra worker threads in Direct3D: OpenClip draws nothing, so they are idle.
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                        | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                        | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                )?;
+            }
             let device = device.unwrap();
         crate::stamp("Direct3D device made");
-            let context = context.unwrap();
+            let context = device.GetImmediateContext()?;
             // The encoder uses the device from its own threads.
             let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(TRUE);
             let vdev: ID3D11VideoDevice = device.cast()?;
@@ -446,7 +463,12 @@ impl Capture {
                 told: (0, (0, 0)),
                 cursor: (0, (0, 0)),
             };
-            c.open()?;
+            if let Err(e) = c.open() {
+                if !c.elsewhere {
+                    *SPARE.lock().unwrap() = Some((c.device.clone(), target.into(), tries + 1));
+                }
+                return Err(e);
+            }
         crate::stamp("screen duplication open");
             // The output size stays the same for the life of the encoder.
             (c.out_w, c.out_h) = out_size(c.src_w, c.src_h, height);
@@ -1846,6 +1868,40 @@ mod shape_tests {
         // A part of it is at the same place as its pixels: here the "3" in the right upper corner.
         for (turn, want) in [(0, [2, 0, 3, 1]), (1, [0, 0, 1, 1]), (2, [0, 1, 1, 2]), (3, [1, 2, 2, 3])] {
             assert_eq!(part_to_panel([2, 0, 3, 1], 3, 2, turn), want);
+        }
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::*;
+
+    /// On an own desktop that is never shown, Windows refuses the screen, as on the lock screen. All tries must use one
+    /// device, and it must work when the screen is back. No picture of the screen is taken.
+    #[test]
+    #[ignore]
+    fn no_screen_keeps_the_device() {
+        use windows::Win32::System::StationsAndDesktops::*;
+        unsafe {
+            let own = CreateDesktopW(windows::core::w!("openclip_test_spare"), None, None, DESKTOP_CONTROL_FLAGS(0), 0x1ff, None).unwrap();
+            let id = own.0 as isize;
+            let first = std::thread::spawn(move || {
+                SetThreadDesktop(HDESK(id as *mut _)).unwrap();
+                let mut first = None;
+                for n in 1..=100 {
+                    assert!(Capture::new(60, 0, true, "").is_err(), "this desktop has a screen");
+                    let spare = SPARE.lock().unwrap();
+                    let (d, _, tries) = spare.as_ref().unwrap();
+                    assert_eq!(tries, &n);
+                    assert_eq!(*first.get_or_insert(d.as_raw() as isize), d.as_raw() as isize);
+                }
+                first.unwrap()
+            });
+            let first = first.join().unwrap();
+            let _ = CloseDesktop(own);
+            let c = Capture::new(60, 0, true, "").unwrap();
+            assert_eq!(c.device.as_raw() as isize, first);
+            assert!(SPARE.lock().unwrap().is_none());
         }
     }
 }
