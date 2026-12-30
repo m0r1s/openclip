@@ -189,25 +189,34 @@ impl Mirror {
     }
 
     /// The newest picture, if there is a new one. It stays valid until the next one.
-    pub unsafe fn take(&mut self) -> Option<ID3D11Texture2D> {
+    /// During `check`, the last picture is still valid too.
+    pub unsafe fn take(&mut self, check: impl FnOnce(&ID3D11Texture2D)) -> Option<ID3D11Texture2D> {
         self.live();
         let old = self.since.elapsed() < SETTLE;
         let tape = self.tape.as_mut()?;
         let mut got = std::mem::take(&mut self.early);
-        // Two is all that there can be.
+        let mut last = None;
+        // Two is all that there can be. Hold the old one until after the comparison.
         for _ in 0..2 {
             let Ok(f) = tape.pool.TryGetNextFrame() else { break };
             got = true;
-            if let Some(last) = tape.frame.replace(f) {
-                let _ = last.Close();
+            last = tape.frame.replace(f);
+            if last.is_some() {
+                break;
             }
         }
-        if old {
-            self.early = got;
-            return None;
+        self.early = old && got;
+        let new = tape.frame.as_ref().filter(|_| got && !old).and_then(|f| f.Surface().ok()?.cast::<IDirect3DDxgiInterfaceAccess>().ok()?.GetInterface().ok());
+        if got && !old && new.is_none() {
+            // Could not read it. Keep the last good picture for the next comparison.
+            std::mem::swap(&mut last, &mut tape.frame);
         }
-        let f = tape.frame.as_ref().filter(|_| got)?;
-        let new = f.Surface().and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>()).and_then(|s| s.GetInterface()).ok();
+        if let Some(last) = last {
+            if let Some(t) = &new {
+                check(t);
+            }
+            let _ = last.Close();
+        }
         self.works |= new.is_some();
         new
     }
@@ -343,7 +352,7 @@ mod tests {
             for i in 0..60 {
                 let size = [(800, 600), (1920, 1080), (333, 777), (3840, 2160)][i % 4];
                 m.aim(game.0 .0 as isize, size).unwrap();
-                while m.take().is_none() && m.since.elapsed().as_millis() < 2000 {
+                while m.take(|_| {}).is_none() && m.since.elapsed().as_millis() < 2000 {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 if i % 12 == 11 { used.push(memory()); }

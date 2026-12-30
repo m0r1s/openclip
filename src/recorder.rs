@@ -626,7 +626,8 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         }
         let changed;
         let t0;
-        let slept = fill.is_some() && idle_passes >= IDLE_PASSES && enc.idle();
+        // A mirror with repeated pictures still needs the frame clock, or we compare at screen speed.
+        let slept = fill.is_some() && idle_passes >= IDLE_PASSES && !cap.repeat && enc.idle();
         if slept {
             // Sleep until the screen changes. When a keyframe of the still screen is due, wake for it.
             let mut wait_ms = IDLE_WAIT_MS;
@@ -701,6 +702,9 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         if changed {
             new_images += 1;
             idle_passes = 0;
+            if cfg.only_game {
+                cap.small = if scratch.len() <= 128 { cap.small.saturating_add(1) } else { 0 };
+            }
         } else {
             idle_passes = idle_passes.saturating_add(1);
         }
@@ -761,10 +765,12 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                 mark(4);
                 // After a sleep without a result, the frame number n is still free.
                 produced = !slept;
+                if (slept || cap.repeat) && enc.idle() {
+                    if let Some(x) = film {
+                        x.still(n + produced as u64);
+                    }
+                }
             }
-        }
-        if let (true, false, Some(x)) = (slept, produced, &mut film) {
-            x.still(n);
         }
         let dt = qpc() - t0;
         work_sum += dt;

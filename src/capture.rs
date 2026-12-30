@@ -7,7 +7,7 @@ use crate::mirror::{self, Mirror};
 use crate::only::{both, place_of, Area, Eye, Hidden, View, CALM};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::{HMODULE, RECT, TRUE};
+use windows::Win32::Foundation::{HMODULE, RECT, S_FALSE, S_OK, TRUE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -58,6 +58,7 @@ struct Shader {
     inputs: Vec<(usize, ID3D11ShaderResourceView)>,
     outputs: Vec<(usize, [ID3D11RenderTargetView; 2])>,
     pointer: Option<ID3D11ShaderResourceView>,
+    difference: Option<(ID3D11PixelShader, ID3D11Query)>,
 }
 
 impl Shader {
@@ -94,6 +95,7 @@ impl Shader {
             d.CreateRasterizerState(&desc, Some(&mut v)).map(|_| v.unwrap())?
         };
         Ok(Shader {
+            difference: None,
             inside,
             vs: [vs(include_bytes!("shaders/full.cso"))?, vs(include_bytes!("shaders/area.cso"))?],
             ps: [
@@ -107,6 +109,55 @@ impl Shader {
             outputs: Vec::new(),
             pointer: None,
         })
+    }
+
+    unsafe fn input(&mut self, d: &ID3D11Device, t: &ID3D11Texture2D) -> Result<ID3D11ShaderResourceView> {
+        cached(&mut self.inputs, 8, t, || {
+            let mut v = None;
+            d.CreateShaderResourceView(t, None, Some(&mut v)).map(|_| v.unwrap())
+        })
+    }
+
+    // The encoder uses the same context, so set everything each time.
+    unsafe fn start(ctx: &ID3D11DeviceContext) {
+        ctx.IASetInputLayout(None);
+        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ctx.RSSetState(None);
+        ctx.OMSetBlendState(None, None, u32::MAX);
+        ctx.OMSetDepthStencilState(None, 0);
+    }
+
+    /// Count the pixels that differ. There is no output picture and no copy to the CPU.
+    unsafe fn same(&mut self, d: &ID3D11Device, ctx: &ID3D11DeviceContext, a: &ID3D11Texture2D, b: &ID3D11Texture2D, size: (i32, i32), fps: u32) -> Result<bool> {
+        if self.difference.is_none() {
+            let (mut ps, mut q) = (None, None);
+            d.CreatePixelShader(include_bytes!("shaders/different.cso"), None, Some(&mut ps))?;
+            d.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_OCCLUSION, MiscFlags: 0 }, Some(&mut q))?;
+            self.difference = Some((ps.unwrap(), q.unwrap()));
+        }
+        let inputs = [Some(self.input(d, a)?), Some(self.input(d, b)?)];
+        let (ps, q) = self.difference.as_ref().unwrap();
+        Shader::start(ctx);
+        ctx.OMSetRenderTargets(None, None);
+        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: size.0 as f32, Height: size.1 as f32, MaxDepth: 1.0, ..Default::default() }]));
+        ctx.VSSetShader(&self.vs[0], None);
+        ctx.PSSetShader(ps, None);
+        ctx.PSSetShaderResources(0, Some(&inputs));
+        ctx.Begin(q);
+        ctx.Draw(3, 0);
+        ctx.End(q);
+        ctx.PSSetShaderResources(0, Some(&[None, None]));
+        ctx.Flush();
+        // Never skip a picture on a late answer. GetData in the crate treats S_FALSE as success.
+        let start = Instant::now();
+        let mut pixels = u64::MAX;
+        loop {
+            std::thread::sleep(Duration::from_micros(500));
+            let code = (ctx.vtable().GetData)(ctx.as_raw(), q.as_raw(), &mut pixels as *mut _ as _, 8, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32);
+            if code != S_FALSE || start.elapsed().as_micros() > 333_333 / fps as u128 {
+                return Ok(code == S_OK && pixels == 0);
+            }
+        }
     }
 }
 
@@ -276,6 +327,9 @@ pub struct Capture {
     pub hidden: Option<Hidden>,
     /// The picture of the game window alone (see mirror.rs). When that does not work, the screen is recorded and cut.
     mirror: Option<Mirror>,
+    /// Small encoded pictures in a row, and whether the last picture was an exact repeat.
+    pub small: u32,
+    pub repeat: bool,
     /// The pictures come from there now, and the screen duplication is closed.
     mirrored: bool,
     /// Only the screen until this time.
@@ -381,6 +435,8 @@ impl Capture {
                 view: None,
                 hidden: None,
                 mirror: None,
+                small: 0,
+                repeat: false,
                 mirrored: false,
                 screen_until: None,
                 faults: 0,
@@ -745,6 +801,7 @@ impl Capture {
 
     /// The newest picture of the game window alone. None: record the screen.
     unsafe fn grab_mirror(&mut self, game: isize, wait_ms: u32) -> Option<bool> {
+        self.repeat = false;
         let now = Instant::now();
         if self.exclusive.1.map_or(true, |t| now - t > Duration::from_millis(500)) {
             self.exclusive = (game != 0 && mirror::exclusive(game), Some(now));
@@ -822,10 +879,22 @@ impl Capture {
         }
         // The size of the pictures. For a moment it can be another one than the size of the game.
         let size = m.size;
-        let mut new = m.take();
+        // Windows also gives pictures while the game stands still. Only try the comparison
+        // after half a second of small frames. Their size alone never decides to skip one.
+        let mut check = |t: &ID3D11Texture2D| {
+            if self.direct && self.hidden.is_none() && self.small >= self.fps / 2 {
+                if let (Some(sh), Some(last)) = (&mut self.shader, &self.desk) {
+                    self.repeat = sh.same(&self.device, &self.context, last, t, size, self.fps).unwrap_or(false);
+                }
+                if !self.repeat {
+                    self.small = 0;
+                }
+            }
+        };
+        let mut new = m.take(&mut check);
         while new.is_none() && now.elapsed().as_millis() < wait_ms as u128 {
             std::thread::sleep(Duration::from_millis(4));
-            new = m.take();
+            new = m.take(&mut check);
         }
         if !m.works {
             if m.since.elapsed() > Duration::from_secs(4) {
@@ -833,7 +902,7 @@ impl Capture {
             }
             return Some(false);
         }
-        let mut changed = new.is_some();
+        let mut changed = new.is_some() && !self.repeat;
         if let Some(t) = new {
             if self.hidden == Some(Hidden::Moves) {
                 self.faults = 0;
@@ -860,8 +929,9 @@ impl Capture {
             self.told = (game, size);
             crate::log::note(format!("Records the window of the game alone, {} x {}", size.0, size.1));
         }
-        if self.hidden.is_none() && self.max_streams >= 2 {
-            changed |= self.look_at_pointer(game, place);
+        if self.hidden.is_none() && self.max_streams >= 2 && self.look_at_pointer(game, place) {
+            self.small = 0;
+            changed = true;
         }
         Some(changed)
     }
@@ -1091,10 +1161,7 @@ impl Capture {
         let covers = self.view.as_ref().map_or(&[][..], |v| &v.covers);
         let (dev, ctx) = (&self.device, &self.context);
         let sh = self.shader.as_mut().unwrap();
-        let input = cached(&mut sh.inputs, 8, &source, || {
-            let mut v = None;
-            dev.CreateShaderResourceView(&source, None, Some(&mut v)).map(|_| v.unwrap())
-        })?;
+        let input = sh.input(dev, &source)?;
         let planes = cached(&mut sh.outputs, 16, target, || {
             // The format of the view chooses the plane: one byte = brightness, two bytes = colour.
             let plane = |format| {
@@ -1109,12 +1176,7 @@ impl Capture {
         let on_screen = self.cur_x < self.src_w as i32 && self.cur_y < self.src_h as i32 && self.cur_x + self.cur_w > 0 && self.cur_y + self.cur_h > 0;
         let pointer = sh.pointer.clone().filter(|_| self.cur_visible && on_screen);
 
-        // The encoder uses the same context, so set everything each time.
-        ctx.IASetInputLayout(None);
-        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-        ctx.RSSetState(None);
-        ctx.OMSetBlendState(None, None, u32::MAX);
-        ctx.OMSetDepthStencilState(None, 0);
+        Shader::start(ctx);
         ctx.PSSetSamplers(0, Some(&sh.samplers));
         ctx.PSSetShaderResources(0, Some(&[Some(input.clone()), pointer.clone()]));
         for (i, plane) in planes.iter().enumerate() {
@@ -1406,6 +1468,31 @@ mod tests {
         let v = (rows(0, d.Height as usize), rows(d.Height as usize, d.Height as usize / 2));
         c.context.Unmap(&t, 0);
         v
+    }
+
+    /// One bit at the edge of the game is enough for a new picture.
+    #[test]
+    #[ignore]
+    fn one_pixel_changes() {
+        unsafe {
+            let (mut d, mut ctx) = (None, None);
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d), None, Some(&mut ctx)).unwrap();
+            let (d, ctx) = (d.unwrap(), ctx.unwrap());
+            let mut sh = Shader::new(&d).unwrap();
+            let a = texture(&d, 41, 23, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+            let b = texture(&d, 41, 23, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+            let mut picture = [[128u8; 4]; 41 * 23];
+            ctx.UpdateSubresource(&a, 0, None, picture.as_ptr() as _, 41 * 4, 0);
+            let mut same = || sh.same(&d, &ctx, &a, &b, (41, 23), 10).unwrap();
+            for pixel in [0, 40, 41 * 11 + 20, 41 * 22, 41 * 23 - 1] {
+                for channel in 0..4 {
+                    picture[pixel][channel] ^= 1;
+                    ctx.UpdateSubresource(&b, 0, None, picture.as_ptr() as _, 41 * 4, 0);
+                    assert_eq!(same(), channel == 3);
+                    picture[pixel][channel] ^= 1;
+                }
+            }
+        }
     }
 
     /// The shader makes the same picture as an exact calculation, also with a half see-through pointer,

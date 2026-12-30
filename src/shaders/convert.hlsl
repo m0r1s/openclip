@@ -82,3 +82,9 @@ float y_full(V v) : SV_Target { return bright(screen(v.uv)); }
 float2 uv_full(V v) : SV_Target { return colour(screen(v.uv)); }
 float y_area(V v) : SV_Target { return bright(with_pointer(v)); }
 float2 uv_area(V v) : SV_Target { return colour(with_pointer(v)); }
+
+// Two pictures of the mirror. Only different pixels count. Alpha is not in the video.
+void different(float4 position : SV_Position) {
+    int3 p = int3(position.xy, 0);
+    if (all(desk.Load(p).rgb == pointer_tex.Load(p).rgb)) discard;
+}
