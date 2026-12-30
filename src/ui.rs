@@ -1450,6 +1450,10 @@ impl Ui {
         }
         // A clip can only be as long as the time since the start.
         let filled = self.fill_now().filter(|_| matches!(what, Pill::Save | Pill::Key));
+        // A hotkey in a game must not redraw the whole window for half a second
+        // when the check mark comes and again when it goes.
+        let still = self.mo.still;
+        self.mo.still |= !self.hwnd.is_invalid() && GetForegroundWindow() != self.hwnd;
         let part = filled.map_or(1.0, |f| f as f32 / 1000.0 / self.s.clip_seconds.max(1) as f32);
         // After the start it follows the time directly. A spring behind a moving target never rests, and the window would paint all the time.
         let ms = if filled.is_none() { 34.0 } else if self.pill_at.elapsed().as_secs_f32() < 0.5 { 60.0 } else { 0.0 };
@@ -1502,6 +1506,7 @@ impl Ui {
         if self.pill_at.elapsed().as_secs_f32() < 0.5 && !self.mo.still {
             self.mo.busy = true;
         }
+        self.mo.still = still;
 
         // The hotkey does not work: the text beside the button leads to the setting.
         let on = what == Pill::Key;
@@ -6974,6 +6979,12 @@ mod tests {
             assert!(checks >= 3 && pictures.len() >= 5, "{checks} checks, {} pictures", pictures.len());
             assert!(seen.last().unwrap().1.is_none() && !seen.last().unwrap().2);
             assert!((ui.pill_edge.0 - ui.pill_at_x.0 - ui.pill_at_x.1).abs() < 0.5, "not white at the end");
+            // A save in the background changes the button in one picture.
+            for event in [2, 1] {
+                ui.recorder_event(event);
+                ui.paint();
+                assert!(!ui.mo.busy);
+            }
             let _ = DestroyWindow(h);
         }
     }
