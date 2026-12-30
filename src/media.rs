@@ -121,8 +121,7 @@ unsafe fn frames(path: &Path, n: usize, width: u32) -> Result<Vec<Img>> {
 unsafe fn picture_reader(path: &Path) -> Result<(IMFSourceReader, u32, u32)> {
     let attr = mf::attributes(1)?;
     attr.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
-    let rd = mf::reader(path, Some(&attr))?;
-    mf::only(&rd, VIDEO)?;
+    let rd = mf::pictures(path, Some(&attr))?;
     let size = rd.GetNativeMediaType(VIDEO, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
     Ok((rd, (size >> 32) as u32, size as u32))
 }
@@ -1001,6 +1000,10 @@ type Bitmap = Option<(IWICBitmap, u32, u32)>;
 
 impl Engine {
     unsafe fn new(path: &Path, hwnd: isize, msg: u32, fx: Louder) -> Result<Engine> {
+        // With such a clip the player never gets ready, and its end waits for ever too.
+        if mf::reader(path, None).is_ok_and(|rd| mf::blocks(&rd)) {
+            return Err(no_video());
+        }
         let f: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
         let attr = mf::attributes(2)?;
         let n: IMFMediaEngineNotify = Notify { hwnd, msg }.into();
@@ -1757,6 +1760,52 @@ mod tests {
                 assert!(gone.is_empty() && stay == two && two.iter().all(|f| f.exists()), "{stay:?}");
                 assert!(recycle(&two, false).0.is_empty() && two.iter().all(|f| !f.exists()));
                 println!("no recycle bin: ok");
+            }
+        }
+    }
+
+    /// Clips that Windows cannot decode: nothing waits for ever.
+    #[test]
+    #[ignore]
+    fn cannot_decode() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
+            for f in std::env::var("OPENCLIP_TEST_FILES").unwrap().split(';') {
+                let f = Path::new(f);
+                let (tell, get) = std::sync::mpsc::channel();
+                let file = f.to_path_buf();
+                std::thread::spawn(move || {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    let _ = tell.send(format!("thumb {}", thumb(&file, 336).0.is_some()));
+                    let mut n = 0;
+                    let _ = each_frame(&file, 5, 160, &mut |_, _| { n += 1; true });
+                    let _ = tell.send(format!("strip {n}"));
+                    let _ = tell.send(format!("levels {}", levels(&file, 50, &|| true).map_or(0, |v| v.len())));
+                    let out = std::env::temp_dir().join(own_name("cannot"));
+                    let r = make_cut(&file, &out, &[(2.1, 6.5)], &Sound::SAME);
+                    let _ = tell.send(format!("cut {}", r.is_ok()));
+                    let _ = std::fs::remove_file(&out);
+                    let r = crate::share::small(&file, &[(2.1, 6.5)], &Sound::SAME, 10, &|_| {});
+                    let _ = tell.send(format!("discord {}", r.is_ok()));
+                });
+                let mut said = vec![];
+                while let Ok(s) = get.recv_timeout(std::time::Duration::from_secs(5)) {
+                    said.push(s);
+                }
+                assert_eq!(said.len(), 5, "{f:?} waits after {said:?}");
+                let mut p = Player::open(f, HWND::default(), 0);
+                let t = std::time::Instant::now();
+                while !p.broken() && p.frame.is_none() && t.elapsed().as_secs() < 5 {
+                    p.update();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert!(p.broken() != p.frame.is_some(), "{f:?}");
+                println!("{} {said:?} player: broken {} picture {} {} ms", f.file_name().unwrap().to_string_lossy(), p.broken(), p.frame.is_some(), t.elapsed().as_millis());
+                let t = std::time::Instant::now();
+                p.close();
+                println!("  closed after {} ms", t.elapsed().as_millis());
+                assert!(t.elapsed().as_millis() < 1000);
             }
         }
     }

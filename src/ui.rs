@@ -7419,6 +7419,54 @@ mod tests {
         FAKE.with(|x| x.set(Some(f.0 as isize)));
     }
 
+    /// Clips that Windows cannot play, in OPENCLIP_TEST_CLIPS next to a good one with the name "good". The library shows
+    /// the good one, and the editor says what is wrong.
+    #[test]
+    #[ignore]
+    fn cannot_play() {
+        unsafe {
+            let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_CLIPS").expect("OPENCLIP_TEST_CLIPS"));
+            Settings { folder: dir.clone(), volume: 0, ..Default::default() }.save().unwrap();
+            no_recorder();
+            let h = create().expect("window");
+            let ui = &mut *UI;
+            let _ = SetWindowPos(h, None, 0, 0, 1200, 800, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let shot = |name: &str| {
+                let Ok(out) = std::env::var("OPENCLIP_SHOTS") else { return };
+                let ui = &mut *UI;
+                let g = &*(&ui.g as *const Gfx);
+                let (bmp, s) = g.offscreen(ui.w as u32, ui.h as u32, 1.0).unwrap();
+                s.rt.BeginDraw();
+                ui.draw(&s.canvas(g));
+                s.rt.EndDraw(None, None).unwrap();
+                g.save_png(&bmp, &PathBuf::from(&out).join(name)).unwrap();
+            };
+            for _ in 0..60 {
+                pump(20);
+                ui.paint();
+            }
+            shot("library.png");
+            let mut list: Vec<PathBuf> = ui.clips.iter().map(|c| c.path.clone()).collect();
+            list.sort_by_key(|p| p.file_stem().unwrap() == "good");
+            assert!(list.len() > 1);
+            for p in list {
+                let good = p.file_stem().unwrap() == "good";
+                let t = Instant::now();
+                ui.go(View { page: Page::Editor, clip: Some(p.clone()) });
+                for _ in 0..40 {
+                    pump(20);
+                    ui.paint();
+                }
+                println!("{p:?} {} ms", t.elapsed().as_millis());
+                assert_eq!(ui.player.is_some(), good, "{p:?}");
+                assert!(ui.player.as_ref().map_or(true, |p| p.frame.is_some()));
+                shot(&format!("editor {}.png", p.file_stem().unwrap().to_string_lossy()));
+                ui.go(View { page: Page::Library, clip: None });
+                pump(50);
+            }
+        }
+    }
+
     /// Split the first clip of OPENCLIP_TEST_CLIPS, remove a part in the middle, put it back, play over it and save.
     /// It needs 8 s or more, and no sound. With OPENCLIP_SHOTS, it makes pictures.
     #[test]

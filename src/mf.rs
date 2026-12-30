@@ -47,6 +47,22 @@ pub unsafe fn only(rd: &IMFSourceReader, track: u32) -> Result<()> {
     rd.SetStreamSelection(track, true)
 }
 
+/// H.264 with 10 bits, 4:2:2 or 4:4:4 colours. Windows has no decoder for it, but does not say so: it waits for ever
+/// for the first picture. The file tells the profile, so nobody has to ask the decoder.
+pub unsafe fn blocks(rd: &IMFSourceReader) -> bool {
+    rd.GetNativeMediaType(VIDEO, 0).and_then(|t| t.GetUINT32(&MF_MT_MPEG2_PROFILE)).is_ok_and(|p| [44, 110, 122, 244].contains(&p))
+}
+
+/// A reader that decodes the pictures. An error when Windows cannot do that.
+pub unsafe fn pictures(path: &Path, how: Option<&IMFAttributes>) -> Result<IMFSourceReader> {
+    let rd = reader(path, how)?;
+    only(&rd, VIDEO)?;
+    if blocks(&rd) {
+        return Err(MF_E_TOPO_CODEC_NOT_FOUND.into());
+    }
+    Ok(rd)
+}
+
 /// Go to a time in 100 ns.
 pub unsafe fn seek(rd: &IMFSourceReader, t: i64) -> Result<()> {
     rd.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(t))

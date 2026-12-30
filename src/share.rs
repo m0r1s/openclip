@@ -98,8 +98,7 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         to.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
     }
     let name = wide_path(out);
-    let rd = mf::reader(src, Some(&at))?;
-    mf::only(&rd, VIDEO)?;
+    let rd = mf::pictures(src, Some(&at))?;
     // Players guess the colours of small pictures wrongly when the file does not tell them.
     let sdr = vec![
         (MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32),
@@ -229,8 +228,7 @@ const COLOURS: [GUID; 4] = [MF_MT_YUV_MATRIX, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_V
 
 /// What a clip tells about its colours. Only the decoder knows it, after the first picture.
 unsafe fn colours(path: &Path) -> Result<Vec<(windows::core::GUID, u32)>> {
-    let rd = mf::reader(path, None)?;
-    mf::only(&rd, VIDEO)?;
+    let rd = mf::pictures(path, None)?;
     // A decoder without NV12 (10 bit) tells it in the type of the file, or not at all.
     if rd.SetCurrentMediaType(VIDEO, None, &mf::media_type(&MFMediaType_Video, &MFVideoFormat_NV12)?).is_ok() {
         mf::first(&rd, VIDEO)?;
