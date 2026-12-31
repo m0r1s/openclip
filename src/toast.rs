@@ -65,14 +65,14 @@ pub struct Toast {
 impl Toast {
     pub unsafe fn draw(&self, c: &Canvas) {
         let b = r(PAD, PAD, W, H);
-        c.shadow(b, 12.0, 18.0, 0.55);
-        c.fill_v(b, 12.0, C(0x1d1d1d, 1.0), C(0x121212, 1.0));
+        c.shadow(b, BIG, 18.0, 0.55);
+        c.fill(b, BIG, POPUP);
         // Red: something did not work.
         let bad = matches!(self.kind, Kind::Failed | Kind::Hotkey | Kind::Stopped | Kind::FilmFull | Kind::FilmFailed | Kind::FilmKept);
         if bad {
-            c.edge(b, 12.0, C(RED.0, 0.75), C(RED.0, 0.3));
+            c.edge(b, BIG, C(RED.0, 0.75), C(RED.0, 0.3));
         } else {
-            c.edge(b, 12.0, wa(0.24), wa(0.09));
+            c.edge(b, BIG, wa(0.24), wa(0.09));
         }
         let (title, sub, icon) = match self.kind {
             Kind::Saved => ("Clip saved".to_string(), self.len.map_or(String::new(), crate::ui::clock), icons::CHECK),
@@ -93,16 +93,16 @@ impl Toast {
         let mut x = PAD + 10.0;
         if let (Kind::Saved | Kind::Filmed, Some(img)) = (self.kind, &self.img) {
             let t = r(x, PAD + 10.0, 100.0, 56.0);
-            c.image("thumb", img, t, 6.0);
-            c.edge(t, 6.0, wa(0.22), wa(0.10));
+            c.image("thumb", img, t, SMALL);
+            c.edge(t, SMALL, wa(0.22), wa(0.10));
             x += 112.0;
         } else {
             let t = r(x, PAD + 14.0, 48.0, 48.0);
             if bad {
-                c.fill(t, 10.0, C(0x351413, 1.0));
-                c.ring(t.grow(-0.5), 9.5, C(RED.0, 0.4), 1.0);
+                c.fill(t, SMALL, C(0x351413, 1.0));
+                c.ring(t.grow(-0.5), SMALL - 0.5, C(RED.0, 0.4), 1.0);
             } else {
-                c.sunk(t, 10.0);
+                c.sunk(t, SMALL);
             }
             c.icon(icon, t, 22.0, if bad { RED } else { WHITE });
             x += 62.0;

@@ -87,9 +87,7 @@ impl Tray {
         let k = self.mo.to("open", 0.0, 1.0, 30.0);
         let b = r(PAD, PAD, W, H);
         c.group(k, 8.0 * (1.0 - k), 0.96 + 0.04 * k, b, || {
-            c.shadow(b, 12.0, 18.0, 0.6);
-            c.fill(b, 12.0, C(0x161616, 1.0));
-            c.ring(b.grow(-0.5), 11.5, wa(0.17), 1.0);
+            c.popup(b, 18.0, 0.6);
 
             // What the recorder does, with the logo.
             let on = self.state == 2;
@@ -117,7 +115,7 @@ impl Tray {
                 // A paused recorder has nothing to save.
                 let off = cmd == app::CMD_SAVE && self.state != 2;
                 let l = self.mo.on(("line", i), self.at == Some(i) && !off, 26.0);
-                c.fill(q, 7.0, wa(0.10 * l));
+                c.fill(q, SMALL, wa(0.09 * l));
                 let col = if off { DIM } else { WHITE };
                 let w = c.icon_text(icon, r(q.x + 12.0, q.y, 0.0, q.h), 13.0, false, col);
                 c.text(text, r(q.x + 12.0 + w + 11.0, q.y - 0.5, q.w - 90.0, q.h), 13.0, false, Al::L, col);

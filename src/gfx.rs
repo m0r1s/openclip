@@ -20,14 +20,26 @@ use windows::Win32::Storage::Compression::*;
 #[derive(Clone, Copy, PartialEq)]
 pub struct C(pub u32, pub f32);
 
-pub const FRAME: C = C(0x080808, 1.0);
-pub const PANEL: C = C(0x111111, 1.0);
-pub const WELL: C = C(0x090909, 1.0);
-pub const TEXT: C = C(0xf2f2f2, 1.0);
-pub const SUB: C = C(0x9a9a9a, 1.0);
+// The layers, from the back to the front. Each one is a little lighter than the one below it, never darker.
+// What lies on a layer (buttons, fields, tracks) has no colour of its own: it is a thin white tint, see `tint`.
+pub const FRAME: C = C(0x000000, 1.0);
+pub const PANEL: C = C(0x0a0a0a, 1.0);
+pub const SHEET: C = C(0x111111, 1.0);
+pub const POPUP: C = C(0x161616, 1.0);
+/// A field on the panel as a full colour, for places where nothing may show through.
+pub const WELL: C = C(0x111111, 1.0);
+pub const TEXT: C = C(0xf5f5f5, 1.0);
+pub const SUB: C = C(0xa3a3a3, 1.0);
 pub const DIM: C = C(0x6e6e6e, 1.0);
 pub const WHITE: C = C(0xffffff, 1.0);
 pub const INK: C = C(0x0a0a0a, 1.0);
+
+/// The corners, as in Windows 11: surfaces and pictures, and the controls on them.
+pub const BIG: f32 = 8.0;
+pub const SMALL: f32 = 4.0;
+
+/// `flat` with this value is the mark of a choice.
+pub const CHOSEN: f32 = 1.2;
 
 /// Errors only: something did not work.
 pub const RED: C = C(0xff5c55, 1.0);
@@ -317,6 +329,8 @@ pub struct Surface {
     at: Cell<(f32, f32, f32)>,
     /// Opacity of all drawing.
     alpha: Cell<f32>,
+    /// Now drawing on the grain of the frame, see `tint`.
+    pub grainy: Cell<bool>,
     /// The last picture of the window, for a soft change to the next one.
     old: RefCell<Option<ID2D1Bitmap>>,
 }
@@ -349,7 +363,7 @@ impl Surface {
             }),
             None,
         )?;
-        Ok(Surface { rt, hwnd_rt: None, brush, grain, bitmaps: Default::default(), coming: Default::default(), gradients: Default::default(), at: Cell::new((0.0, 0.0, 1.0)), alpha: Cell::new(1.0), old: Default::default() })
+        Ok(Surface { rt, hwnd_rt: None, brush, grain, bitmaps: Default::default(), coming: Default::default(), gradients: Default::default(), at: Cell::new((0.0, 0.0, 1.0)), alpha: Cell::new(1.0), grainy: Cell::new(false), old: Default::default() })
     }
 
     pub unsafe fn for_window(g: &Gfx, hwnd: HWND, w: u32, h: u32, dpi: f32) -> Result<Surface> {
@@ -543,35 +557,36 @@ impl Canvas<'_> {
         }
     }
 
-    /// A control: flat, with a thin outline. Only background boxes look lifted (`raised`).
-    /// `k` 0 = resting, 1 = under the mouse.
+    /// The layer below shows through, `v` lighter. So it looks right on each layer, and also on another tint.
+    pub unsafe fn tint(&self, b: R, rad: f32, v: f32) {
+        // The grain of the frame must not show through.
+        self.fill(b, rad, if self.s.grainy.get() { mix(FRAME, WHITE, v) } else { wa(v) });
+    }
+
+    /// A control: flat, with a thin outline. Only background boxes look lifted (`popup`).
+    /// `k` 0 = resting, 1 = under the mouse, `CHOSEN` = the mark of a choice, 2 = pressed.
     pub unsafe fn flat(&self, b: R, rad: f32, k: f32) {
-        // Solid, so the grain of the background does not show through.
-        let v = (0x1d as f32 + 13.0 * k).round() as u32;
-        self.fill(b, rad, C(v << 16 | v << 8 | v, 1.0));
-        self.ring(b.grow(-0.5), rad - 0.5, wa(0.13 + 0.12 * k), 1.0);
+        self.tint(b, rad, 0.11 * (0.32 + 0.34 * k));
+        self.ring(b.grow(-0.5), rad - 0.5, wa(0.11 + 0.05 * k), 1.0);
     }
 
-    /// A lifted box: shadow, light from the top, bright top edge.
-    /// `k` 0 = resting, 1 = under the mouse.
-    pub unsafe fn raised(&self, b: R, rad: f32, k: f32) {
-        self.shadow(b, rad, 5.0 + 5.0 * k, 0.5);
-        let u = |v: u32| v << 16 | v << 8 | v;
-        let d = (k * 9.0) as u32;
-        self.fill_v(b, rad, C(u(0x25 + d), 1.0), C(u(0x1a + d), 1.0));
-        self.edge(b, rad, wa(0.20 + 0.10 * k), wa(0.07 + 0.05 * k));
-    }
-
-    /// A field or track: flat and dark, with a thin outline.
+    /// A field or track.
     pub unsafe fn sunk(&self, b: R, rad: f32) {
-        self.fill(b, rad, WELL);
-        self.ring(b.grow(-0.5), rad - 0.5, wa(0.11), 1.0);
+        self.tint(b, rad, 0.03);
+        self.ring(b.grow(-0.5), rad - 0.5, wa(0.09), 1.0);
     }
 
-    /// A box pressed into the page: darker than the page, with a shadow at the top and light at the lower edge.
-    pub unsafe fn well(&self, b: R, rad: f32) {
-        self.fill(b, rad, C(0x080808, 1.0));
-        self.edge(b, rad, wa(0.05), wa(0.13));
+    /// A box on the panel, for a group of settings.
+    pub unsafe fn sheet(&self, b: R) {
+        self.fill(b, BIG, SHEET);
+        self.edge(b, BIG, wa(0.11), wa(0.07));
+    }
+
+    /// The top layer: menus, questions and messages. `size` and `strength` are for the shadow.
+    pub unsafe fn popup(&self, b: R, size: f32, strength: f32) {
+        self.shadow(b, BIG, size, strength);
+        self.fill(b, BIG, POPUP);
+        self.edge(b, BIG, wa(0.17), wa(0.11));
     }
 
     pub unsafe fn text(&self, t: &str, b: R, size: f32, bold: bool, al: Al, c: C) {

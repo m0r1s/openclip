@@ -66,12 +66,10 @@ const WIN: (f32, f32) = (1280.0, 773.0);
 const BAR: f32 = 44.0;
 /// How bright the outline of the window is.
 const LINE: f32 = 0.16;
-/// The round corners of a clip in the library.
-const CARD: f32 = 11.0;
 /// Top of the main panel: the same space under the title bar as at the other sides.
 const TOP: f32 = BAR + GAP;
-/// The place under the mouse, for elements without an own surface. Solid, so no grain shows through.
-const HOVER: u32 = 0x1f1f1f;
+/// The place under the mouse, for elements without an own surface: how much lighter it is.
+const HOVER: f32 = 0.08;
 /// Speed of a change of the view: it is complete after about 0.2 s.
 const TURN: f32 = 34.0;
 /// Space between the window edge and the main panel.
@@ -1263,9 +1261,9 @@ impl Ui {
         let panel = r(GAP, TOP, self.w - 2.0 * GAP, self.h - TOP - GAP);
 
         // The main panel lies on the frame as its own layer.
-        c.shadow(panel, 12.0, 10.0, 0.6);
-        c.fill(panel, 12.0, PANEL);
-        c.clip(panel, 12.0);
+        c.shadow(panel, BIG, 10.0, 0.6);
+        c.fill(panel, BIG, PANEL);
+        c.clip(panel, BIG);
         // The new view pushes the old one to the side.
         let far = 90.0 * self.side;
         c.moved(far * (1.0 - k), || match self.view.page {
@@ -1277,7 +1275,7 @@ impl Ui {
         });
         c.old(panel, (1.0 - 1.6 * k).max(0.0), -far * k);
         c.unclip();
-        c.edge(panel, 12.0, wa(0.17), wa(0.08));
+        c.edge(panel, BIG, wa(0.14), wa(0.08));
 
         // What scrolled out of the panel must not get clicks.
         for h in &mut self.hits {
@@ -1285,14 +1283,16 @@ impl Ui {
             h.0 = r(h.0.x, y0, h.0.w, (y1 - y0).max(0.0));
         }
         self.hits.retain(|h| h.0.h > 0.0);
+        c.s.grainy.set(true);
         self.title_bar(c, 1.0 - k);
+        c.s.grainy.set(false);
         // The dust of a cut is part of the editor: it lies below the white frame of the timeline.
         match &self.dust {
             Some(a) if !a.clips.is_empty() => self.draw_dust(c),
             Some(_) if self.view.page != Page::Editor => self.dust = None,
             _ => {}
         }
-        c.fill(r(0.0, BAR, self.w, 1.0), 0.0, wa(0.11));
+        c.fill(r(0.0, BAR, self.w, 1.0), 0.0, wa(0.09));
         self.draw_note(c, panel);
         self.draw_menu(c);
 
@@ -1305,7 +1305,7 @@ impl Ui {
         if a > 0.0 {
             let b = self.focus_at;
             let b = r(self.mo.px("fx", b.x, 45.0), self.mo.px("fy", b.y, 45.0), self.mo.px("fw", b.w, 45.0), self.mo.px("fh", b.h, 45.0));
-            c.ring(b.grow(1.5), 8.0, wa(a), 1.5);
+            c.ring(b.grow(1.5), SMALL + 1.5, wa(a), 1.5);
         }
         self.draw_confirm(c, all);
         // The picture on its way back from full screen.
@@ -1338,16 +1338,15 @@ impl Ui {
         if self.on_video {
             return c.fill(b, rad, wa(0.15 * k.min(1.0) + 0.08 * (k - 1.0).max(0.0)));
         }
-        let (lo, hi) = (HOVER, 0x2c2c2c);
-        c.fill(b, rad, C(mix(C(lo, 1.0), C(hi, 1.0), k - 1.0).0, k.min(1.0)));
+        c.group(k, 0.0, 1.0, b, || c.tint(b, rad, HOVER + 0.05 * (k - 1.0).max(0.0)));
     }
 
     unsafe fn icon_button(&mut self, c: &Canvas, b: R, icon: &'static str, a: Act) {
         let k = self.lit(b, &a);
         if matches!(a, Act::Delete(_)) {
-            c.fill(b, 7.0, C(0xff8f8a, 0.13 * k));
+            c.fill(b, SMALL, C(0xff8f8a, 0.13 * k));
         } else {
-            self.glow(c, b, 7.0, k);
+            self.glow(c, b, SMALL, k);
         }
         // The trash is red.
         let col = if matches!(a, Act::Delete(_)) { mix(RED, C(0xff8f8a, 1.0), k) } else if self.on_video { mix(C(0xd8d8d8, 1.0), WHITE, k) } else { mix(SUB, WHITE, k) };
@@ -1391,9 +1390,9 @@ impl Ui {
         // A pressed button goes in a little.
         c.group(1.0, 0.0, 1.0 - 0.06 * (k - 1.0).max(0.0), b, || {
             match face {
-                Face::Flat => c.flat(b, 8.0, k),
-                Face::White => c.fill(b, 8.0, mix(mix(C(0xe6e6e6, 1.0), WHITE, k), C(0xc4c4c4, 1.0), (k - 1.0) * 1.4)),
-                Face::Red => c.fill(b, 8.0, mix(RED, C(0xff8f8a, 1.0), k)),
+                Face::Flat => c.flat(b, SMALL, k),
+                Face::White => c.fill(b, SMALL, mix(mix(C(0xe6e6e6, 1.0), WHITE, k), C(0xc4c4c4, 1.0), (k - 1.0) * 1.4)),
+                Face::Red => c.fill(b, SMALL, mix(RED, C(0xff8f8a, 1.0), k)),
             }
             let fg = if face == Face::Flat { TEXT } else { INK };
             let tw = if text.is_empty() { 0.0 } else { c.g.text_width(text, 13.0, true) };
@@ -1418,7 +1417,7 @@ impl Ui {
         if self.on_video {
             c.fill(t, t.h / 2.0, wa(0.28));
         } else {
-            c.sunk(t, t.h / 2.0);
+            c.fill(t, t.h / 2.0, wa(0.13));
         }
         c.fill(r(t.x, t.y, (x - t.x).max(0.0), t.h), t.h / 2.0, WHITE);
         let k = self.lit(r(t.x - room, t.y + t.h / 2.0 - 17.0, t.w + 2.0 * room, 34.0), &a);
@@ -1444,7 +1443,7 @@ impl Ui {
             let (up, down) = (|v: f32| (v * self.scale).ceil() / self.scale, |v: f32| (v * self.scale).floor() / self.scale);
             let (top, bottom) = (up(edge), down(BAR));
             let end = if i == 0 { down(self.w - edge) } else { b.right() };
-            c.fill(r(b.x, top, end - b.x, bottom - top), 0.0, C(if a == Act::Close { 0xc42b1c } else { HOVER }, k));
+            c.fill(r(b.x, top, end - b.x, bottom - top), 0.0, C(if a == Act::Close { 0xc42b1c } else { mix(FRAME, WHITE, HOVER).0 }, k));
             c.native_glyph(g, b, mix(C(0xd0d0d0, 1.0), WHITE, k));
         }
 
@@ -1497,11 +1496,11 @@ impl Ui {
         self.pill_edge = (q.x + q.w * part, rest);
         self.pill_at_x = (q.x, q.w);
         c.group(1.0, 0.0, 1.0 - 0.06 * (k - 1.0).max(0.0), q, || {
-            c.ring(q.grow(1.5), 9.5, wa(0.16 * k.min(1.0)), 3.0);
-            c.fill(q, 8.0, col);
+            c.ring(q.grow(1.5), SMALL + 1.5, wa(0.16 * k.min(1.0)), 3.0);
+            c.fill(q, SMALL, col);
             if part < 1.0 {
                 let x = self.pill_edge.0;
-                c.clip(q, 8.0);
+                c.clip(q, SMALL);
                 c.fill(r(x, q.y, q.right() - x, q.h), 0.0, rest);
                 c.unclip();
             }
@@ -1527,7 +1526,7 @@ impl Ui {
             let k = self.lit(q, &Act::FixKey);
             self.ghost = was;
             c.group(a, 0.0, 1.0, r(q.x + 14.0 * (1.0 - a), q.y, q.w, q.h), || {
-                c.fill(q, 7.0, C(0xff8f8a, 0.13 * k));
+                c.fill(q, SMALL, C(0xff8f8a, 0.13 * k));
                 c.text(&t, r(q.x, q.y - 0.5, q.w, q.h), 13.0, true, Al::C, mix(RED, C(0xff8f8a, 1.0), k));
             });
             free -= tw * a;
@@ -1547,7 +1546,7 @@ impl Ui {
             c.group(a, 0.0, 1.0, r(q.x + 14.0 * (1.0 - a), q.y, q.w, q.h), || {
                 self.button(c, q, Some(if film.is_some() { icons::PLAYER_STOP } else { icons::PLAYER_RECORD }), &t, Act::Record, false);
                 // A white line: this goes on until the user stops it.
-                c.ring(q.grow(-0.5), 7.5, wa(0.75 * self.mo.on("filming", film.is_some(), 36.0)), 1.0);
+                c.ring(q.grow(-0.5), SMALL - 0.5, wa(0.75 * self.mo.on("filming", film.is_some(), 36.0)), 1.0);
             });
             self.ghost = was;
             free -= (w + 10.0) * a;
@@ -1587,8 +1586,8 @@ impl Ui {
                 let typing = matches!(self.field, Some((_, Field::Search)));
                 let k = self.lit(b, &Act::Search).min(1.0);
                 let t = self.mo.on("typing", typing, 36.0);
-                c.sunk(b, 8.0);
-                c.ring(b.grow(-0.5), 7.5, wa((0.2 * k).max(0.45 * t)), 1.0);
+                c.sunk(b, SMALL);
+                c.ring(b.grow(-0.5), SMALL - 0.5, wa((0.2 * k).max(0.45 * t)), 1.0);
                 let (words, col) = if self.query.is_empty() { (self.game_name().map_or("Search".to_string(), |g| format!("Search {g}")), SUB) } else { (self.query.clone(), TEXT) };
                 c.icon_text(icons::SEARCH, r(b.x + 10.0, b.y, 28.0, 30.0), 13.0, false, mix(col, TEXT, t));
                 if typing {
@@ -1615,9 +1614,9 @@ impl Ui {
                     let t = self.mo.on(("naming", self.turn), typing, 36.0);
                     let w = self.mo.px(("name", self.turn), b.w, 36.0);
                     let q = r(b.x + (b.w - w) / 2.0, b.y, w, b.h);
-                    self.glow(c, q, 7.0, k);
-                    c.fill(q, 8.0, C(WELL.0, t));
-                    c.ring(q.grow(-0.5), 7.5, wa(0.45 * t), 1.0);
+                    self.glow(c, q, SMALL, k);
+                    c.fill(q, SMALL, C(WELL.0, t));
+                    c.ring(q.grow(-0.5), SMALL - 0.5, wa(0.45 * t), 1.0);
                     if typing {
                         self.input(c, b, r(b.x + 8.0, b.y, b.w - 16.0, 30.0), (13.0, true, true), "Name", "");
                     } else {
@@ -1752,7 +1751,7 @@ impl Ui {
             let b = r(x, y, 45.0 + tw, 30.0);
             let k = self.lit(b, &Act::Go(page));
             let s = self.mo.on(("view", page), on, 34.0);
-            self.glow(c, b, 8.0, k * (1.0 - s));
+            self.glow(c, b, SMALL, k * (1.0 - s));
             if on {
                 // The mark glides to the open view.
                 self.view_at = b;
@@ -1761,7 +1760,7 @@ impl Ui {
             x += b.w + 4.0;
         }
         let m = r(self.mo.px("viewx", self.view_at.x, 36.0), y, self.mo.px("vieww", self.view_at.w, 36.0), 30.0);
-        c.flat(m, 8.0, 0.4);
+        c.flat(m, SMALL, CHOSEN);
         for (icon, text, tw, b, k) in list {
             let col = mix(SUB, WHITE, k);
             c.icon_text(icon, r(b.x + 10.0, b.y, 17.0, 30.0), 13.0, true, col);
@@ -1824,7 +1823,7 @@ impl Ui {
         let b = r(mx - 34.0, my - 62.0, 68.0, 68.0);
         let k = self.mo.to(("empty", big), 0.0, 1.0, 50.0);
         c.group(k, 10.0 * (1.0 - k), 1.0, b, || {
-            c.flat(b, 16.0, 0.0);
+            c.flat(b, BIG, 0.0);
             c.icon(icon, b, 28.0, TEXT);
             c.text(big, r(p.x, my + 22.0, p.w, 26.0), 16.0, true, Al::C, TEXT);
             c.text(small, r(p.x, my + 47.0, p.w, 22.0), 13.0, false, Al::C, SUB);
@@ -1863,11 +1862,11 @@ impl Ui {
                 for p in list {
                     let v = self.video_at;
                     if let (true, Some(i)) = (self.view.clip.as_ref() == Some(p), self.player.as_ref().and_then(|p| p.frame.as_ref()).or(self.last_pic.as_ref())) {
-                        add(p, v, g.picture(v.w, v.h, k, |c| c.image("video", i, r(0.0, 0.0, v.w, v.h), 10.0)));
+                        add(p, v, g.picture(v.w, v.h, k, |c| c.image("video", i, r(0.0, 0.0, v.w, v.h), BIG)));
                     }
                     if self.view.page == Page::Editor && self.s.column {
                         if let (Some((_, t)), Some(i)) = (self.pick_at.iter().find(|x| x.0 == *p), self.imgs.get(p)) {
-                            add(p, *t, g.picture(t.w, t.h, k, |c| c.image("thumb", i, r(0.0, 0.0, t.w, t.h), 7.0)));
+                            add(p, *t, g.picture(t.w, t.h, k, |c| c.image("thumb", i, r(0.0, 0.0, t.w, t.h), SMALL)));
                         }
                     }
                 }
@@ -2137,7 +2136,7 @@ impl Ui {
                 (Some(t), Some(img)) if k < 1.0 => {
                     // At the end it fades, so the text of the card does not jump in.
                     let a = ((1.0 - k) / 0.35).min(1.0);
-                    c.group(a, 0.0, 1.0, t, || c.image(&path.display().to_string(), img, between(from, t, k), 8.0 + (CARD - 8.0) * k));
+                    c.group(a, 0.0, 1.0, t, || c.image(&path.display().to_string(), img, between(from, t, k), BIG));
                 }
                 _ => self.land = None,
             }
@@ -2174,9 +2173,7 @@ impl Ui {
         let b = r((p.x + (p.w - w) / 2.0).round(), p.bottom() - 70.0, w, 52.0);
         self.hit(b, Act::Nothing);
         c.group(k, 24.0 * (1.0 - k), 1.0, b, || {
-            c.shadow(b, 12.0, 16.0, 0.6);
-            c.fill(b, 12.0, C(0x1b1b1b, 1.0));
-            c.ring(b.grow(-0.5), 11.5, wa(0.16), 1.0);
+            c.popup(b, 16.0, 0.6);
             c.text(&t, r(b.x + 18.0, b.y - 0.5, tw + 8.0, b.h), 13.0, true, Al::L, TEXT);
             let mut x = b.x + 18.0 + tw + 14.0;
             self.button(c, r(x, b.y + 10.0, aw, 32.0), None, "Select all", Act::PickAll, false);
@@ -2209,9 +2206,7 @@ impl Ui {
         }
         c.fill(all, 0.0, C(0, 0.6 * k));
         c.group(k, 10.0 * (1.0 - k), 0.95 + 0.05 * k, b, || {
-            c.shadow(b, 14.0, 24.0, 0.7);
-            c.fill(b, 14.0, C(0x1b1b1b, 1.0));
-            c.ring(b.grow(-0.5), 13.5, wa(0.16), 1.0);
+            c.popup(b, 24.0, 0.7);
             let (big, small) = match list.as_slice() {
                 l if self.forever.is_some() => {
                     let n = l.len();
@@ -2270,7 +2265,7 @@ impl Ui {
             let s = clock(l);
             let w = c.g.text_width(&s, 11.0, true) + 12.0;
             let q = r(t.right() - w - d, t.bottom() - 19.0 - d, w, 19.0);
-            c.fill(q, 5.0, C(0x000000, 0.72));
+            c.fill(q, SMALL, C(0x000000, 0.72));
             c.text(&s, r(q.x, q.y - 0.5, q.w, q.h), 11.0, true, Al::C, WHITE);
         }
     }
@@ -2284,11 +2279,11 @@ impl Ui {
         let h = !self.ghost && self.menu.is_none() && mine && b.has(self.mouse.0, self.mouse.1);
         let up = h || menu_here;
         let k = self.mo.on(("up", clip.path.as_os_str()), up, 30.0);
-        c.shadow(b, CARD, 5.0 + 5.0 * k, 0.5);
-        self.thumb(c, clip, b, CARD);
-        c.shade(b, CARD, b.bottom() - 92.0);
+        c.shadow(b, BIG, 5.0 + 5.0 * k, 0.5);
+        self.thumb(c, clip, b, BIG);
+        c.shade(b, BIG, b.bottom() - 92.0);
         // Only the edge gets brighter. The picture stays where it is.
-        c.edge(b, CARD, wa(0.45 * k), wa(0.10 + 0.35 * k));
+        c.edge(b, BIG, wa(0.45 * k), wa(0.10 + 0.35 * k));
         // The mark for the selection.
         let m = self.mo.on("picking", !self.picked.is_empty(), 34.0);
         let o = self.mo.on(("picked", clip.path.as_os_str()), self.picked.contains(&clip.path), 30.0);
@@ -2302,7 +2297,7 @@ impl Ui {
                     c.icon(icons::CHECK, q, 14.0, INK);
                 });
             });
-            c.ring(b.grow(-1.0), 10.0, wa(0.95 * o), 2.0);
+            c.ring(b.grow(-1.0), BIG - 1.0, wa(0.95 * o), 2.0);
         }
 
         // A favorite has a white star. It is only a sign, not a button.
@@ -2310,7 +2305,7 @@ impl Ui {
         if f > 0.0 {
             let q = r(b.right() - 32.0, b.y + 8.0, 24.0, 24.0);
             c.group(f, 0.0, 0.5 + 0.5 * f, q, || {
-                c.fill(q, 6.0, C(0, 0.6));
+                c.fill(q, SMALL, C(0, 0.6));
                 c.icon_full(icons::STAR, q, 13.0, WHITE);
             });
         }
@@ -2330,8 +2325,8 @@ impl Ui {
             // While the menu is open, its button stays lit.
             let l = if menu_here { self.mo.to(("lit", &a, false), 0.0, 1.0, 45.0) } else { self.lit(more, &a) };
             c.group(k, 0.0, 0.8 + 0.2 * k, more, || {
-                c.fill(more, 7.0, C(0, 0.35));
-                c.fill(more, 7.0, wa(0.18 * l.min(1.0) + 0.08 * (l - 1.0).max(0.0)));
+                c.fill(more, SMALL, C(0, 0.35));
+                c.fill(more, SMALL, wa(0.18 * l.min(1.0) + 0.08 * (l - 1.0).max(0.0)));
                 c.icon(icons::DOTS, more, 18.0, mix(C(0xe0e0e0, 1.0), WHITE, l));
             });
             self.ghost = was;
@@ -2435,9 +2430,7 @@ impl Ui {
         // It grows from its upper edge.
         let grow = 0.90 + 0.10 * k;
         c.group(k, -h * (1.0 - grow) / 2.0 - 6.0 * (1.0 - k), grow, b, || {
-            c.shadow(b, 11.0, 18.0, 0.6);
-            c.fill(b, 11.0, C(0x1b1b1b, 1.0));
-            c.ring(b.grow(-0.5), 10.5, wa(0.16), 1.0);
+            c.popup(b, 18.0, 0.6);
             let mut y = b.y + 6.0;
             for (i, l) in lines.into_iter().enumerate() {
                 let q = r(b.x + 6.0, y, w - 12.0, tall(&l));
@@ -2454,7 +2447,7 @@ impl Ui {
                         let l = self.lit(q, &a);
                         // Delete is red, and its light is a lighter red.
                         let red = matches!(a, Act::Delete(_));
-                        c.fill(q, 7.0, if red { C(0xff8f8a, 0.17 * l.min(1.3)) } else { wa(0.09 * l) });
+                        c.fill(q, SMALL, if red { C(0xff8f8a, 0.17 * l.min(1.3)) } else { wa(0.09 * l) });
                         let s = self.mo.on(("chosen", &a), on, 34.0);
                         let col = if red { mix(RED, C(0xff8f8a, 1.0), l) } else { WHITE };
                         let x = if ic.is_empty() { q.x + 10.0 } else { q.x + 10.0 + c.icon_text(ic, r(q.x + 10.0, q.y, 0.0, q.h), 13.0, false, col) + 10.0 };
@@ -2519,7 +2512,7 @@ impl Ui {
         let k = self.mo.on(("part", i), on, 34.0);
         let b = r(q.x + 1.0, q.y + 1.0, 34.0, 34.0);
         let l = self.lit(b, &Act::PartOff(i));
-        self.glow(c, b, 7.0, l);
+        self.glow(c, b, SMALL, l);
         let col = mix(mix(DIM, SUB, l.min(1.0)), WHITE, k);
         // The sign with the line fades over the other one.
         c.group(k, 0.0, 1.0, b, || c.icon(icon, b, 18.0, col));
@@ -2582,11 +2575,10 @@ impl Ui {
         };
         let b = r(p.x + (p.w - w) / 2.0, p.bottom() - up, w, 38.0);
         c.group(k, 16.0 * (1.0 - k), 0.96 + 0.04 * k, b, || {
-            c.shadow(b, 10.0, 14.0, 0.6);
-            c.raised(b, 10.0, 0.5);
+            c.popup(b, 16.0, 0.7);
             if bad {
-                c.fill(b, 10.0, C(RED.0, 0.10));
-                c.ring(b.grow(-0.5), 9.5, C(RED.0, 0.65), 1.0);
+                c.fill(b, BIG, C(RED.0, 0.10));
+                c.ring(b.grow(-0.5), BIG - 0.5, C(RED.0, 0.65), 1.0);
             }
             let col = if bad { RED } else { TEXT };
             c.icon_text(if bad { icons::ALERT_TRIANGLE } else { icons::CHECK }, r(b.x + 14.0, b.y, 28.0, 38.0), 13.0, true, col);
@@ -2596,7 +2588,7 @@ impl Ui {
                 let was = std::mem::replace(&mut self.ghost, !open);
                 let l = self.lit(q, &Act::Undo);
                 self.ghost = was;
-                c.fill(q, 7.0, mix(wa(0.10), wa(0.20), l));
+                c.fill(q, SMALL, mix(wa(0.10), wa(0.20), l));
                 c.icon_text(icons::ARROW_BACK_UP, r(q.x + 7.0, q.y, 24.0, 28.0), 13.0, true, WHITE);
                 c.text("Undo", r(q.x + 32.0, q.y - 0.5, q.w - 34.0, 28.0), 13.0, true, Al::L, WHITE);
             }
@@ -2853,11 +2845,11 @@ impl Ui {
                 // Frosted glass: the clip behind it, very soft, with a dark tint and light on the upper edge.
                 let v = self.video_at;
                 if let Some(i) = self.player.as_ref().and_then(|p| p.frame.as_ref()).or(self.last_pic.as_ref()).or(self.imgs.get(&path)) {
-                    c.frost(i, v, b, 12.0);
+                    c.frost(i, v, b, BIG);
                 }
-                c.fill(b, 12.0, C(0x101010, 0.5));
-                c.fill_v(b, 12.0, wa(0.07), wa(0.015));
-                c.edge(b, 12.0, wa(0.3), wa(0.1));
+                c.fill(b, BIG, C(0x101010, 0.5));
+                c.fill_v(b, BIG, wa(0.07), wa(0.015));
+                c.edge(b, BIG, wa(0.3), wa(0.1));
                 self.controls(c, b, path, playing);
             });
             (self.ghost, self.on_video) = (false, false);
@@ -2887,7 +2879,7 @@ impl Ui {
         let q = one(x);
         let k = self.lit(q, &Act::Mute);
         let m = self.mo.on("muted", self.s.volume == 0, 55.0);
-        self.glow(c, q, 7.0, k);
+        self.glow(c, q, SMALL, k);
         let col = mix(C(0xd8d8d8, 1.0), WHITE, k);
         c.icon(icons::VOLUME, q, 18.0, C(col.0, 1.0 - m));
         c.icon(icons::VOLUME_OFF, q, 18.0, C(col.0, m));
@@ -2936,16 +2928,16 @@ impl Ui {
                 self.ask_thumb(&clip.path, false);
                 continue;
             }
-            self.thumb(c, clip, t, 7.0);
+            self.thumb(c, clip, t, SMALL);
             // The open clip and the one under the mouse are bright.
-            c.fill(t.grow(0.5), 7.5, C(PANEL.0, (0.45 * (1.0 - k.max(o))).max(1.0 - a)));
+            c.fill(t.grow(0.5), SMALL + 0.5, C(PANEL.0, (0.45 * (1.0 - k.max(o))).max(1.0 - a)));
             self.badge(c, clip, t, 4.0);
             c.text(&title(clip), r(t.x + 2.0, t.bottom() + 1.0, t.w - 4.0, 20.0), 11.5, true, Al::L, C(mix(SUB, WHITE, k.max(o)).0, a));
         }
         if let Some(i) = now {
             let i = self.slot(&clips[i].path, i);
             let y = zero + self.mo.px("pmark", i as f32 * step, 38.0);
-            c.ring(r(p.x + 1.0, y - 1.0, w - 2.0, th + 2.0), 8.0, WHITE, 2.0);
+            c.ring(r(p.x + 1.0, y - 1.0, w - 2.0, th + 2.0), SMALL + 1.0, WHITE, 2.0);
         }
         c.fill(r(p.x + w + 11.0, p.y, 1.0, p.h), 0.0, wa(0.08));
     }
@@ -2968,17 +2960,17 @@ impl Ui {
 
         let pad = 16.0;
         let foot = 124.0;
-        let v = self.video(c, r(p.x + pad, p.y + pad, p.w - 2.0 * pad, p.h - foot - pad), 10.0);
+        let v = self.video(c, r(p.x + pad, p.y + pad, p.w - 2.0 * pad, p.h - foot - pad), BIG);
         let playing = self.playing();
         let h = self.hit(v, Act::Play) && !playing;
         let k = self.mo.on("videosign", h, 36.0);
-        self.play_sign(c, v, 10.0, 52.0, k);
+        self.play_sign(c, v, BIG, 52.0, k);
 
         // Timeline: pictures of the clip, white frame around the part that stays.
         let len = self.length().max(0.001);
         let t = r(p.x + pad + 14.0, p.bottom() - foot + 14.0, p.w - 2.0 * pad - 28.0, 46.0);
         self.wave_box = t;
-        c.sunk(r(t.x - 14.0, t.y - 3.0, t.w + 28.0, t.h + 6.0), 9.0);
+        c.sunk(r(t.x - 14.0, t.y - 3.0, t.w + 28.0, t.h + 6.0), SMALL);
         self.hits.push((t, Act::Seek));
         // Also a little above it: there is the head of the playhead.
         self.hits.insert(self.hits.len() - 1, (r(t.x, t.y - 11.0, t.w, 11.0), Act::Seek));
@@ -3090,7 +3082,7 @@ impl Ui {
         let dark = |a: f32, b: f32, k: f32| {
             let (a, b) = (a.max(t.x), b.min(t.right()));
             if b > a && k > 0.0 {
-                c.fill(r(a, t.y, b - a, t.h), 0.0, C(0x090909, full * k));
+                c.fill(r(a, t.y, b - a, t.h), 0.0, C(WELL.0, full * k));
             }
         };
         let fade = self.fade.map(|(a, b, gone, since)| (fx((a / len) as f32), fx((b / len) as f32), gone, if self.mo.still { 1.0 } else { (since.elapsed().as_secs_f32() / 0.16).min(1.0) })).filter(|f| f.3 < 1.0);
@@ -3183,8 +3175,8 @@ impl Ui {
         let label = |x: f32, w: f32, y: f32, k: f32, s: &str| {
             let q = r((x - w / 2.0).min(t.right() - w).max(t.x), y, w, 26.0);
             c.group(k, 5.0 * (1.0 - k), 1.0, q, || {
-                c.fill(q, 7.0, C(0x1b1b1b, 1.0));
-                c.ring(q.grow(-0.5), 6.5, wa(0.2), 1.0);
+                c.fill(q, SMALL, POPUP);
+                c.ring(q.grow(-0.5), SMALL - 0.5, wa(0.2), 1.0);
                 c.text(s, r(q.x, q.y - 0.5, q.w, q.h), 12.5, true, Al::C, WHITE);
             });
         };
@@ -3282,9 +3274,9 @@ impl Ui {
         let s = self.mo.on(("chip", &a), on, 34.0);
         let w = tw + 24.0 + 20.0 * s;
         let b = r(right - w, y, w, 32.0);
-        c.sunk(b, 8.0);
-        c.group(s, 0.0, 1.0, b, || c.fill(b, 8.0, C(0x2e2e2e, 1.0)));
-        c.ring(b.grow(-0.5), 7.5, wa(0.1 + 0.12 * k.min(1.0) + 0.2 * s), 1.0);
+        c.sunk(b, SMALL);
+        c.tint(b, SMALL, 0.06 * s);
+        c.ring(b.grow(-0.5), SMALL - 0.5, wa(0.03 + 0.1 * k.min(1.0) + 0.14 * s), 1.0);
         if s > 0.0 {
             let q = r(b.x + 10.0, b.y, 16.0, b.h);
             c.group(s, 0.0, 0.5 + 0.5 * s, q, || {
@@ -3306,14 +3298,14 @@ impl Ui {
         let ws: Vec<f32> = text.iter().map(|t| t + pad).collect();
         let w: f32 = ws.iter().sum::<f32>() + 6.0;
         let b = r(right - w, y, w, 32.0);
-        c.sunk(b, 9.0);
+        c.sunk(b, SMALL);
         // The mark glides to the new choice.
         let at = list.iter().position(|e| e.0 == now);
         let i = at.unwrap_or(0);
         let there = self.mo.on(("segon", act(0)), at.is_some(), 36.0);
         let mx = self.mo.px(("segx", act(0)), ws[..i].iter().sum::<f32>(), 36.0);
         let mw = self.mo.px(("segw", act(0)), ws[i], 36.0);
-        c.group(there, 0.0, 1.0, b, || c.flat(r(b.x + 3.0 + mx, b.y + 3.0, mw, 26.0), 6.5, 0.8));
+        c.group(there, 0.0, 1.0, b, || c.flat(r(b.x + 3.0 + mx, b.y + 3.0, mw, 26.0), SMALL - 1.0, CHOSEN));
         let mut x = b.x + 3.0;
         for (i, (v, t)) in list.iter().enumerate() {
             let q = r(x, b.y + 3.0, ws[i], 26.0);
@@ -3330,12 +3322,13 @@ impl Ui {
         let h = self.lit(b.grow(4.0), &a).min(1.0);
         let k = self.mo.on(("switch", &a), on, 36.0);
         c.sunk(b, 12.0);
+        c.fill(b, 12.0, wa(0.06));
         c.ring(b.grow(-0.5), 11.5, wa(0.2 * h), 1.0);
         c.fill(b, 12.0, C(mix(C(0xe6e6e6, 1.0), WHITE, h).0, k));
         // The knob gets a little longer while it moves.
         let long = 5.0 * (k * (1.0 - k)) * 4.0;
         let x = b.x + 12.0 + 20.0 * k;
-        c.fill(r(x - 8.0 - long / 2.0, b.y + 4.0, 16.0 + long, 16.0), 8.0, mix(C(0x6a6a6a, 1.0), INK, k));
+        c.fill(r(x - 8.0 - long / 2.0, b.y + 4.0, 16.0 + long, 16.0), 8.0, mix(SUB, INK, k));
     }
 
     /// The last line of a list. `line` = how much of the thin line above it is there.
@@ -3379,10 +3372,10 @@ impl Ui {
                 let b = r(x + if wide { 46.0 } else { 12.0 }, cy, kw, 32.0);
                 self.button(c, b, None, &t, Act::Hotkey(i), false);
                 let on = self.mo.on(("keyring", id), wait, 36.0);
-                c.ring(b.grow(-0.5), 7.5, wa(0.6 * on), 1.0);
+                c.ring(b.grow(-0.5), SMALL - 0.5, wa(0.6 * on), 1.0);
                 // Another program has this key.
                 let bad = self.mo.on(("keyred", id), self.keys_bad >> i & 1 == 1 && !wait, 36.0);
-                c.ring(b.grow(-0.5), 7.5, C(RED.0, 0.9 * bad), 1.0);
+                c.ring(b.grow(-0.5), SMALL - 0.5, C(RED.0, 0.9 * bad), 1.0);
                 // One key must stay, so a single line has no cross.
                 let right = x + w - 12.0;
                 let was = self.ghost;
@@ -3421,8 +3414,8 @@ impl Ui {
                 let typing = matches!(self.field, Some((_, Field::Game(n))) if n == i);
                 let l = self.lit(b, &Act::GameName(i)).min(1.0);
                 let t = self.mo.on(("gamering", exe), typing, 36.0);
-                c.sunk(b, 8.0);
-                c.ring(b.grow(-0.5), 7.5, wa((0.2 * l).max(0.45 * t)), 1.0);
+                c.sunk(b, SMALL);
+                c.ring(b.grow(-0.5), SMALL - 0.5, wa((0.2 * l).max(0.45 * t)), 1.0);
                 let line = r(b.x + 11.0, b.y, b.w - 22.0, b.h);
                 if typing {
                     self.input(c, b, line, (13.0, false, false), "Name of the game", "");
@@ -3452,14 +3445,14 @@ impl Ui {
         let full = ws.iter().sum::<f32>() + 6.0;
         let w = self.mo.px(("spanw", id), if typing { full.max(room.min(340.0)) } else { full }, 36.0);
         let b = r(right - w, y, w, 32.0);
-        c.sunk(b, 9.0);
+        c.sunk(b, SMALL);
         // The mark of the chosen length glides to the right side and is the field for the value there.
         let (tx, tw) = if typing { (w - 6.0 - VALUE, VALUE) } else { (ws[..on].iter().sum::<f32>(), ws[on]) };
         let mx = self.mo.px(("spanx", id), tx, 36.0).min(w - 6.0);
         let mw = self.mo.px(("spanm", id), tw, 36.0).min(w - 6.0 - mx);
         let m = r(b.x + 3.0 + mx, b.y + 3.0, mw, 26.0);
-        c.flat(m, 6.5, 0.8);
-        c.ring(m.grow(-0.5), 6.0, wa(0.45 * t), 1.0);
+        c.flat(m, SMALL - 1.0, CHOSEN);
+        c.ring(m.grow(-0.5), SMALL - 1.5, wa(0.45 * t), 1.0);
         let was = self.ghost;
         if t < 1.0 {
             self.ghost = was || typing;
@@ -3519,7 +3512,7 @@ impl Ui {
         c.clip(r(b.x - 2.0, b.y, b.w + 4.0, b.h), 0.0);
         let on = self.mo.on(("inksel", f), from != to, 20.0);
         let (l, rr) = (self.mo.px(("inkfrom", f), from, 14.0), self.mo.px(("inkto", f), to, 14.0));
-        c.fill(r(x + l - 1.0, mid - 9.5, rr - l + 2.0, 19.0), 4.0, wa(0.26 * on));
+        c.fill(r(x + l - 1.0, mid - 9.5, rr - l + 2.0, 19.0), 2.0, wa(0.26 * on));
         if words.is_empty() {
             c.text(hint, r(b.x, b.y - 0.5, b.w, b.h), size, bold, if middle { Al::C } else { Al::L }, SUB);
         }
@@ -3533,7 +3526,7 @@ impl Ui {
 
     /// The screens at their places, as in the settings of Windows. The recorded one is bright.
     unsafe fn screen_tiles(&mut self, c: &Canvas, b: R) {
-        c.fill(b, 9.0, C(0x151515, 1.0));
+        c.fill(b, SMALL, wa(0.03));
         let list = self.screens.clone();
         if list.is_empty() {
             c.text("No screen found", b, 13.0, false, Al::C, SUB);
@@ -3551,8 +3544,8 @@ impl Ui {
             let q = r(x + 2.0, y + 2.0, s.at.2 as f32 * k - 4.0, s.at.3 as f32 * k - 4.0);
             let l = self.lit(q, &Act::Screen(s.id.clone()));
             let on = self.mo.on(("screen", &s.id), now.as_ref() == Some(&s.id), 36.0);
-            c.flat(q, 6.0, l.min(1.0) * (1.0 - on));
-            c.group(on, 0.0, 1.0, q, || c.fill(q, 6.0, C(0xe6e6e6, 1.0)));
+            c.flat(q, SMALL, l.min(1.0) * (1.0 - on));
+            c.group(on, 0.0, 1.0, q, || c.fill(q, SMALL, C(0xe6e6e6, 1.0)));
             let (ink, sub) = (mix(TEXT, INK, on), mix(SUB, C(0x4a4a4a, 1.0), on));
             // The number, and below it the name when it fits.
             let names = q.h >= 62.0 && q.w >= 90.0;
@@ -3593,7 +3586,7 @@ impl Ui {
     unsafe fn menu_button(&mut self, c: &Canvas, b: R, name: &str, act: &Act) {
         let k = self.lit(b, act);
         c.group(1.0, 0.0, 1.0 - 0.03 * (k - 1.0).max(0.0), b, || {
-            c.flat(b, 8.0, k);
+            c.flat(b, SMALL, k);
             c.text(name, r(b.x + 12.0, b.y - 0.5, b.w - 44.0, b.h), 13.0, true, Al::L, TEXT);
             c.icon_text(icons::CHEVRON_DOWN, r(b.right() - 26.0, b.y, 16.0, b.h), 13.0, true, TEXT);
         });
@@ -3617,7 +3610,7 @@ impl Ui {
             let a = self.mo.enter(("values", n), if self.is_new() { 12.0 * n as f32 } else { -1.0 }, 36.0);
             c.group(a, 30.0 * (1.0 - a), 1.0, r(x, y - HEAD, w, b.h + HEAD), || {
                 c.text(head, r(x + 2.0, y - HEAD, w, 22.0), 14.0, true, Al::L, TEXT);
-                c.well(b, 12.0);
+                c.sheet(b);
                 for (i, (name, v)) in rows.iter().enumerate() {
                     let ry = y + i as f32 * ROW;
                     if i > 0 {
@@ -3775,19 +3768,19 @@ impl Ui {
             let a = self.mo.enter(("group", n), if self.is_new() { 12.0 * n as f32 } else { -1.0 }, 36.0);
             c.group(a, 30.0 * (1.0 - a), 1.0, r(x, y - HEAD, w, b.h + HEAD), || {
             c.text(head, r(x + 2.0, y - HEAD, w, 22.0), 14.0, true, Al::L, TEXT);
-            c.well(b, 12.0);
+            c.sheet(b);
             let mut next = y;
             for (i, (ic, name)) in g.iter().enumerate() {
                 let ry = next;
                 next += size(name);
                 if *name == "Keys" {
-                    c.clip(b, 12.0);
+                    c.clip(b, BIG);
                     self.key_lines(c, r(x, ry, w, ROW), &keys);
                     c.unclip();
                     continue;
                 }
                 if *name == "Games" {
-                    c.clip(b, 12.0);
+                    c.clip(b, BIG);
                     self.game_lines(c, r(x, ry, w, ROW), &s.games);
                     c.unclip();
                     continue;
@@ -3803,8 +3796,8 @@ impl Ui {
                             c.fill(r(x + 16.0, ry, w - 32.0, 1.0), 0.0, wa(0.09));
                             c.icon_text(ic, r(x + 18.0, ry, 32.0, ROW), 13.5, false, TEXT);
                             c.text(name, r(x + 46.0, ry - 0.5, 80.0, ROW), 13.5, false, Al::L, TEXT);
-                            c.sunk(q, 8.0);
-                            c.ring(q.grow(-0.5), 7.5, wa((0.2 * l).max(0.45 * t)), 1.0);
+                            c.sunk(q, SMALL);
+                            c.ring(q.grow(-0.5), SMALL - 0.5, wa((0.2 * l).max(0.45 * t)), 1.0);
                             let line = r(q.x + 11.0, q.y, q.w - 22.0, q.h);
                             if typing {
                                 self.input(c, q, line, (13.0, false, false), "Your text", "");
@@ -3874,10 +3867,10 @@ impl Ui {
                         let b = r(right - 36.0 * there - bw, cy, bw, 32.0);
                         self.button(c, b, None, &t, Act::Hotkey(RECORD_KEY), false);
                         let ring = self.mo.on("reckeyring", wait, 36.0);
-                        c.ring(b.grow(-0.5), 7.5, wa(0.6 * ring), 1.0);
+                        c.ring(b.grow(-0.5), SMALL - 0.5, wa(0.6 * ring), 1.0);
                         // Another program has this key.
                         let bad = self.mo.on("reckeyred", self.record_bad && key.is_some() && !wait, 36.0);
-                        c.ring(b.grow(-0.5), 7.5, C(RED.0, 0.9 * bad), 1.0);
+                        c.ring(b.grow(-0.5), SMALL - 0.5, C(RED.0, 0.9 * bad), 1.0);
                     }
                     "Preset" => {
                         let l: Vec<(u32, &str)> = settings::PRESETS.iter().map(|q| (q.0, q.1)).collect();
@@ -4000,7 +3993,7 @@ impl Ui {
                         let tw = (c.g.text_width(&t, 13.0, false) + 20.0).min(w - 330.0);
                         let q = r(b.x - 8.0 - tw, cy, tw, 32.0);
                         let k = self.lit(q, &Act::Folder);
-                        c.fill(q, 7.0, wa(0.07 * k));
+                        c.fill(q, SMALL, wa(HOVER * k));
                         c.text(&t, r(q.x + 8.0, q.y - 0.5, q.w - 12.0, q.h), 13.0, false, Al::R, mix(SUB, WHITE, k));
                     }
                 }
@@ -6516,7 +6509,7 @@ fn shots(out: &Path, clips: &Path) {
                 ui.spin = (0.6 + t as f32 * 0.35, Instant::now());
                 (ui.pill_old, ui.pill_now, ui.pill_at) = (a.sign(0.6), b, Instant::now() - std::time::Duration::from_millis(t as u64 * 55));
                 let q = r(20.0 + t as f32 * 95.0, 10.0 + i as f32 * 39.0, 40.0, 30.0);
-                c.fill(q, 8.0, if b == Pill::Failed { RED } else { C(0xe8e8e8, 1.0) });
+                c.fill(q, SMALL, if b == Pill::Failed { RED } else { C(0xe8e8e8, 1.0) });
                 ui.pill_box = (q, WHITE);
                 ui.draw_sign(&c);
             }
@@ -6855,7 +6848,7 @@ mod tests {
                 println!("frosted glass: {:.2} ms", ms(&mut || {
                     let s = ui.surf.as_ref().unwrap();
                     s.rt.BeginDraw();
-                    s.canvas(g).frost(&img, v, b, 12.0);
+                    s.canvas(g).frost(&img, v, b, BIG);
                     let _ = s.rt.EndDraw(None, None);
                 }));
             }
