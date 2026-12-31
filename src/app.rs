@@ -192,8 +192,6 @@ struct App {
     film_asked: bool,
     /// New settings wait for the end of the recording.
     later: bool,
-    /// The settings could not be read, so nothing is recorded until they can.
-    unread: bool,
     guard: recorder::Guard,
     deaf: Deaf,
     stuck: Stuck,
@@ -919,8 +917,6 @@ impl App {
         if new.unread || new == self.settings {
             return;
         }
-        // Now the recorder may run. The rest of this function finds it paused, as it is.
-        let first = std::mem::take(&mut self.unread) && self.paused;
         let old = std::mem::replace(&mut self.settings, new);
         if old.log && !self.settings.log {
             crate::log::note("The user turned the log off");
@@ -966,7 +962,7 @@ impl App {
         // The user turned it on: at once, so they see what it does.
         self.follow_game(if self.settings.while_game && !old.while_game { Duration::ZERO } else { self.keep() });
         self.tell_discord();
-        if first {
+        if old.unread && self.paused {
             self.pause();
         }
         self.tray(NIM_MODIFY);
@@ -1061,7 +1057,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.flash = false;
                 let _ = KillTimer(hwnd, TIMER_FLASH);
             } else {
-                if app.unread {
+                if app.settings.unread {
                     app.reload();
                 }
                 app.look();
@@ -1165,16 +1161,9 @@ pub fn run(args: &[String]) {
             }
         }
         let mut settings = Settings::load();
-        // Another program can have the file open for a moment.
-        for _ in 0..20 {
-            if !settings.unread {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-            settings = Settings::load();
-        }
-        let unread = settings.unread && !paused;
-        let paused = paused || unread;
+        // Nothing is recorded until they can be read. After `--paused` it starts only when the user wants it.
+        settings.unread &= !paused;
+        let paused = paused || settings.unread;
         if !Settings::path().exists() {
             let _ = settings.save();
         }
@@ -1200,7 +1189,6 @@ pub fn run(args: &[String]) {
             record_bad: false,
             film_asked: false,
             later: false,
-            unread,
             guard: Default::default(),
             deaf: Deaf::new(sound),
             stuck: Stuck { again: stuck, ..Default::default() },
@@ -1222,9 +1210,6 @@ pub fn run(args: &[String]) {
         APP = Box::into_raw(app);
         let app = &mut *APP;
         crate::log::begin(if sound { "OpenClip starts again to get the sound back" } else if stuck { "OpenClip starts again to get the screen back" } else if again { "OpenClip starts again after a crash" } else if paused { "OpenClip starts and stays paused" } else { "OpenClip starts" }, &app.settings);
-        if unread {
-            crate::log::fault("The settings cannot be read, so nothing is recorded until they can");
-        }
         app.watch.set_own(&app.settings.games);
         app.find_screen();
         let main = || crate::screens::list().into_iter().find(|s| (s.at.0, s.at.1) == (0, 0)).map(|s| s.name);
