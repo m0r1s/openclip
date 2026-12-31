@@ -205,7 +205,7 @@ fn main() {
     } else if args.first().map_or(false, |a| a == "--tray") {
         tray::run();
     } else {
-        app::run(args.iter().any(|a| a == "--again"), args.iter().any(|a| a == "--paused"), args.iter().any(|a| a == "--sound"));
+        app::run(&args);
     }
     log::finish(std::time::Duration::from_secs(1));
 }

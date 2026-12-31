@@ -1787,6 +1787,25 @@ mod tests {
         }
     }
 
+    /// Windows gives a screen to a process only one time, and to another process at the same time.
+    /// So a recorder thread that hangs keeps it, see `Stuck` in app.rs.
+    #[test]
+    #[ignore]
+    fn a_process_gets_a_screen_once() {
+        let new = || Capture::new(60, 0, true, "").map(drop);
+        let first = Capture::new(60, 0, true, "").unwrap();
+        let second = std::thread::spawn(move || new().map_err(|e| e.code().0 as u32)).join().unwrap();
+        assert_eq!(second, Err(0x80070057));
+        let me = std::env::current_exe().unwrap();
+        if std::env::var("OPENCLIP_TEST_CHILD").is_err() {
+            let mut c = std::process::Command::new(me);
+            let ok = c.args(["--ignored", "a_process_gets_a_screen_once"]).env("OPENCLIP_TEST_CHILD", "1").status().unwrap();
+            assert!(ok.success());
+        }
+        drop(first);
+        assert!(new().is_ok());
+    }
+
     /// Measurement: the time of the Direct3D device creation, with different options.
     /// Run each test in its own process: the first creation in a process loads the driver.
     unsafe fn make(explicit: bool, flags: D3D11_CREATE_DEVICE_FLAG, name: &str) {

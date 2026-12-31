@@ -14,7 +14,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
-use windows::Win32::System::Threading::{CreateMutexW, CreateProcessW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW};
+use windows::Win32::System::Threading::{CreateMutexW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, TerminateProcess, WaitForSingleObject, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -119,6 +119,35 @@ impl Deaf {
     }
 }
 
+/// The recorder threads that hang in the graphics driver. Such a thread can still hold the screen, and then Windows gives
+/// it to no other thread of this process (0x80070057). Only a new process gets it.
+#[derive(Default)]
+struct Stuck {
+    threads: Vec<std::thread::JoinHandle<()>>,
+    /// Since this time there is a thread that hangs, and no other one records.
+    since: Option<Instant>,
+    /// This process started for this reason. So it waits longer, and OpenClip never starts again and again.
+    again: bool,
+}
+
+impl Stuck {
+    /// A thread ends by itself when its call comes back.
+    fn any(&mut self) -> bool {
+        self.threads.retain(|t| !t.is_finished());
+        !self.threads.is_empty()
+    }
+
+    /// Is it time for a new process? `age`: how long this one runs. A new thread first gets 10 s, that is some tries.
+    fn due(&mut self, hangs: bool, records: bool, age: Duration, now: Instant) -> bool {
+        if !hangs || records {
+            self.since = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        now - since >= Duration::from_secs(10) && age >= Duration::from_secs(if self.again { 600 } else { 60 })
+    }
+}
+
 /// "Only while a game runs": is the recorder off now?
 #[derive(Default)]
 struct Rest {
@@ -165,6 +194,7 @@ struct App {
     later: bool,
     guard: recorder::Guard,
     deaf: Deaf,
+    stuck: Stuck,
     last_saved: String,
     taskbar_created: u32,
     watch: crate::games::Watch,
@@ -444,7 +474,7 @@ impl App {
     /// The technical values, one in each line.
     unsafe fn stats(&self) -> String {
         use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2};
-        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        use windows::Win32::System::Threading::GetProcessTimes;
         let s = self.shared.stats.lock().unwrap().clone();
         let me = GetCurrentProcess();
         let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
@@ -643,6 +673,7 @@ impl App {
     /// Does the recorder still work? If not, tell the user and start it again.
     unsafe fn check(&mut self) {
         if self.rests() {
+            self.stuck.since = None;
             return;
         }
         let s = &self.shared;
@@ -656,6 +687,11 @@ impl App {
         }
         // A thread that is gone has no beat, so this finds it too.
         let (state, fails, beat) = (s.state.load(Ordering::Relaxed), s.fails.load(Ordering::Relaxed), s.beat.load(Ordering::Relaxed));
+        let (hangs, age) = (self.stuck.any(), crate::START.get().map_or(Duration::ZERO, |t| t.elapsed()));
+        if self.stuck.due(hangs, state == STATE_RECORDING, age, Instant::now()) {
+            crate::log::fault("The thread that hangs keeps the screen, so OpenClip starts again");
+            return self.renew("--stuck");
+        }
         match self.guard.look(state, fails, beat) {
             Some(recorder::Alarm::Stopped) => popup("stopped", None),
             Some(recorder::Alarm::Again) => {
@@ -667,7 +703,7 @@ impl App {
                 popup("stopped", None);
                 // Do not wait for a thread that hangs. It ends by itself when its call comes back.
                 self.shared.quit.store(true, Ordering::Relaxed);
-                self.thread = None;
+                self.stuck.threads.extend(self.thread.take());
                 if self.shared.save.swap(0, Ordering::Relaxed) > 0 {
                     recorder::saved(&self.shared, None);
                 }
@@ -678,6 +714,19 @@ impl App {
             None => return,
         }
         tell(3);
+    }
+
+    /// Go on in a new process. `why` is its option. A recording goes on in a new file.
+    unsafe fn renew(&self, why: &str) {
+        let mut args = vec!["--again".as_ref(), why.as_ref()];
+        if self.filming() {
+            args.push("--film".as_ref());
+        }
+        if let Some(p) = exe().ok().and_then(|e| start(&e, &args).ok()) {
+            let _ = CloseHandle(p);
+            // The new one waits until this one is gone.
+            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
     }
 
     /// Is the sound away for long? When another process gets it, only a new start helps. Never during a recording.
@@ -698,11 +747,7 @@ impl App {
             let (helps, free) = (self.deaf.helps(code), !self.rests() && !self.filming());
             crate::log::note(format!("No sound device, but another process gets: {}", ["none", "desktop sound", "the microphone", "both"].get(code as usize).unwrap_or(&"no answer")));
             if helps && free {
-                if let Some(p) = exe().ok().and_then(|e| start(&e, &["--again".as_ref(), "--sound".as_ref()]).ok()) {
-                    let _ = CloseHandle(p);
-                    // The new one waits until this one is gone.
-                    let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
+                self.renew("--sound");
             }
         } else if due && !self.rests() && !self.filming() {
             self.deaf.next = (self.deaf.next * 2).min((Instant::now() - self.deaf.since).as_secs() + 3600);
@@ -734,6 +779,7 @@ impl App {
             if now != beat {
                 (beat, at) = (now, std::time::Instant::now());
             } else if at.elapsed().as_secs() >= 5 {
+                self.stuck.threads.push(t);
                 return crate::log::fault(format!("The recorder does not end, last step \"{}\"", crate::log::last_step().trim()));
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -1077,9 +1123,11 @@ unsafe extern "system" fn front_changed(_: HWINEVENTHOOK, _: u32, _: HWND, _: i3
 /// So long the program waits at its end for a clip that goes to a slow disk.
 pub const LAST_SAVE: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// `again` = the program before this one crashed, or with `sound`, it got no sound device any more.
-/// `paused` = it was paused before an update.
-pub fn run(again: bool, paused: bool, sound: bool) {
+/// The options: `--again` = the program before this one crashed, or with `--sound`, it got no sound device any more, or
+/// with `--stuck`, its recorder hung and kept the screen. `--paused` = it was paused before an update.
+/// `--film` = the user makes a recording.
+pub fn run(args: &[String]) {
+    let [again, paused, sound, stuck, film] = ["--again", "--paused", "--sound", "--stuck", "--film"].map(|o| args.iter().any(|a| a == o));
     // The code of the graphics driver runs in this process too. Its faults come to `crashed`.
     std::panic::set_hook(Box::new(|e| {
         eprintln!("{e}");
@@ -1127,6 +1175,7 @@ pub fn run(again: bool, paused: bool, sound: bool) {
             later: false,
             guard: Default::default(),
             deaf: Deaf::new(sound),
+            stuck: Stuck { again: stuck, ..Default::default() },
             last_saved: String::new(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             watch: Default::default(),
@@ -1144,11 +1193,12 @@ pub fn run(again: bool, paused: bool, sound: bool) {
         });
         APP = Box::into_raw(app);
         let app = &mut *APP;
-        crate::log::begin(if sound { "OpenClip starts again to get the sound back" } else if again { "OpenClip starts again after a crash" } else if paused { "OpenClip starts and stays paused" } else { "OpenClip starts" }, &app.settings);
+        crate::log::begin(if sound { "OpenClip starts again to get the sound back" } else if stuck { "OpenClip starts again to get the screen back" } else if again { "OpenClip starts again after a crash" } else if paused { "OpenClip starts and stays paused" } else { "OpenClip starts" }, &app.settings);
         app.watch.set_own(&app.settings.games);
         app.find_screen();
         let main = || crate::screens::list().into_iter().find(|s| (s.at.0, s.at.1) == (0, 0)).map(|s| s.name);
         app.screen_now = app.chosen.clone().or_else(main).unwrap_or_default();
+        app.shared.film.store(film, Ordering::Relaxed);
         if !paused {
             app.begin();
         }
@@ -1177,6 +1227,11 @@ pub fn run(again: bool, paused: bool, sound: bool) {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             DispatchMessageW(&msg);
         }
+        // The normal end of a process waits for the graphics driver, and a thread that hangs in it can have its locks.
+        if app.stuck.any() {
+            crate::log::finish(Duration::from_secs(1));
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
     }
 }
 
@@ -1203,6 +1258,35 @@ mod tests {
         let mut d = Deaf::new(true);
         assert!(!d.due(0, false, at(0)) && !d.due(3, false, at(2)) && !d.due(3, false, at(1800)) && d.due(3, false, at(1802)));
         assert!(!d.due(0, true, at(1900)) && !d.due(1, true, at(1902)) && d.due(1, true, at(2022)));
+    }
+
+    /// A thread hangs and no other one records: a new process after 10 s, but not soon after a start.
+    #[test]
+    fn a_stuck_thread_needs_a_new_process() {
+        let (t, s) = (Instant::now(), Duration::from_secs);
+        // The program runs since 1000 s.
+        let mut k = Stuck::default();
+        let mut due = |at: u64, hangs, records| k.due(hangs, records, s(1000 + at), t + s(at));
+        // An error without a thread that hangs is no reason: the screen is off or locked.
+        assert!(!due(0, false, false) && !due(500, false, false));
+        assert!(!due(502, true, false) && !due(511, true, false) && due(512, true, false));
+        // The next thread records, also on another screen. Later it gets no screen.
+        assert!(!due(514, true, true) && !due(900, true, false) && !due(908, true, false) && due(910, true, false));
+        // The call came back.
+        assert!(!due(912, false, false) && !due(914, true, false));
+        for (again, first) in [(false, 60), (true, 600)] {
+            let mut k = Stuck { again, ..Default::default() };
+            assert!(!k.due(true, false, s(8), t + s(8)) && !k.due(true, false, s(first - 1), t + s(first - 1)) && k.due(true, false, s(first), t + s(first)));
+        }
+        // Only threads that still run count.
+        let (tell, wait) = std::sync::mpsc::channel::<()>();
+        let mut k = Stuck { threads: vec![crate::go(|| ()), crate::go(move || _ = wait.recv())], ..Default::default() };
+        assert!(k.any());
+        drop(tell);
+        while k.any() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(k.threads.is_empty());
     }
 
     /// Windows must read the same parts from the line that we put in.
