@@ -87,15 +87,12 @@ const CHAT: usize = 1;
 const OTHER: usize = 2;
 const NAMES: [&str; 3] = ["Game", "Voice chat", "Other sounds"];
 
-/// In place of the id of the speakers: Windows does not give the sound of a chosen program.
-pub const REFUSED: &str = "refused";
-
 /// Which sound goes into the clips.
 #[derive(Clone, Default, PartialEq)]
 pub struct Wish {
     /// The id of the sound device, empty = the default one. None = no sound of the PC.
     pub desktop: Option<String>,
-    /// Only the sound of these programs: the file, and the name for people. Empty = automatic.
+    /// Only the sound of these programs: the name of the file, and the name for people. Empty = automatic.
     pub programs: Vec<(String, String)>,
     /// The id of the microphone, empty = the default one. None = no microphone.
     pub mic: Option<String>,
@@ -648,16 +645,6 @@ fn nested(list: &[Process], v: &mut [Take]) {
     for i in 0..v.len() {
         let mine: Vec<(usize, u32)> = v.iter().filter(|t| inside(list, t.pid, v[i].pid)).map(|t| (t.track, t.pid)).collect();
         v[i].minus = mine.iter().filter(|a| !mine.iter().any(|b| inside(list, a.1, b.1))).map(|a| a.0).collect();
-    }
-}
-
-/// Another program can have the same file name. When the one with the chosen path runs too, only that one counts.
-fn right_ones(list: &mut [Process], count: usize, right: &dyn Fn(usize, u32) -> bool) {
-    for i in 0..count {
-        let good: Vec<u32> = list.iter().filter(|p| p.name == Some(i) && right(i, p.pid)).map(|p| p.pid).collect();
-        if !good.is_empty() {
-            list.iter_mut().filter(|p| p.name == Some(i) && !good.contains(&p.pid)).for_each(|p| p.name = None);
-        }
     }
 }
 
@@ -1427,13 +1414,8 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, wish: &Wish) -> Result<()> {
                 refused.retain(|r| r.1 > now);
                 let bad = |p: u32| refused.iter().any(|r| r.0 == p);
                 let plan = if by_hand {
-                    let paths: Vec<&str> = wish.programs.iter().take(PROGRAMS).map(|p| p.0.as_str()).collect();
-                    // The folder of some programs changes with each update.
-                    let files: Vec<&str> = paths.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or("")).collect();
-                    let mut list = processes(&files);
-                    right_ones(&mut list, files.len(), &|i, pid| crate::games::exe_of(pid).is_some_and(|e| crate::games::same_program(&e, paths[i])));
-                    sh.devices.lock().unwrap()[0] = if refused.is_empty() { String::new() } else { REFUSED.into() };
-                    chosen(&list, files.len(), &bad)
+                    let files: Vec<&str> = wish.programs.iter().take(PROGRAMS).map(|p| p.0.as_str()).collect();
+                    chosen(&processes(&files), files.len(), &bad)
                 } else {
                     let mut pid = 0;
                     if game != 0 {
@@ -1660,18 +1642,6 @@ pub mod tests {
         d.lanes[0].put(at + 100, 480, Some(&[7; 960]), &sh);
         d.frame(&mut parts);
         assert_eq!((parts[0][199], parts[0][200], parts[0][1159], parts[0][1160]), (0, 7, 7, 0));
-    }
-
-    /// Two programs with the same file name. The chosen folder decides, and without it each one counts.
-    #[test]
-    fn the_right_one_of_two() {
-        let make = || [(5, Some(0)), (6, Some(0)), (7, None), (8, Some(1))].map(|(pid, name)| Process { pid, parent: 1, born: 0, name });
-        let names = |v: &[Process]| v.iter().map(|p| p.name).collect::<Vec<_>>();
-        let (mut a, mut b) = (make(), make());
-        right_ones(&mut a, 2, &|i, pid| (i, pid) == (0, 6));
-        assert_eq!(names(&a), [None, Some(0), None, Some(1)]);
-        right_ones(&mut b, 2, &|_, _| false);
-        assert_eq!(names(&b), [Some(0), Some(0), None, Some(1)]);
     }
 
     /// The sound of each track before the encoder, for the tests that ask for it.

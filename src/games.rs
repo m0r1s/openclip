@@ -166,7 +166,7 @@ pub fn runs(pid: u32) -> bool {
     unsafe { exe_of(pid) }.map_or(false, |e| e.to_lowercase().contains("openclip"))
 }
 
-pub unsafe fn exe_of(pid: u32) -> Option<String> {
+unsafe fn exe_of(pid: u32) -> Option<String> {
     let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
     let mut b = [0u16; 1024];
     let mut n = b.len() as u32;
@@ -263,7 +263,7 @@ pub unsafe fn name_of(exe: &str, list: &Path) -> String {
 }
 
 /// The same file. Some programs get a new folder with each update: one folder with a number may be different.
-pub fn same_program(a: &str, b: &str) -> bool {
+fn same_program(a: &str, b: &str) -> bool {
     if a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase() {
         return true;
     }

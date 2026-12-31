@@ -3727,7 +3727,7 @@ impl Ui {
                 ("Last save", if v("saved_bytes") > 0.0 { format!("{} in {} ms", mb(v("saved_bytes")), t("saved_ms")) } else { "None".into() }),
             ]));
             out.push((1, "Sound", vec![
-                ("Desktop sound", if !self.s.wish().programs.is_empty() { if t("sound_device") == crate::audio::REFUSED { "Windows refuses a program" } else { "Only the chosen programs" }.into() } else if self.s.desktop_audio { device(t("sound_device")) } else { "Off".into() }),
+                ("Desktop sound", if !self.s.wish().programs.is_empty() { "Only the chosen programs".into() } else if self.s.desktop_audio { device(t("sound_device")) } else { "Off".into() }),
                 ("Microphone", if self.s.mic { device(t("mic_device")) } else { "Off".into() }),
                 ("Sound tracks", format!("{}, {}", t("tracks"), mb(v("sound")))),
                 ("Devices opened", t("opens")),
@@ -7706,7 +7706,7 @@ mod tests {
             }
             settle();
             assert!(!ui.hits.iter().any(|x| x.1 == Act::ProgramMenu));
-            let files = || Settings::load().wish().programs.iter().map(|p| p.0.rsplit('\\').next().unwrap().to_string()).collect::<Vec<_>>();
+            let files = || Settings::load().wish().programs.iter().map(|p| p.0.clone()).collect::<Vec<_>>();
             assert_eq!(files(), ["one.exe", "two.exe", "three.exe", "four.exe"]);
             assert_eq!(Settings::load().programs[0].1, "Name | x");
             click(h, |a| *a == Act::ProgramGone(1));
