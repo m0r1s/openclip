@@ -323,15 +323,6 @@ pub unsafe fn trim(path: &Path, parts: &[(f64, f64)], how: &Sound, over: bool) -
         if !same_pictures(path, &tmp, &joints) {
             return Err(no_video());
         }
-        // A damaged clip can end early for this program, and the rest of it can still be good for others.
-        if over {
-            let end = seconds(path)?;
-            let want: f64 = parts.iter().map(|p| p.1.min(end) - p.0).sum();
-            if seconds(&tmp)? < want - 3.0 {
-                crate::log::note("The new clip is too short, so the old one stays");
-                return Err(no_video());
-            }
-        }
         let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         // The old clip gets another name first. Only when the new one is in its place, the old one goes away.
         let mut old = PathBuf::new();
@@ -1887,31 +1878,6 @@ mod tests {
             assert!((seconds(&clip).unwrap() - 2.0).abs() < 0.05);
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
             assert_eq!(crate::games::label(&clip).as_deref(), Some("PEAK"));
-            std::fs::remove_dir_all(&dir).unwrap();
-        }
-    }
-
-    /// An mkv file (OPENCLIP_TEST_FILE) with a hole in the middle: this program reads only the first half. The user keeps
-    /// the old clip, and gets the first half only as a new one.
-    #[test]
-    #[ignore]
-    fn a_damaged_clip_stays() {
-        unsafe {
-            let _ = windows::Win32::System::Ole::OleInitialize(None);
-            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
-            let dir = std::env::temp_dir().join(format!("openclip hole {}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let clip = dir.join("clip.mkv");
-            let mut d = std::fs::read(std::env::var("OPENCLIP_TEST_FILE").unwrap()).unwrap();
-            let mid = d.len() / 2;
-            d[mid..mid + 60_000].fill(0);
-            std::fs::write(&clip, &d).unwrap();
-            println!("{:.1} s for Windows", seconds(&clip).unwrap());
-            assert!(trim(&clip, &[(1.0, 1e9)], &Sound::SAME, true).is_err());
-            assert!(std::fs::read(&clip).unwrap() == d && std::fs::read_dir(&dir).unwrap().count() == 1);
-            println!("new clip: {:?}", trim(&clip, &[(1.0, 1e9)], &Sound::SAME, false).map(|p| seconds(&p)));
-            // A part before the hole is complete.
-            assert!((seconds(&trim(&clip, &[(1.0, 3.0)], &Sound::SAME, true).unwrap()).unwrap() - 2.0).abs() < 0.05);
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
