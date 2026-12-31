@@ -1100,13 +1100,12 @@ pub fn is_ours(src: &Path) -> bool {
     any_picture(src, &|t| t.hdlr.windows(9).any(|w| w == b"OpenClip\0"))
 }
 
-/// Are there pictures in the file that no player shows? See the top of this file. `early`: only those before the start
-/// of a part, they begin with a keyframe. After the end of a part there can be up to three.
-pub fn hides(src: &Path, early: bool) -> bool {
-    any_picture(src, &|t| t.samples.iter().any(|s| (s.key || !early) && t.hidden(s)))
+/// Are there pictures before the start of a part that no player shows? They begin with a keyframe.
+pub fn hides(src: &Path) -> bool {
+    any_picture(src, &|t| t.samples.iter().any(|s| s.key && t.hidden(s)))
 }
 
-/// The times of these pictures.
+/// The times of all pictures that no player shows. See the top of this file. After the end of a part there can be up to three.
 pub fn hidden(src: &Path) -> Vec<f64> {
     let tracks = open(src).map_or(vec![], |x| x.2);
     tracks.iter().filter(|t| t.video).flat_map(|t| t.samples.iter().filter(|s| t.hidden(s)).map(|s| t.time(s))).collect()
@@ -1307,7 +1306,7 @@ pub mod tests {
             // A keyframe is at each 2 s. So only the parts from 2 s and from 4 s start clean.
             for (parts, early) in [(&[(0.0, 1.0), (3.5, 5.0)][..], true), (&[(3.5, 5.0)], true), (&[(0.0, 1.0), (4.0, 5.0)], false), (&[(2.0, 3.0), (4.0, 1e9)], false)] {
                 cut(&src, &out, parts, &Sound::SAME, &|_| 0.0, &|_, _, _| Ok(vec![]), &|_, _, _| Err(damaged())).unwrap();
-                assert_eq!(hides(&out, true), early, "{name} {parts:?}");
+                assert_eq!(hides(&out), early, "{name} {parts:?}");
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();

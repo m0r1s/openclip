@@ -313,7 +313,7 @@ unsafe fn small_in(dir: &Path, clip: &Path, src: &Path, a: f64, b: f64, how: &So
     let bytes = std::fs::metadata(src)?.len() as f64 * (b - a) / len.max(0.01);
     if bytes < limit as f64 * 1.1 {
         if let Ok(t) = make_cut(src, &out, &[(a, b)], &how) {
-            if std::fs::metadata(&out)?.len() <= limit && cut::is_h264(&out) && !cut::hides(&out, false) && same_pictures(src, &out, &t) {
+            if std::fs::metadata(&out)?.len() <= limit && cut::is_h264(&out) && cut::hidden(&out).is_empty() && same_pictures(src, &out, &t) {
                 step(1.0);
                 return Ok((out, false));
             }

@@ -4551,7 +4551,7 @@ impl Ui {
                             }
                             self.rescan();
                             // Without H.264 the start cannot be clean. Someone who gives the clip away must know it.
-                            if crate::cut::hides(&p, true) {
+                            if crate::cut::hides(&p) {
                                 show = true;
                                 self.say("Saved, but some removed pictures stay hidden in the file");
                             } else if starred {
@@ -7634,7 +7634,7 @@ mod tests {
             std::fs::remove_file(&file).unwrap();
             // The window comes back for a cut that has hidden pictures.
             if let Ok(f) = std::env::var("OPENCLIP_TEST_HIDES") {
-                assert!(crate::cut::hides(Path::new(&f), true));
+                assert!(crate::cut::hides(Path::new(&f)));
                 (ui.closing, ui.saving) = (true, true);
                 ui.tell.send(Done::Cut("C:\\old.mp4".into(), Some(f.into()), false)).unwrap();
                 ui.worker_results();
