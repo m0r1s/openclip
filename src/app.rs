@@ -1153,8 +1153,8 @@ pub fn run(args: &[String]) {
         while settings.unread {
             std::thread::sleep(Duration::from_secs(1));
             settings = Settings::load();
-            crate::log::set(settings.log);
         }
+        crate::log::set(settings.log);
         if !Settings::path().exists() {
             let _ = settings.save();
         }
