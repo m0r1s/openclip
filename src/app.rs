@@ -779,13 +779,12 @@ impl App {
         self.shared.quit.store(true, Ordering::Relaxed);
         let Some(t) = self.thread.take() else { return };
         // A thread that hangs in the graphics driver never ends. A long save of a recording is no hang: it has a beat.
-        // But a disk can be gone for ever. Then the next start of the program saves the recording.
-        let (mut beat, mut at, start) = (0, std::time::Instant::now(), std::time::Instant::now());
+        let (mut beat, mut at) = (0, std::time::Instant::now());
         while !t.is_finished() {
             let now = self.shared.beat.load(Ordering::Relaxed);
-            if now != beat && start.elapsed() < LAST_SAVE {
+            if now != beat {
                 (beat, at) = (now, std::time::Instant::now());
-            } else if at.elapsed().as_secs() >= 5 || start.elapsed() >= LAST_SAVE {
+            } else if at.elapsed().as_secs() >= 5 {
                 self.stuck.threads.push(t);
                 return crate::log::fault(format!("The recorder does not end, last step \"{}\"", crate::log::last_step().trim()));
             }
