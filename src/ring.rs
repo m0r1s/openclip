@@ -192,6 +192,8 @@ pub struct Ring {
     pub bytes: usize,
     /// How much of `bytes` is in RAM.
     pub ram: usize,
+    /// No frame is older than this number.
+    pub from: u64,
     writer: Option<Writer>,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
@@ -201,7 +203,7 @@ pub struct Ring {
 
 impl Ring {
     pub fn new(max_frames: u64) -> Self {
-        Ring { frames: VecDeque::new(), keys: VecDeque::new(), max_frames, bytes: 0, ram: 0, writer: None, sps: Vec::new(), pps: Vec::new(), vps: Vec::new() }
+        Ring { frames: VecDeque::new(), keys: VecDeque::new(), max_frames, bytes: 0, ram: 0, from: 0, writer: None, sps: Vec::new(), pps: Vec::new(), vps: Vec::new() }
     }
 
     /// Keep the frames in this file. Only the newest seconds are in RAM.
@@ -238,7 +240,7 @@ impl Ring {
 
     pub fn push(&mut self, f: Frame) {
         // A clip must start with a keyframe. Thus drop frames before the first keyframe.
-        if self.keys.is_empty() && !f.key {
+        if (self.keys.is_empty() && !f.key) || f.index < self.from {
             return;
         }
         if f.key {
@@ -277,6 +279,13 @@ impl Ring {
 
     pub fn len(&self) -> usize {
         self.frames.len()
+    }
+
+    /// Forget all frames before frame `n`, also those that the encoder gives later.
+    pub fn begin(&mut self, n: u64) {
+        self.frames.clear();
+        self.keys.clear();
+        (self.bytes, self.ram, self.from) = (0, 0, n);
     }
 }
 

@@ -87,12 +87,15 @@ const CHAT: usize = 1;
 const OTHER: usize = 2;
 const NAMES: [&str; 3] = ["Game", "Voice chat", "Other sounds"];
 
+/// In place of the id of the speakers: Windows does not give the sound of a chosen program.
+pub const REFUSED: &str = "refused";
+
 /// Which sound goes into the clips.
 #[derive(Clone, Default, PartialEq)]
 pub struct Wish {
     /// The id of the sound device, empty = the default one. None = no sound of the PC.
     pub desktop: Option<String>,
-    /// Only the sound of these programs: the name of the file, and the name for people. Empty = automatic.
+    /// Only the sound of these programs: the file, and the name for people. Empty = automatic.
     pub programs: Vec<(String, String)>,
     /// The id of the microphone, empty = the default one. None = no microphone.
     pub mic: Option<String>,
@@ -196,7 +199,7 @@ struct Lane {
 
 impl Lane {
     /// So much of the sound before `flushed` stays, for the subtraction.
-    const KEEP: i64 = 2 * FRAME;
+    const KEEP: i64 = 3 * FRAME;
 
     fn new(flushed: i64) -> Self {
         Lane { buf: vec![0; RATE as usize * 2], sound_end: 0, flushed, next: i64::MIN / 2, floor: 0 }
@@ -253,6 +256,11 @@ impl Lane {
     }
     /// Take the next frame. Returns false when the frame is silence (`out` is not written then).
     fn take(&mut self, out: &mut [i16]) -> bool {
+        // All is zero here already. After hours of sleep of the PC there are a million of these frames.
+        if self.sound_end <= self.flushed - Self::KEEP {
+            self.flushed += FRAME;
+            return false;
+        }
         for p in self.flushed - Self::KEEP..self.flushed - Self::KEEP + FRAME {
             let i = p.rem_euclid(RATE) as usize * 2;
             self.buf[i..i + 2].fill(0);
@@ -640,6 +648,16 @@ fn nested(list: &[Process], v: &mut [Take]) {
     for i in 0..v.len() {
         let mine: Vec<(usize, u32)> = v.iter().filter(|t| inside(list, t.pid, v[i].pid)).map(|t| (t.track, t.pid)).collect();
         v[i].minus = mine.iter().filter(|a| !mine.iter().any(|b| inside(list, a.1, b.1))).map(|a| a.0).collect();
+    }
+}
+
+/// Another program can have the same file name. When the one with the chosen path runs too, only that one counts.
+fn right_ones(list: &mut [Process], count: usize, right: &dyn Fn(usize, u32) -> bool) {
+    for i in 0..count {
+        let good: Vec<u32> = list.iter().filter(|p| p.name == Some(i) && right(i, p.pid)).map(|p| p.pid).collect();
+        if !good.is_empty() {
+            list.iter_mut().filter(|p| p.name == Some(i) && !good.contains(&p.pid)).for_each(|p| p.name = None);
+        }
     }
 }
 
@@ -1409,8 +1427,13 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, wish: &Wish) -> Result<()> {
                 refused.retain(|r| r.1 > now);
                 let bad = |p: u32| refused.iter().any(|r| r.0 == p);
                 let plan = if by_hand {
-                    let files: Vec<&str> = wish.programs.iter().take(PROGRAMS).map(|p| p.0.as_str()).collect();
-                    chosen(&processes(&files), files.len(), &bad)
+                    let paths: Vec<&str> = wish.programs.iter().take(PROGRAMS).map(|p| p.0.as_str()).collect();
+                    // The folder of some programs changes with each update.
+                    let files: Vec<&str> = paths.iter().map(|p| p.rsplit(['\\', '/']).next().unwrap_or("")).collect();
+                    let mut list = processes(&files);
+                    right_ones(&mut list, files.len(), &|i, pid| crate::games::exe_of(pid).is_some_and(|e| crate::games::same_program(&e, paths[i])));
+                    sh.devices.lock().unwrap()[0] = if refused.is_empty() { String::new() } else { REFUSED.into() };
+                    chosen(&list, files.len(), &bad)
                 } else {
                     let mut pid = 0;
                     if game != 0 {
@@ -1588,6 +1611,68 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, wish: &Wish) -> Result<()> {
 pub mod tests {
     use super::*;
     use windows::Win32::Media::MediaFoundation::*;
+
+    /// How much of the game stays in "Other sounds" when that stream is some packets later than the one of the game.
+    #[test]
+    fn the_game_goes_out_of_the_other_sounds() {
+        let sh = AudioShared::new(5, Default::default(), &Wish::default());
+        let noise = |mut s: u32| std::iter::repeat_with(move || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            if s & 0x100 > 0 { 1i16 } else { -1 }
+        });
+        for shift in (-4..=4).map(|k| k * 480i64) {
+            let n = 60_000usize;
+            let [game, other] = [0x9E37_79B9, 0x3C6E_F373].map(|s| noise(s).take(n).flat_map(|x| [x * 320; 2]).collect::<Vec<i16>>());
+            let sum: Vec<i16> = game.iter().zip(&other).map(|(a, b)| a + b * 3).collect();
+            let mut d = Desk::new(3, 3, 0);
+            d.plans.push_back((0, vec![Take { track: 0, pid: 1, only: true, minus: vec![] }, Take { track: 2, pid: 1, only: false, minus: vec![0] }]));
+            let mut got: Vec<i16> = vec![];
+            for (k, (one, all)) in (0i64..).zip(game.chunks_exact(960).zip(sum.chunks_exact(960))) {
+                d.lanes[0].put(4800 + k * 480, 480, Some(one), &sh);
+                d.lanes[2].put(4800 + k * 480 + shift, 480, Some(all), &sh);
+                while d.flushed() + 12000 < k * 480 {
+                    let mut out = [[0i16; FRAME as usize * 2]; PARTS];
+                    let on = d.frame(&mut out);
+                    got.extend(if on[2] { out[2] } else { [0; FRAME as usize * 2] });
+                }
+            }
+            // Frames 20 to 39: the search for the place is over by then.
+            let left: f32 = (20 * 1024..40 * 1024i64).map(|p| got[p as usize * 2] as f32 * game[(p - 4800 - shift) as usize * 2] as f32).sum::<f32>() / 20480.0 / 320.0 / 320.0;
+            assert!(left.abs() < 0.1, "{} packets later: {left:.2} of the game stays", shift / 480);
+        }
+    }
+
+    /// The PC slept for 8 hours. The sound must be there again at once, not after half a minute.
+    #[test]
+    fn after_a_long_sleep() {
+        let mut d = Desk::new(5, 4, 0);
+        let mut parts = [[0i16; FRAME as usize * 2]; PARTS];
+        let t = std::time::Instant::now();
+        while d.flushed() < 8 * 3600 * RATE {
+            assert!(!d.frame(&mut parts).contains(&true));
+        }
+        println!("{} ms", t.elapsed().as_millis());
+        assert!(t.elapsed().as_secs() < 8);
+        // Sound from now on is there as before.
+        let (at, sh) = (d.flushed(), AudioShared::new(5, Default::default(), &Wish::default()));
+        d.lanes[0].put(at + 100, 480, Some(&[7; 960]), &sh);
+        d.frame(&mut parts);
+        assert_eq!((parts[0][199], parts[0][200], parts[0][1159], parts[0][1160]), (0, 7, 7, 0));
+    }
+
+    /// Two programs with the same file name. The chosen folder decides, and without it each one counts.
+    #[test]
+    fn the_right_one_of_two() {
+        let make = || [(5, Some(0)), (6, Some(0)), (7, None), (8, Some(1))].map(|(pid, name)| Process { pid, parent: 1, born: 0, name });
+        let names = |v: &[Process]| v.iter().map(|p| p.name).collect::<Vec<_>>();
+        let (mut a, mut b) = (make(), make());
+        right_ones(&mut a, 2, &|i, pid| (i, pid) == (0, 6));
+        assert_eq!(names(&a), [None, Some(0), None, Some(1)]);
+        right_ones(&mut b, 2, &|_, _| false);
+        assert_eq!(names(&b), [Some(0), Some(0), None, Some(1)]);
+    }
 
     /// The sound of each track before the encoder, for the tests that ask for it.
     pub static HEARD: Mutex<Vec<Vec<i16>>> = Mutex::new(vec![]);

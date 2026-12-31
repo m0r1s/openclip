@@ -686,11 +686,17 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             }
             mark(1);
         }
-        if n - was > 30 * fps as u64 && film.is_some() {
-            // The PC was asleep. The recording ends before that, and not with hours of a still picture.
-            crate::log::note("The PC was asleep, so the recording ended");
-            shared.film.store(false, Ordering::Relaxed);
-            ending.extend(film.take().map(|x| x.stop()));
+        if n - was > 30 * fps as u64 {
+            // The PC was asleep. No clip and no recording may have hours of a still picture in it.
+            crate::log::note("The PC was asleep, so the replay starts from zero");
+            ring.begin(n);
+            // A still screen gets a keyframe too.
+            (key_at, changed_since_key) = (0, true);
+            if film.is_some() {
+                crate::log::note("The recording ended with the sleep");
+                shared.film.store(false, Ordering::Relaxed);
+                ending.extend(film.take().map(|x| x.stop()));
+            }
         }
         if changed {
             new_images += 1;
@@ -839,7 +845,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         shared.film_ms.store(film.as_ref().map_or(0, |x| (n.saturating_sub(x.from) * 1000 / fps as u64) as u32 + 1), Ordering::Relaxed);
 
         let whole = cfg.clip_seconds as u64 * fps as u64;
-        shared.filled.store((n.min(whole) * 1000 / fps as u64) as u32, Ordering::Relaxed);
+        shared.filled.store(((n - ring.from).min(whole) * 1000 / fps as u64) as u32, Ordering::Relaxed);
         // 24 KB is one second of sound.
         shared.size.store((ring.bytes as u64 / 1000) as u32 + cfg.clip_seconds * 24, Ordering::Relaxed);
 

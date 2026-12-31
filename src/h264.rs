@@ -414,6 +414,24 @@ pub fn fill(mut frames: Vec<Frame>, start: u64, end: u64, info: Option<&StreamIn
 mod tests {
     use super::*;
 
+    /// The PC sleeps for 8 hours, a moment after the last change of the screen. The next clip has nothing from before.
+    #[test]
+    fn a_clip_after_the_sleep() {
+        let info = StreamInfo::parse(&[0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 0xe0, 0x2d, 0x40, 0x00, 0x00, 0x50, 0x00, 0x00, 0x3e, 0x80, 0x00, 0x1d, 0x4c, 0x00, 0xf1, 0xc2, 0xaa], &[0x68, 0xee, 0x3c, 0xb0]).unwrap();
+        let mut ring = crate::ring::Ring::new(120 * 60);
+        let frame = |key: bool, index: u64| Frame { data: vec![0u8; 100].into(), key, index };
+        (0..36060).for_each(|i| ring.push(frame(i % 120 == 0, i)));
+        let wake = 36060 + 8 * 3600 * 60;
+        ring.begin(wake);
+        assert_eq!((ring.len(), ring.bytes, ring.ram), (0, 0, 0));
+        // The encoder still had a keyframe from before.
+        ring.push(frame(true, 36060));
+        (0..600).for_each(|i| ring.push(frame(i % 120 == 0, wake + i)));
+        let n = wake + 600;
+        let frames = fill(ring.snapshot(n - 1800), n - 1800, n, Some(&info));
+        assert_eq!((frames.len(), frames[0].index), (600, wake));
+    }
+
     /// `fill` as it was before `Filler`, all frames at the same time.
     fn old(frames: &[Frame], start: u64, end: u64, info: &StreamInfo) -> Vec<Frame> {
         let mut out = vec![];

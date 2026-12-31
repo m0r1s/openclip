@@ -491,11 +491,9 @@ impl Settings {
 
     /// Which sound goes into the clips.
     pub fn wish(&self) -> crate::audio::Wish {
-        // Only the name of the file: the folder of some programs changes with each update.
-        let file = |p: &str| p.rsplit(['\\', '/']).next().unwrap_or("").to_string();
         crate::audio::Wish {
             desktop: self.desktop_audio.then(|| self.sound_device.clone()),
-            programs: if self.by_hand && self.desktop_audio { self.programs.iter().map(|p| (file(&p.0), p.1.clone())).collect() } else { vec![] },
+            programs: if self.by_hand && self.desktop_audio { self.programs.clone() } else { vec![] },
             mic: self.mic.then(|| self.mic_device.clone()),
         }
     }
