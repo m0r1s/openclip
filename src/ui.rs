@@ -312,6 +312,7 @@ enum Act {
     Extension,
     /// The replay: 0 = in RAM, 1 = on the disk.
     Disk(u32),
+    Stretch(u32),
     Popup,
     Corner(u32),
     Date(u32),
@@ -3798,7 +3799,7 @@ impl Ui {
             (0, "Clip lengths", &[(icons::KEYBOARD, "Keys")]),
             (0, "Recording", &[(icons::KEYBOARD, "Start and stop")]),
             (0, "Screen", &[("", "Screens"), (icons::SPARKLES, "Automatic"), (icons::DEVICE_GAMEPAD_2, "Only the game"), (icons::PLAYER_RECORD, "Only while a game runs")]),
-            (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Bitrate"), (icons::FILE, "Format"), (icons::ALERT_TRIANGLE, "Extension"), (icons::SETTINGS, "Encoder"), (icons::STACK_2, "Replay")]),
+            (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), ("", "4:3 games"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Bitrate"), (icons::FILE, "Format"), (icons::ALERT_TRIANGLE, "Extension"), (icons::SETTINGS, "Encoder"), (icons::STACK_2, "Replay")]),
             (0, "After a save", &[(icons::BELL, "Popup"), (icons::LAYOUT_SIDEBAR, "Popup position"), (icons::MUSIC, "Sound")]),
             (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::STACK_2, "Sound tracks"), (icons::HEADSET, "Sound device"), ("", "Programs"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
             (1, "Clips", &[(icons::TAG, "Clip names"), (icons::CURSOR_TEXT, "Text"), (icons::CALENDAR, "Date"), (icons::EYE, "Example"), (icons::FOLDER, "Folder"), (icons::DEVICE_GAMEPAD_2, "A folder for each game"), (icons::BRAND_DISCORD, "Discord limit"), (icons::CHART_BAR, "Used space"), (icons::DATABASE, "Storage limit")]),
@@ -3992,6 +3993,16 @@ impl Ui {
                         self.switch(c, right, cy, s.while_game, Act::WhileGame);
                         let k = self.mo.on("whilegame", self.state == crate::app::WAITS, 36.0);
                         c.group(k, 0.0, 1.0, r(x, ry, w, ROW), || c.text("No game now", r(x + 210.0, ry - 0.5, right - 56.0 - x - 210.0, ROW), 13.0, false, Al::R, SUB));
+                    }
+                    "4:3 games" => {
+                        self.seg(c, right, cy, &[(0, "Black bars"), (1, "Stretch to fill")], s.stretch as u32, &Act::Stretch);
+                        // The icon shows the choice: the game in the clip, with bars or as wide as the clip.
+                        let k = self.mo.on("stretch", s.stretch, 36.0);
+                        let b = r(x + 19.0, ry + ROW / 2.0 - 5.5, 15.0, 11.0);
+                        c.ring(b, 2.5, TEXT, 1.2);
+                        let gw = 5.0 + 6.0 * k;
+                        c.fill(r(b.x + (b.w - gw) / 2.0, b.y + 2.0, gw, b.h - 4.0), 1.0, TEXT);
+                        c.group(k, 0.0, 1.0, r(x, ry, w, ROW), || c.text("Only in full screen", r(x + 120.0, ry - 0.5, right - 202.0 - x - 120.0, ROW), 13.0, false, Al::R, SUB));
                     }
                     "Replay" => self.seg(c, right, cy, &[(0, "In RAM"), (1, "On the disk")], s.disk as u32, &Act::Disk),
                     "Date" => {
@@ -5494,6 +5505,7 @@ impl Ui {
             Act::Device(true, id) => n.mic_device = id,
             Act::Device(false, id) => n.sound_device = id,
             Act::Disk(v) => n.disk = v == 1,
+            Act::Stretch(v) => n.stretch = v == 1,
             Act::Corner(v) => n.corner = v,
             Act::Date(v) => n.date = v,
             Act::Folders => n.folders = !n.folders,
@@ -6511,7 +6523,9 @@ fn shots(out: &Path, clips: &Path) {
         ui.s.games.clear();
         ui.s.folder = folder;
         ui.s.screen = "2".into();
+        ui.s.stretch = true;
         snap(&mut ui, "09-settings-min-width.png", MIN.0, 1340.0);
+        ui.s.stretch = false;
         ui.s.screen = String::new();
         let b = ui.device_at[0];
         ui.menu = Some((b.right() - DEVICE_W, b.bottom() + 4.0, Menu::Devices(false)));
@@ -8103,6 +8117,11 @@ mod tests {
             assert_eq!(Settings::load().more, [settings::Key { vk: 0x41, mods: 0, seconds: 15 }]);
             click(h, |a| *a == Act::Fps(30));
             click(h, |a| *a == Act::Height(720));
+            click(h, |a| *a == Act::Stretch(1));
+            assert!(Settings::load().stretch);
+            settle();
+            click(h, |a| *a == Act::Stretch(0));
+            assert!(!Settings::load().stretch);
             click(h, |a| *a == Act::Mic);
             // The new screen, the sound devices, and the rest of the choices.
             let all = screens::list();

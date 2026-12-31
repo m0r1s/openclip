@@ -66,6 +66,7 @@ fn test_mode(args: &[String]) {
             "--test" => seconds = num(&mut i),
             "--fps" => cfg.fps = num(&mut i),
             "--height" => cfg.height = num(&mut i),
+            "--stretch" => cfg.stretch = true,
             "--no-audio" => cfg.sound.desktop = None,
             "--probe" => cfg.probe = num(&mut i),
             "--trim" => cfg.trim = true,

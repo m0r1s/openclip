@@ -39,6 +39,8 @@ pub struct Config {
     pub format: u32,
     /// Output height in pixels. 0 = the height of the screen.
     pub height: u32,
+    /// A full screen in 4:3 fills the clip, as it fills the screen. Else it gets black bars.
+    pub stretch: bool,
     pub folder: PathBuf,
     pub sound: audio::Wish,
     /// Keep the replay in a temporary file, not in RAM.
@@ -444,7 +446,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     }
     let mut screen_nr = shared.screen_nr.load(Ordering::Relaxed);
     let screen = shared.screen.lock().unwrap().clone();
-    let mut cap = capture::Capture::new(cfg.fps, cfg.height, !cfg.no_shader, &screen)?;
+    let mut cap = capture::Capture::new(cfg.fps, cfg.height, !cfg.no_shader, cfg.stretch, &screen)?;
         crate::stamp("capture ready");
     shared.unseen.store(u32::MAX, Ordering::Relaxed);
     if cfg.only_game {
@@ -957,7 +959,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("openclip-end-{}", std::process::id()));
         for disk in [false, true] {
             let cfg = Config {
-                fps: 60, clip_seconds: 5, rc: RateControl::mean(12), encoder: String::new(), format: 0, height: 0, folder: folder.clone(), sound: audio::Wish { desktop: Some(String::new()), ..Default::default() },
+                fps: 60, clip_seconds: 5, rc: RateControl::mean(12), encoder: String::new(), format: 0, height: 0, stretch: false, folder: folder.clone(), sound: audio::Wish { desktop: Some(String::new()), ..Default::default() },
                 disk, only_game: false, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false,
             };
             let shared = Shared::new();

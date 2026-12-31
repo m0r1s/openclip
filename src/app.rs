@@ -348,6 +348,7 @@ pub fn config(s: &Settings) -> Config {
         encoder: s.encoder.clone(),
         format: s.format,
         height: s.height,
+        stretch: s.stretch,
         folder: s.folder.clone(),
         sound: s.wish(),
         disk: s.disk,

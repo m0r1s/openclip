@@ -2,7 +2,7 @@
 
 use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LUID, POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed};
 use std::time::{Duration, Instant};
@@ -30,30 +30,41 @@ fn text(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..w.iter().position(|c| *c == 0).unwrap_or(w.len())])
 }
 
+/// The ways from the graphics cards to the screens that are on.
+unsafe fn paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
+    let (mut np, mut nm) = (0, 0);
+    if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
+        return vec![];
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+    if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).is_err() {
+        return vec![];
+    }
+    paths.truncate(np as usize);
+    paths
+}
+
+fn head(kind: DISPLAYCONFIG_DEVICE_INFO_TYPE, size: usize, card: LUID, id: u32) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: kind, size: size as u32, adapterId: card, id }
+}
+
+/// The name of the screen at the end of this way.
+unsafe fn name_of(p: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    let mut s = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+    s.header = head(DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, std::mem::size_of_val(&s), p.sourceInfo.adapterId, p.sourceInfo.id);
+    (DisplayConfigGetDeviceInfo(&mut s.header) == 0).then(|| text(&s.viewGdiDeviceName))
+}
+
 /// All screens that are on, in the order of their numbers.
 pub fn list() -> Vec<Screen> {
     unsafe {
-        let (mut np, mut nm) = (0, 0);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
-            return vec![];
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).is_err() {
-            return vec![];
-        }
         let mut v: Vec<Screen> = vec![];
-        for p in &paths[..np as usize] {
-            let head = |kind, size: usize, card, id| DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: kind, size: size as u32, adapterId: card, id };
-            let mut s = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-            s.header = head(DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, std::mem::size_of_val(&s), p.sourceInfo.adapterId, p.sourceInfo.id);
+        for p in &paths() {
+            let Some(name) = name_of(p) else { continue };
             let mut t = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
             t.header = head(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, std::mem::size_of_val(&t), p.targetInfo.adapterId, p.targetInfo.id);
-            if DisplayConfigGetDeviceInfo(&mut s.header) != 0 {
-                continue;
-            }
             let _ = DisplayConfigGetDeviceInfo(&mut t.header);
-            let name = text(&s.viewGdiDeviceName);
             // Two monitors with the same picture are one screen.
             let Some(at) = place(&name).filter(|_| !v.iter().any(|x| x.name == name)) else { continue };
             let r = p.targetInfo.refreshRate;
@@ -66,6 +77,23 @@ pub fn list() -> Vec<Screen> {
         crate::order::sort(&mut v, |a, b| nr(a) < nr(b));
         v
     }
+}
+
+/// The size that this screen was made for, not turned. None: it does not say so.
+pub fn native(name: &str) -> Option<(u32, u32)> {
+    unsafe {
+        let p = paths().into_iter().find(|p| name_of(p).as_deref() == Some(name))?;
+        let mut m = DISPLAYCONFIG_TARGET_PREFERRED_MODE::default();
+        m.header = head(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, std::mem::size_of_val(&m), p.targetInfo.adapterId, p.targetInfo.id);
+        (DisplayConfigGetDeviceInfo(&mut m.header) == 0 && m.width > 0 && m.height > 0).then_some((m.width, m.height))
+    }
+}
+
+/// The screen with this window: its name, and its size as the user sees it.
+pub unsafe fn size_at(h: isize) -> (String, (u32, u32)) {
+    let i = info(MonitorFromWindow(HWND(h as *mut _), MONITOR_DEFAULTTOPRIMARY));
+    let m = i.monitorInfo.rcMonitor;
+    (text(&i.szDevice), ((m.right - m.left) as u32, (m.bottom - m.top) as u32))
 }
 
 /// Where a screen is, turned as the user sees it.
@@ -204,6 +232,7 @@ mod tests {
         for s in &v {
             assert!(!s.id.is_empty() && s.at.2 > 0 && s.name.starts_with("\\\\.\\DISPLAY"));
             unsafe { assert!(work_area(&s.name).0.left >= s.at.0) };
+            println!("{} was made for {:?}", s.name, native(&s.name));
         }
     }
 }

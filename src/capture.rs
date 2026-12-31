@@ -182,14 +182,24 @@ unsafe fn luid(card: &IDXGIAdapter) -> Option<(u32, i32)> {
 }
 
 /// The largest place with the shape of `src` in the middle of `out`. A difference of some pixels is no other shape.
-fn fit(src: (u32, u32), out: (u32, u32)) -> (u32, u32, u32, u32) {
-    let (w, h) = (src.0 as u64 * out.1 as u64, src.1 as u64 * out.0 as u64);
+fn fit(src: (u64, u64), out: (u32, u32)) -> (u32, u32, u32, u32) {
+    let (w, h) = (src.0 * out.1 as u64, src.1 * out.0 as u64);
     if w.abs_diff(h) * 100 < w.max(h) {
         return (0, 0, out.0, out.1);
     }
     // Wider than the picture: bars above and below.
-    let size = if w > h { (out.0, (h / src.0 as u64) as u32 & !1) } else { ((w / src.1 as u64) as u32 & !1, out.1) };
+    let size = if w > h { (out.0, (h / src.0) as u32 & !1) } else { ((w / src.1) as u32 & !1, out.1) };
     ((out.0 - size.0) / 2 & !1, (out.1 - size.1) / 2 & !1, size.0.max(2), size.1.max(2))
+}
+
+/// The screen has the size `now` and was made for `native`: does it stretch the picture along its long side, as with
+/// 4:3 on a 16:9 screen? Then the size that it was made for, turned as the user sees it.
+fn stretched(now: (u32, u32), native: (u32, u32)) -> Option<(u32, u32)> {
+    let long = |s: (u32, u32)| s.0.max(s.1) as u64;
+    let short = |s: (u32, u32)| s.0.min(s.1) as u64;
+    // A difference of some pixels is no other shape.
+    let other = long(native) * short(now) * 100 > long(now) * short(native) * 101;
+    other.then(|| if now.0 < now.1 { (short(native) as u32, long(native) as u32) } else { (long(native) as u32, short(native) as u32) })
 }
 
 /// A part of a turned screen (`w` x `h`, as the user sees it) in the image of the panel.
@@ -302,6 +312,12 @@ pub struct Capture {
     pub hz: f64,
     pub out_w: u32,
     pub out_h: u32,
+    /// Fill the clip with the picture of a 4:3 screen mode, as the screen does. Else it gets black bars.
+    stretch: bool,
+    /// The size of the screen now, and the one that it was made for. None: both have the same shape.
+    wide: Option<[(u32, u32); 2]>,
+    /// The screen that `wide` is about, and its size.
+    sized: (String, (u32, u32)),
     fps: u32,
     retry_at: std::time::Instant,
     pub lost_count: u32,
@@ -368,7 +384,7 @@ const FIT_AGAIN: [u64; 4] = [100, 400, 1000, 3000];
 impl Capture {
     /// `height` is the output height. 0 = the height of the screen.
     /// `target` is the name of the screen, see there.
-    pub fn new(fps: u32, height: u32, use_shader: bool, target: &str) -> Result<Self> {
+    pub fn new(fps: u32, height: u32, use_shader: bool, stretch: bool, target: &str) -> Result<Self> {
         unsafe {
             // A new device makes the graphics card run at its highest clock for 3 seconds. The recorder tries again every
             // 2 seconds while there is no screen, so it takes the same device again.
@@ -435,6 +451,9 @@ impl Capture {
                 hz: 0.0,
                 out_w: 0,
                 out_h: 0,
+                stretch,
+                wide: None,
+                sized: (String::new(), (0, 0)),
                 fps,
                 retry_at: std::time::Instant::now(),
                 lost_count: 0,
@@ -474,7 +493,8 @@ impl Capture {
             }
         crate::stamp("screen duplication open");
             // The output size stays the same for the life of the encoder.
-            (c.out_w, c.out_h) = out_size(c.src_w, c.src_h, height);
+            let (w, h) = c.wide.map_or((c.src_w, c.src_h), |s| s[1]);
+            (c.out_w, c.out_h) = out_size(w, h, height);
             c.prepare()?;
             Ok(c)
         }
@@ -569,6 +589,8 @@ impl Capture {
         self.desk_y = place.top;
         self.turn = (od.Rotation.0 - 1).clamp(0, 3) as u32;
         let (w, h) = ((place.right - place.left) as u32, (place.bottom - place.top) as u32);
+        let name = String::from_utf16_lossy(&od.DeviceName);
+        self.measure(name.trim_end_matches('\0').into(), (w, h));
         let rate = dupl.GetDesc().ModeDesc.RefreshRate;
         self.refresh_ms = if rate.Numerator > 0 { rate.Denominator as f64 * 1000.0 / rate.Numerator as f64 } else { 1000.0 };
         self.hz = 1000.0 / self.refresh_ms;
@@ -593,6 +615,18 @@ impl Capture {
         Ok(())
     }
 
+    /// The screen of the pictures has this name and size now. Does it stretch them?
+    fn measure(&mut self, name: String, now: (u32, u32)) {
+        let wide = if self.stretch { crate::screens::native(&name).and_then(|n| stretched(now, n)).map(|n| [now, n]) } else { None };
+        if wide != self.wide {
+            crate::log::note(match wide {
+                Some([a, b]) => format!("Stretches the picture as the screen does: {} x {} on a screen of {} x {}", a.0, a.1, b.0, b.1),
+                None => "Does not stretch the picture: the screen has its own shape".into(),
+            });
+        }
+        (self.wide, self.sized) = (wide, (name, now));
+    }
+
     /// The size of the image that Windows gives: as the panel shows it, not turned.
     fn panel(&self) -> (u32, u32) {
         if self.turn % 2 == 1 { (self.src_h, self.src_w) } else { (self.src_w, self.src_h) }
@@ -601,7 +635,8 @@ impl Capture {
     /// Where the screen is in the picture: left, top, width, height. All are even.
     fn fit(&self) -> (u32, u32, u32, u32) {
         let c = self.crop();
-        fit(((c[2] - c[0]) as u32, (c[3] - c[1]) as u32), (self.out_w, self.out_h))
+        let [now, native] = self.wide.unwrap_or([(1, 1); 2]).map(|s| (s.0 as u64, s.1 as u64));
+        fit(((c[2] - c[0]) as u64 * native.0 * now.1, (c[3] - c[1]) as u64 * native.1 * now.0), (self.out_w, self.out_h))
     }
 
     unsafe fn prepare(&mut self) -> Result<()> {
@@ -839,6 +874,12 @@ impl Capture {
             // Also when the game ended.
             if self.mirror.as_ref().is_some_and(|m| !m.alive()) {
                 self.mirror = None;
+            }
+            if self.stretch && self.mirrored && game != 0 {
+                let (name, size) = crate::screens::size_at(game);
+                if (&name, size) != (&self.sized.0, self.sized.1) {
+                    self.measure(name, size);
+                }
             }
         }
         if self.exclusive.0 || self.screen_until.is_some_and(|t| now < t) {
@@ -1233,8 +1274,13 @@ impl Capture {
             let frame = [fit.0 >> i, fit.1 >> i, fit.0 + fit.2 >> i, fit.1 + fit.3 >> i].map(|v| v as i32);
             let only = |a: Area| ctx.RSSetScissorRects(Some(&[RECT { left: a[0], top: a[1], right: a[2], bottom: a[3] }]));
             // One sample is the mean of up to 2 x 2 pixels. For a smaller picture take four samples.
-            let step = w / pw;
-            let mut taps = if step > 2.01 { [step / 4.0 / w, h / ph / 4.0 / h] } else { [0.0, 0.0] };
+            // A stretched picture can be much smaller in one direction only.
+            let mut taps = [pw, ph].map(|to| 0.25 / to);
+            for (t, step) in taps.iter_mut().zip([w / pw, h / ph]) {
+                if step <= 2.01 {
+                    *t = 0.0;
+                }
+            }
             if self.turn % 2 == 1 {
                 taps.swap(0, 1);
             }
@@ -1453,7 +1499,7 @@ mod tests {
     #[ignore]
     fn first_image_is_right() {
         unsafe {
-            let mut c = Capture::new(60, 0, true, "").unwrap();
+            let mut c = Capture::new(60, 0, true, false, "").unwrap();
             assert!(c.grab(0), "no image from Windows");
             let normal = read(&c);
             assert!(normal.iter().any(|p| *p != [0, 0, 0]), "the first image is black");
@@ -1532,10 +1578,19 @@ mod tests {
     #[ignore]
     fn shader_picture_is_right() {
         unsafe {
-            for (height, places) in [(0, vec![(301, 203), (300, 200), (-13, -9), (1900, 1061)]), (720, vec![(301, 203)]), (360, vec![(302, 203)])] {
+            // The last two are stretched: wider, and with less than half of the lines.
+            for (height, places, stretch) in [
+                (0, vec![(301, 203), (300, 200), (-13, -9), (1900, 1061)], None), (720, vec![(301, 203)], None), (360, vec![(302, 203)], None),
+                (0, vec![(301, 203), (-13, -9)], Some((2560, 1080))), (0, vec![(302, 203)], Some((1920, 480))),
+            ] {
                 let mut made = Vec::new();
                 for shader in [true, false] {
-                    let mut c = Capture::new(60, height, shader, "").unwrap();
+                    let mut c = Capture::new(60, height, shader, false, "").unwrap();
+                    if let Some(out) = stretch {
+                        c.wide = Some([(c.src_w, c.src_h), out]);
+                        (c.out_w, c.out_h) = out;
+                        c.prepare().unwrap();
+                    }
                     c.ensure_held().unwrap();
                     let (w, h) = (c.src_w as usize, c.src_h as usize);
                     // Soft areas, fine lines, noise and hard colour edges.
@@ -1636,7 +1691,7 @@ mod tests {
                             "{ow}x{oh}, pointer {px},{py}, {}: difference to the exact picture: brightness {:.2} (max {:.1}), colour {:.2} (max {:.1})",
                             c.method(), e[0].sqrt(), top[0], e[1].sqrt(), top[1]
                         );
-                        if shader && height == 0 {
+                        if shader && height == 0 && stretch.is_none() {
                             assert!(top[0] < 1.6 && top[1] < 1.6);
                         }
                         made.push((shader, n, got));
@@ -1658,7 +1713,7 @@ mod tests {
     fn images_that_nobody_can_read() {
         unsafe {
             for direct in [true, false] {
-                let mut c = Capture::new(60, 0, true, "").unwrap();
+                let mut c = Capture::new(60, 0, true, false, "").unwrap();
                 let (w, h) = (c.src_w, c.src_h);
                 let of = |c: &Capture, format, usage, bind: D3D11_BIND_FLAG, grey: u8| {
                     let desc = D3D11_TEXTURE2D_DESC {
@@ -1708,8 +1763,10 @@ mod tests {
     #[ignore]
     fn only_the_game_is_in_the_picture() {
         unsafe {
-            for shader in [true, false] {
-                let mut c = Capture::new(60, 0, shader, "").unwrap();
+            // At last the screen is in a mode of 4:3 that it stretches.
+            for (shader, wide) in [(true, None), (false, None), (true, Some([(1280, 960), (1920, 1080)])), (false, Some([(1280, 960), (1920, 1080)]))] {
+                let mut c = Capture::new(60, 0, shader, false, "").unwrap();
+                c.wide = wide;
                 c.only(0);
                 c.ensure_held().unwrap();
                 assert!(read(&c).iter().all(|p| *p == [0, 0, 0]), "a new picture is not black");
@@ -1722,7 +1779,7 @@ mod tests {
                 c.device.CreateTexture2D(&desc, None, Some(&mut t)).unwrap();
                 let target = t.unwrap();
                 // The full screen, a window with the same shape, and a square one that gets bars.
-                for crop in [[0, 0, w, h], [w / 4, h / 8, w * 3 / 4, h * 5 / 8], [301, 100, 1001, 800], [1240, 660, 1880, 1020]] {
+                for crop in [[0, 0, w, h], [w / 4, h / 8, w * 3 / 4, h * 5 / 8], [301, 100, 1001, 800], [1240, 660, 1880, 1020], [200, 40, 1480, 1000]] {
                     let cover = [crop[0] + 100, crop[1] + 60, crop[0] + 260, crop[1] + 140];
                     let game: Vec<[u8; 4]> = (0..w * h)
                         .map(|i| (i % w, i / w))
@@ -1739,12 +1796,16 @@ mod tests {
                     let (luma, colour) = read_nv12(&c, &target);
                     let (fx, fy, fw, fh) = c.fit();
                     let (ow, oh) = (c.out_w as i32, c.out_h as i32);
-                    let k = fw as f64 / (crop[2] - crop[0]) as f64;
+                    let k = [fw as f64 / (crop[2] - crop[0]) as f64, fh as f64 / (crop[3] - crop[1]) as f64];
+                    if crop[0] == 200 {
+                        // A game of 1280 x 960.
+                        assert_eq!((fw as i32, fh as i32), if wide.is_some() { (ow, oh) } else { (1440, 1080) });
+                    }
                     let (mut green, mut black, mut other) = (0, 0, 0);
                     for y in 0..oh {
                         for x in 0..ow {
-                            let at = |v: i32, from: u32, start: i32| (v - from as i32) as f64 / k + start as f64;
-                            let (sx, sy) = (at(x, fx, crop[0]), at(y, fy, crop[1]));
+                            let at = |v: i32, from: u32, start: i32, k: f64| (v - from as i32) as f64 / k + start as f64;
+                            let (sx, sy) = (at(x, fx, crop[0], k[0]), at(y, fy, crop[1], k[1]));
                             let near = |v: f64, e: i32| (v - e as f64).abs() < 5.0;
                             // The edge of a window over the game: black or green, but no sign of red.
                             let (l, v) = (luma[(y * ow + x) as usize] as i32, colour[(y / 2 * ow + x / 2 * 2 + 1) as usize] as i32);
@@ -1777,7 +1838,7 @@ mod tests {
     #[ignore]
     fn call_costs() {
         unsafe {
-            let mut c = Capture::new(60, 0, true, "").unwrap();
+            let mut c = Capture::new(60, 0, true, false, "").unwrap();
             assert!(c.grab(0));
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: c.out_w,
@@ -1852,8 +1913,8 @@ mod tests {
     #[test]
     #[ignore]
     fn a_process_gets_a_screen_once() {
-        let new = || Capture::new(60, 0, true, "").map(drop);
-        let first = Capture::new(60, 0, true, "").unwrap();
+        let new = || Capture::new(60, 0, true, false, "").map(drop);
+        let first = Capture::new(60, 0, true, false, "").unwrap();
         let second = std::thread::spawn(move || new().map_err(|e| e.code().0 as u32)).join().unwrap();
         assert_eq!(second, Err(0x80070057));
         let me = std::env::current_exe().unwrap();
@@ -1921,6 +1982,7 @@ mod shape_tests {
     #[test]
     fn other_shapes_get_bars() {
         let hd = (1920, 1080);
+        let fit = |src: (u32, u32), out| fit((src.0 as u64, src.1 as u64), out);
         assert_eq!(fit(hd, hd), (0, 0, 1920, 1080));
         assert_eq!(fit((2560, 1440), hd), (0, 0, 1920, 1080));
         // 1366 x 768 is 16:9 but for one pixel.
@@ -1934,6 +1996,38 @@ mod shape_tests {
                 assert!(x + w <= out.0 && y + h <= out.1 && (x | y | w | h) & 1 == 0, "{src:?} in {out:?}");
             }
         }
+    }
+
+    #[test]
+    fn stretched_screens() {
+        let hd = (1920, 1080);
+        // 4:3 and 5:4, also with more pixels than the screen has, and 16:10.
+        for now in [(1280, 960), (1024, 768), (1280, 1024), (1920, 1440), (1680, 1050)] {
+            assert_eq!(stretched(now, hd), Some(hd), "{now:?}");
+        }
+        // The shape of the screen, and one that is wider: a wrong answer of the screen must do no harm.
+        for now in [hd, (1280, 720), (1366, 768), (2560, 1440), (3440, 1440)] {
+            assert_eq!(stretched(now, hd), None, "{now:?}");
+        }
+        assert_eq!(stretched((1280, 1024), (1280, 1024)), None);
+        assert_eq!(stretched((1920, 1080), (3440, 1440)), Some((3440, 1440)));
+        // A turned screen. Its size comes not turned, or turned when the panel is built that way.
+        for native in [hd, (1080, 1920)] {
+            assert_eq!(stretched((960, 1280), native), Some((1080, 1920)));
+            assert_eq!(stretched((1080, 1920), native), None);
+        }
+    }
+
+    /// The real screen of this PC says for which size it was made, and in its own shape nothing is stretched.
+    #[test]
+    #[ignore]
+    fn this_screen() {
+        let c = Capture::new(60, 0, true, true, "").unwrap();
+        println!("{:?}, made for {:?}", c.sized, crate::screens::native(&c.sized.0));
+        assert_eq!(c.sized.1, (c.src_w, c.src_h));
+        assert!(crate::screens::native(&c.sized.0).is_some());
+        assert_eq!(unsafe { crate::screens::size_at(0) }, c.sized);
+        assert_eq!((c.wide, c.out_w, c.out_h), (None, c.src_w & !1, c.src_h & !1));
     }
 
     /// A picture of 3 x 2 on a turned panel, as in the documentation of Windows for each rotation.
@@ -1968,7 +2062,7 @@ mod spare_tests {
                 SetThreadDesktop(HDESK(id as *mut _)).unwrap();
                 let mut first = None;
                 for n in 1..=100 {
-                    assert!(Capture::new(60, 0, true, "").is_err(), "this desktop has a screen");
+                    assert!(Capture::new(60, 0, true, false, "").is_err(), "this desktop has a screen");
                     let spare = SPARE.lock().unwrap();
                     let (d, _, tries) = spare.as_ref().unwrap();
                     assert_eq!(tries, &n);
@@ -1978,7 +2072,7 @@ mod spare_tests {
             });
             let first = first.join().unwrap();
             let _ = CloseDesktop(own);
-            let c = Capture::new(60, 0, true, "").unwrap();
+            let c = Capture::new(60, 0, true, false, "").unwrap();
             assert_eq!(c.device.as_raw() as isize, first);
             assert!(SPARE.lock().unwrap().is_none());
         }
@@ -2008,7 +2102,7 @@ mod spare_tests {
         // The old one is still here, so a new one has another address.
         let mut old = None;
         for n in 4..=11 {
-            let c = Capture::new(60, 0, true, "").unwrap();
+            let c = Capture::new(60, 0, true, false, "").unwrap();
             assert_eq!(c.device.as_raw() as isize == first.unwrap(), n < 11, "try {n}");
             old.get_or_insert(c.device.clone());
             c.keep_device("");

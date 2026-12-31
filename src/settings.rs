@@ -187,6 +187,8 @@ pub struct Settings {
     pub programs: Vec<(String, String)>,
     /// The id of the screen to record. Empty = automatic.
     pub screen: String,
+    /// A game in 4:3 fills the clip, as it fills the screen. Else it gets black bars.
+    pub stretch: bool,
     /// Record only the game, not the other windows.
     pub only_game: bool,
     /// Record only while a game runs. Without one, the recorder is off.
@@ -252,6 +254,7 @@ impl Default for Settings {
             by_hand: false,
             programs: vec![],
             screen: String::new(),
+            stretch: false,
             only_game: false,
             while_game: false,
             disk: false,
@@ -393,6 +396,7 @@ impl Settings {
                     }
                 }
                 ("screen", _) => s.screen = v.into(),
+                ("stretch", _) => s.stretch = flag,
                 ("only_game", _) => s.only_game = flag,
                 ("while_game", _) => s.while_game = flag,
                 ("disk", _) => s.disk = flag,
@@ -434,7 +438,7 @@ impl Settings {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let text = format!(
-            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nbitrate={}\r\nencoder={}\r\nformat={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\nonly_game={}\r\nwhile_game={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\nsound_by_hand={}\r\n{}{}",
+            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nbitrate={}\r\nencoder={}\r\nformat={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\nstretch={}\r\nonly_game={}\r\nwhile_game={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\nsound_by_hand={}\r\n{}{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -464,6 +468,7 @@ impl Settings {
             self.screen,
             self.sound_device,
             self.mic_device,
+            self.stretch as u32,
             self.only_game as u32,
             self.while_game as u32,
             self.disk as u32,
@@ -498,7 +503,7 @@ impl Settings {
     /// Does the recorder need a new start for these settings?
     pub fn restarts(&self, new: &Settings) -> bool {
         // The buffer depends only on the longest clip.
-        let part = |s: &Settings| (s.fps, s.height, (s.bitrate, s.format), s.wish(), s.disk, s.only_game, s.unread, s.longest());
+        let part = |s: &Settings| (s.fps, (s.height, s.stretch), (s.bitrate, s.format), s.wish(), s.disk, s.only_game, s.unread, s.longest());
         let names = |s: &Settings| [s.folder.clone().into(), s.encoder.clone().into()] as [std::ffi::OsString; 2];
         part(self) != part(new) || names(self) != names(new)
     }
@@ -597,10 +602,11 @@ mod tests {
             assert!(new != old, "the test changes nothing");
             old.restarts(&new)
         };
-        let yes: [&dyn Fn(&mut Settings); 14] = [
+        let yes: [&dyn Fn(&mut Settings); 15] = [
             &|s| s.format = 2,
             &|s| s.fps = 30,
             &|s| s.height = 720,
+            &|s| s.stretch = !s.stretch,
             &|s| s.bitrate = 50,
             &|s| s.encoder = "x".into(),
             &|s| s.folder = "D:\\x".into(),
