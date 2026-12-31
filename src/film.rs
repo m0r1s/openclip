@@ -106,6 +106,10 @@ impl Film {
     }
 
     pub fn frame(&mut self, f: &Frame) {
+        // A disk that hangs stops the writer too, and it cannot tell. What waits is written when the disk goes on.
+        if self.waiting.load(Ordering::Relaxed) > 2 * WAITING {
+            return self.shared.film.store(false, Ordering::Relaxed);
+        }
         self.waiting.fetch_add(f.data.len() as u64, Ordering::Relaxed);
         self.last = f.index;
         let _ = self.to.send(Msg::Frame(f.clone()));
@@ -851,6 +855,22 @@ fn rescue(folder: &Path, name: &Naming) -> (Vec<PathBuf>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The writer hangs in the disk and takes nothing. The recording ends before the RAM is full.
+    #[test]
+    fn a_disk_that_hangs() {
+        let shared = Shared::new();
+        shared.film.store(true, Ordering::Relaxed);
+        let (to, rx) = channel();
+        let mut film = Film { to, thread: None, waiting: Default::default(), last: 0, from: 0, shared: shared.clone() };
+        // All frames share the same MB.
+        let data: crate::ring::Data = vec![0u8; 1 << 20].into();
+        for index in 0..3000 {
+            film.frame(&Frame { data: data.clone(), key: true, index });
+        }
+        assert!(!shared.film.load(Ordering::Relaxed) && film.last == 1024 && film.waiting.load(Ordering::Relaxed) <= 1025 << 20);
+        drop(rx);
+    }
 
     /// An index from before has the name: both new files get the next one. And each message gets its own recording.
     #[test]
