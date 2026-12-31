@@ -341,13 +341,15 @@ pub struct Capture {
     shown: (isize, (i32, i32), Instant),
     /// How many of `FIT_AGAIN` are done.
     fits: usize,
+    /// How often a start with this device failed, see `SPARE`.
+    tries: u32,
     /// The game and the size in the last line of the log.
     told: (isize, (i32, i32)),
     /// The mouse pointer that `cur_tex` shows, and its hot spot.
     cursor: (isize, (i32, i32)),
 }
 
-/// The device of a start that failed because there was no screen, its screen, and how often it failed.
+/// The device of a start that failed because there was no screen or no encoder, its screen, and how often it failed.
 static SPARE: std::sync::Mutex<Option<(ID3D11Device, String, u32)>> = std::sync::Mutex::new(None);
 
 /// False after a reset of the graphics driver, and when a card or a screen is new or gone.
@@ -460,6 +462,7 @@ impl Capture {
                 exclusive: (false, None),
                 shown: (0, (0, 0), Instant::now()),
                 fits: 0,
+                tries,
                 told: (0, (0, 0)),
                 cursor: (0, (0, 0)),
             };
@@ -475,6 +478,12 @@ impl Capture {
             c.prepare()?;
             Ok(c)
         }
+    }
+
+    /// The encoder did not start. The next try takes the same device, with the same `target` as in `new`.
+    /// The fault can also be in the device, so there is a new one after 10 tries, that is each 20 s.
+    pub fn keep_device(&self, target: &str) {
+        *SPARE.lock().unwrap() = Some((self.device.clone(), target.into(), self.tries + 15));
     }
 
     /// From now on record this screen. The size of the picture stays: a screen with another shape gets black bars.
@@ -1922,5 +1931,37 @@ mod spare_tests {
             assert_eq!(c.device.as_raw() as isize, first);
             assert!(SPARE.lock().unwrap().is_none());
         }
+    }
+
+    /// No encoder takes so many pictures per second. All tries of the recorder must use one device.
+    #[test]
+    #[ignore]
+    fn no_encoder_keeps_the_device() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cfg = crate::recorder::Config { fps: 1_000_000, format: 0, desktop_audio: false, mic: false, test: false, ..crate::app::config(&Default::default()) };
+        let shared = crate::recorder::Shared::new();
+        let s = shared.clone();
+        let t = std::thread::spawn(move || crate::recorder::run(cfg, s));
+        let mut first = None;
+        for n in 1..=3 {
+            while shared.fails.load(Relaxed) < n {
+                assert_ne!(shared.state.load(Relaxed), crate::recorder::STATE_RECORDING, "this encoder works");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let spare = SPARE.lock().unwrap();
+            let (d, _, tries) = spare.as_ref().unwrap();
+            assert_eq!((*tries, *first.get_or_insert(d.as_raw() as isize)), (n * 15, d.as_raw() as isize));
+        }
+        shared.quit.store(true, Relaxed);
+        t.join().unwrap();
+        // The old one is still here, so a new one has another address.
+        let mut old = None;
+        for n in 4..=11 {
+            let c = Capture::new(60, 0, true, "").unwrap();
+            assert_eq!(c.device.as_raw() as isize == first.unwrap(), n < 11, "try {n}");
+            old.get_or_insert(c.device.clone());
+            c.keep_device("");
+        }
+        *SPARE.lock().unwrap() = None;
     }
 }

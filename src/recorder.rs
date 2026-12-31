@@ -469,7 +469,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let (w, h, fps) = (cap.out_w, cap.out_h, cfg.fps);
     let gop = fps * 2;
     let rc = cfg.rc;
-    let mut enc = encoder::Encoder::new(&cap.device, w, h, fps, rc, gop, encoder::pick(cfg.format), &cfg.encoder)?;
+    let mut enc = encoder::Encoder::new(&cap.device, w, h, fps, rc, gop, encoder::pick(cfg.format), &cfg.encoder).inspect_err(|_| cap.keep_device(&screen))?;
         crate::stamp("encoder ready");
     if let RateControl::PeakVbr(mean, _) = rc {
         println!("bitrate limit {:.1} Mbit/s, buffer limit about {:.0} MB", F(mean as f64 / 1e6), F(mean as f64 / 8e6 * cfg.clip_seconds as f64));
