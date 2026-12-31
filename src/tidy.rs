@@ -56,12 +56,12 @@ pub fn run() {
     let s = Settings::load();
     // Without the list of the favorites nothing goes. No file means that there are none.
     let favorites: Vec<PathBuf> = match crate::settings::read_text(&Settings::favorites_path()) {
-        Ok(t) => t.lines().map(PathBuf::from).collect(),
+        Ok(t) => t.lines().map(|p| PathBuf::from(p.to_lowercase())).collect(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
         Err(e) => return crate::log::fault(format!("The list of favorites cannot be read, so nothing is deleted: {e}")),
     };
     // The same folder can come with other cases of its letters.
-    let l = list(&media::scan(&s.folder), s.limit_gb, &|p| favorites.iter().any(|f| f.as_os_str().eq_ignore_ascii_case(p)));
+    let l = list(&media::scan(&s.folder), s.limit_gb, &|p| favorites.contains(&PathBuf::from(p.to_string_lossy().to_lowercase())));
     if !l.is_empty() {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
