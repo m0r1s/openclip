@@ -631,11 +631,6 @@ impl App {
             self.film_asked = true;
         }
         self.shared.film.store(on, Ordering::Relaxed);
-        // It had not started yet, so no message about its end comes.
-        if !on && self.later && self.shared.film_ms.load(Ordering::Relaxed) == 0 {
-            self.stop_recorder();
-            self.start_recorder();
-        }
         self.tray(NIM_MODIFY);
         tell(3);
     }
