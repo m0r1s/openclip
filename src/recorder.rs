@@ -795,6 +795,10 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                 }
             }
         }
+        if begins && cap.hidden.is_some() {
+            // The shader failed (see `Capture::convert`), so this was not the first picture of the game.
+            (first, seen) = (None, None);
+        }
         let dt = qpc() - t0;
         work_sum += dt;
         work_max = work_max.max(dt);

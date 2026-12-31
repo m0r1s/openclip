@@ -1350,7 +1350,8 @@ impl Capture {
             self.vctx.VideoProcessorSetStreamRotation(vp, 0, self.turn > 0, D3D11_VIDEO_PROCESSOR_ROTATION(self.turn as i32));
             let mut streams = [stream, D3D11_VIDEO_PROCESSOR_STREAM::default()];
             let mut count = 1;
-            if let (true, Some(cv)) = (self.cur_visible, self.cur_view.as_ref()) {
+            // A hidden game has a black picture here, and no pointer belongs on it.
+            if let (true, Some(cv)) = (self.cur_visible && self.hidden.is_none(), self.cur_view.as_ref()) {
                 // The part of the pointer that is on the screen.
                 let [l, t, r, b] = both([self.cur_x, self.cur_y, self.cur_x + self.cur_w, self.cur_y + self.cur_h], crop);
                 if r > l && b > t {
@@ -1675,6 +1676,10 @@ mod tests {
                 c.only(0);
                 c.hidden = None;
                 c.view = Some(View { crop: [0, 0, w as i32, h as i32], covers: vec![[100, 100, 300, 200]] });
+                // A white pointer in the middle of the game.
+                c.pixels = vec![[255; 4]; 32 * 32];
+                c.upload_pointer(32, 32).unwrap();
+                (c.cur_visible, c.cur_x, c.cur_y) = (true, 500, 400);
                 // In copy mode it is our copy that cannot be read.
                 let white = image(&c, 255);
                 (c.direct, c.frame_held) = (direct, direct);
@@ -1682,7 +1687,7 @@ mod tests {
                 c.convert(&target).unwrap();
                 assert!(c.shader.is_none() && matches!(c.hidden, Some(Hidden::Covered(_))) && !c.frame_held);
                 let (luma, _) = read_nv12(&c, &target);
-                assert!(luma.iter().all(|l| *l == 16), "the window over the game is in the picture");
+                assert!(luma.iter().all(|l| *l == 16), "the window over the game or the pointer is in the picture");
 
                 (c.hidden, c.view, c.mirrored, c.cur_visible) = (None, None, true, false);
                 for grey in [100, 200] {
