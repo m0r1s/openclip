@@ -95,6 +95,8 @@ pub struct AudioShared {
     pub devices: Mutex<[String; 2]>,
     /// The sources without a device now: 1 = desktop sound, 2 = microphone.
     pub missing: AtomicU32,
+    /// Windows did not answer yet to the open of a device.
+    pub opening: AtomicBool,
     /// Loudness of the microphone in percent. It can change while the recorder runs.
     mic_volume: Arc<AtomicU32>,
 }
@@ -849,6 +851,8 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
                 sources.iter_mut().for_each(|s| s.0.check_at = 0);
             }
             let mut missing = 0;
+            // One device after the other: first the desktop sound, then the microphone.
+            let mut opening = sources.iter().any(|(s, lane)| s.pending.is_some() && !(apart && *lane == 0));
             for (s, lane) in sources.iter_mut() {
                 if apart && *lane == 0 {
                     continue;
@@ -871,11 +875,12 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
                         Err(crate::queue::RecvError::Empty) => {}
                         _ => (s.pending, stale) = (None, true),
                     }
+                    opening = s.pending.is_some();
                 }
                 // Follow a change of the default device: after a message, and each 10 s to be sure.
                 // Each second while there is no device.
                 mark(1);
-                if now >= s.check_at && s.pending.is_none() {
+                if now >= s.check_at && !opening {
                     s.check_at = now + if list.2 && s.client.is_some() { freq * 10 } else { freq };
                     let current = device(&list.0, s.flow, &s.want).map(|d| d.1).unwrap_or_default();
                     stale |= current.is_empty();
@@ -890,6 +895,7 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
                             note_device(flow, id);
                         });
                         s.pending = Some(rx);
+                        opening = true;
                     }
                 }
                 mark(2);
@@ -904,6 +910,7 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
                 }
             }
             sh.missing.store(missing, Ordering::Relaxed);
+            sh.opening.store(opening, Ordering::Relaxed);
             mark(1);
             let now_pos = to_pos(now_100ns);
             // Half a second of both sources is there: compare them.
@@ -1172,6 +1179,35 @@ pub mod tests {
             }
             println!("late {}, jumps {}", sh.late.load(Ordering::Relaxed), sh.resyncs.load(Ordering::Relaxed));
         }
+    }
+
+    /// The desktop sound opens, and the microphone after it. Opens the devices of this PC.
+    #[test]
+    #[ignore]
+    fn one_device_after_the_other() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
+        }
+        let sh = AudioShared::new(20, Arc::new(AtomicU32::new(100)));
+        let s2 = sh.clone();
+        let t = std::thread::spawn(move || run(s2, qpc(), Some(""), Some("")));
+        let (start, mut order) = (std::time::Instant::now(), vec![]);
+        while sh.opens.load(Ordering::Relaxed) < 2 && start.elapsed().as_secs() < 30 {
+            let m = sh.missing.load(Ordering::Relaxed);
+            if order.last() != Some(&m) {
+                order.push(m);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        println!("both devices after {} ms, away: {order:?}", start.elapsed().as_millis());
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert_eq!((sh.opens.load(Ordering::Relaxed), sh.missing.load(Ordering::Relaxed), sh.opening.load(Ordering::Relaxed)), (2, 0, false));
+        // For a moment only the microphone (2) is away, and never only the desktop sound (1).
+        assert!(order.contains(&2) && !order.contains(&1), "{order:?}");
+        sh.quit.store(true, Ordering::Relaxed);
+        sh.wake();
+        t.join().unwrap().unwrap();
     }
 
     #[test]

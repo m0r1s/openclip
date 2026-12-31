@@ -729,9 +729,10 @@ impl App {
         }
     }
 
-    /// Is the sound away for long? When another process gets it, only a new start helps. Never during a recording.
+    /// Is the sound away for long? When another process gets it, only a new start helps. Never during a recording,
+    /// and not while Windows still works on an open: one more process that asks can only make a hang worse.
     unsafe fn listen(&mut self) {
-        let (missing, worked) = self.shared.stats.lock().map_or((0, false), |s| (s.missing, s.opens > 0));
+        let (missing, worked, opening) = self.shared.stats.lock().map_or((0, false, false), |s| (s.missing, s.opens > 0, s.opening));
         let due = self.deaf.due(missing, worked, Instant::now());
         if let Some((p, at)) = self.deaf.helper {
             let mut code = u32::MAX;
@@ -749,7 +750,7 @@ impl App {
             if helps && free {
                 self.renew("--sound");
             }
-        } else if due && !self.rests() && !self.filming() {
+        } else if due && !opening && !self.rests() && !self.filming() {
             self.deaf.next = (self.deaf.next * 2).min((Instant::now() - self.deaf.since).as_secs() + 3600);
             self.deaf.helper = exe().ok().and_then(|e| start(&e, &["--hears".as_ref()]).ok()).map(|p| (p, Instant::now()));
         }
