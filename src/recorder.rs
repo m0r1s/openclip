@@ -684,20 +684,6 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             }
             mark(1);
         }
-        let mut begins = false;
-        if cfg.only_game {
-            if cap.hidden.is_none() && (changed || first.is_some()) {
-                begins = first.is_none();
-                first.get_or_insert(n);
-                (seen, noted) = (Some(n), false);
-            }
-            let ms = seen.map_or(u32::MAX, |s| (n.saturating_sub(s) * 1000 / fps as u64).min(u32::MAX as u64 - 1) as u32);
-            shared.unseen.store(ms, Ordering::Relaxed);
-            if let (Some(crate::only::Hidden::Covered(h)), false, true) = (cap.hidden, noted, ms >= 5000) {
-                noted = true;
-                crate::log::note(format!("Another window hides the game, so the picture stands still: {}", unsafe { crate::only::class_of(h) }));
-            }
-        }
         if n - was > 30 * fps as u64 && film.is_some() {
             // The PC was asleep. The recording ends before that, and not with hours of a still picture.
             crate::log::note("The PC was asleep, so the recording ended");
@@ -736,6 +722,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             crate::log::note(line);
             fill = info.ok();
         }
+        let begins = cfg.only_game && changed && first.is_none() && cap.hidden.is_none();
         // A keyframe is due every `gop` frames. On a still screen it is made one time, from the last picture.
         let key_due = encoded == 0 || begins || n.saturating_sub(key_at) >= gop as u64;
         let mut produced = true;
@@ -795,9 +782,18 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                 }
             }
         }
-        if begins && cap.hidden.is_some() {
-            // The shader failed (see `Capture::convert`), so this was not the first picture of the game.
-            (first, seen) = (None, None);
+        // After the conversion: when the shader fails, the game is hidden (see `Capture::convert`).
+        if cfg.only_game {
+            if cap.hidden.is_none() && (changed || first.is_some()) {
+                first.get_or_insert(n);
+                (seen, noted) = (Some(n), false);
+            }
+            let ms = seen.map_or(u32::MAX, |s| (n.saturating_sub(s) * 1000 / fps as u64).min(u32::MAX as u64 - 1) as u32);
+            shared.unseen.store(ms, Ordering::Relaxed);
+            if let (Some(crate::only::Hidden::Covered(h)), false, true) = (cap.hidden, noted, ms >= 5000) {
+                noted = true;
+                crate::log::note(format!("Another window hides the game, so the picture stands still: {}", unsafe { crate::only::class_of(h) }));
+            }
         }
         let dt = qpc() - t0;
         work_sum += dt;
