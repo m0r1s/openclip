@@ -614,6 +614,11 @@ impl Canvas<'_> {
         self.draw_icon(path, b, size, c, Icon::Line, 1.5);
     }
 
+    /// A large icon, with a stronger line.
+    pub unsafe fn icon_big(&self, path: &'static str, b: R, size: f32, c: C) {
+        self.draw_icon(path, b, size, c, Icon::Line, 2.5);
+    }
+
     /// The size of an icon next to a text of `text` px.
     pub fn icon_size(text: f32) -> f32 {
         (text * 1.25).round()

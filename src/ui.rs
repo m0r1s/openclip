@@ -6545,7 +6545,7 @@ fn shots(out: &Path, clips: &Path) {
             let t = Toast { kind, img: img.clone(), len: Some(30.0), hotkey: "F8".into(), keys: "F8 30 s, F9 2 min".into(), record: Some("Ctrl+F8".into()) };
             let (x, y) = (16.0 + (i % 2) as f32 * 300.0, 4.0 + (i / 2) as f32 * 100.0);
             c.set_origin(x, y);
-            t.draw(&c);
+            t.draw(&c, Some(0.62));
         }
         s.rt.EndDraw(None, None).expect("draw");
         ui.g.save_png(&bmp, &out.join("11-popups.png")).expect("png");
@@ -7178,7 +7178,7 @@ mod tests {
             let (keys, img, len) = (ui.s.clone(), ui.imgs.get(&first).cloned(), ui.clips[0].len);
             alone("tray.png", tray::W + 2.0 * tray::PAD, tray::H + 2.0 * tray::PAD, &mut |c| Tray { logo: tray::logo(g, 2.0), state: 2, film: 0, autostart: true, s: keys.clone(), at: Some(0), mo: Motion::new(true) }.draw(c));
             for (name, kind) in [("saved.png", Kind::Saved), ("ready.png", Kind::Ready)] {
-                alone(name, toast::W + 2.0 * toast::PAD, toast::H + 2.0 * toast::PAD, &mut |c| Toast { kind, img: img.clone(), len: len.map(|l| l as _), hotkey: "F8".into(), keys: keys.keys_text(), record: None }.draw(c));
+                alone(name, toast::W + 2.0 * toast::PAD, toast::H + 2.0 * toast::PAD, &mut |c| Toast { kind, img: img.clone(), len: len.map(|l| l as _), hotkey: "F8".into(), keys: keys.keys_text(), record: None }.draw(c, Some(0.62)));
             }
             let (pad, high, size) = (tray::PAD, 120.0, (ui.w, ui.h));
             (ui.has, ui.parts) = ([true; 3], [(0.8, true), (0.55, true), (1.0, true)]);

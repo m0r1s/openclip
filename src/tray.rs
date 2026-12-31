@@ -6,7 +6,7 @@ use crate::gfx::*;
 use crate::icons;
 use crate::motion::Motion;
 use crate::settings::Settings;
-use crate::toast::present;
+use crate::toast::Layer;
 use crate::num::F;
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
@@ -145,7 +145,9 @@ static mut WIN: *mut Win = std::ptr::null_mut();
 impl Win {
     unsafe fn paint(&mut self) {
         let t = &mut self.t;
-        let _ = present(self.hwnd, &self.g, self.scale, W + 2.0 * PAD, H + 2.0 * PAD, self.pos, 1.0, |c| t.draw(c));
+        if let Ok(l) = Layer::new(&self.g, self.scale, W + 2.0 * PAD, H + 2.0 * PAD, |c| t.draw(c)) {
+            l.show(self.hwnd, self.pos, 255, None);
+        }
     }
 
     fn line(&self, lp: LPARAM) -> Option<usize> {
