@@ -24,6 +24,12 @@ pub const ALL: [(Format, &str); 3] = [(Format::H264, "H.264"), (Format::Hevc, "H
 /// The setting before the user chooses a format: AV1 where the PC can record and play it, else H.264.
 pub const AUTO: u32 = 3;
 
+/// Is this AV1 encoder good enough for the automatic choice? Those of AMD can make only some heights: 1080 lines
+/// become 1082, with two black ones. The user can still choose it.
+pub fn good_av1(name: &str) -> bool {
+    !name.starts_with("AMD")
+}
+
 /// The number of the format for a setting. `av1` = this PC can record and play AV1.
 pub fn choose(setting: u32, av1: bool) -> u32 {
     match setting {

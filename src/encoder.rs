@@ -77,7 +77,7 @@ pub fn names() -> [(Vec<String>, bool); 3] {
 
 /// The format for the setting. Media Foundation must run.
 pub fn pick(setting: u32) -> Format {
-    let av1 = || unsafe { all(false, Format::Av1).is_ok_and(|l| !l.is_empty()) && plays(Format::Av1) };
+    let av1 = || unsafe { all(false, Format::Av1).is_ok_and(|l| !l.is_empty() && l.iter().all(|e| crate::codec::good_av1(&e.1))) && plays(Format::Av1) };
     Format::of(crate::codec::choose(setting, setting == crate::codec::AUTO && av1()))
 }
 

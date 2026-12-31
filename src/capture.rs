@@ -1284,6 +1284,10 @@ impl Capture {
             if self.turn % 2 == 1 {
                 taps.swap(0, 1);
             }
+            // The shader looks only at the first one. So small a step is still the same place.
+            if taps[1] > 0.0 && taps[0] == 0.0 {
+                taps[0] = 1e-9;
+            }
             // The pointer with one more pixel at each side, so a half covered pixel is right too.
             let (x, y, cw, ch) = (self.cur_x as f32, self.cur_y as f32, self.cur_w as f32, self.cur_h as f32);
             let mut area = [

@@ -63,7 +63,7 @@ If your friend was too loud, turn them down afterwards. OpenClip records the gam
 
 For more than a clip, press <kbd>Ctrl</kbd> + <kbd>F8</kbd> or click "Record", and do the same to stop. The replay goes on, so you can still save clips in the middle. The recording goes straight to the disk. If the PC crashes or loses power, OpenClip saves the recording at the next start. Only the last seconds can be missing.
 
-Clips are AV1 if your PC can record and play it, and H.264 if not. You can choose H.264, HEVC or AV1 in the settings. H.264 plays everywhere. AV1 and HEVC give a better picture with the same bitrate, but Windows needs an extension from the Microsoft Store to play them. The settings tell you if it is missing.
+Clips are AV1 if your PC can record and play it, and H.264 if not. With an AMD card they are H.264. You can choose H.264, HEVC or AV1 in the settings. H.264 plays everywhere. AV1 and HEVC give a better picture with the same bitrate, but Windows needs an extension from the Microsoft Store to play them. The settings tell you if it is missing.
 
 If you play in 4:3 and your screen stretches the game, choose "Stretch to fill" in the settings. Then the clip looks the same, without black bars at the sides.
 

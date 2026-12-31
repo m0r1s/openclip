@@ -3727,7 +3727,7 @@ impl Ui {
                 ("Last save", if v("saved_bytes") > 0.0 { format!("{} in {} ms", mb(v("saved_bytes")), t("saved_ms")) } else { "None".into() }),
             ]));
             out.push((1, "Sound", vec![
-                ("Desktop sound", if !self.s.wish().programs.is_empty() { "Only the chosen programs".into() } else if self.s.desktop_audio { device(t("sound_device")) } else { "Off".into() }),
+                ("Desktop sound", if !self.s.wish().programs.is_empty() { if t("sound_device") == crate::audio::REFUSED { "Windows refuses a program" } else { "Only the chosen programs" }.into() } else if self.s.desktop_audio { device(t("sound_device")) } else { "Off".into() }),
                 ("Microphone", if self.s.mic { device(t("mic_device")) } else { "Off".into() }),
                 ("Sound tracks", format!("{}, {}", t("tracks"), mb(v("sound")))),
                 ("Devices opened", t("opens")),
@@ -4553,7 +4553,7 @@ impl Ui {
                             // Without H.264 the start cannot be clean. Someone who gives the clip away must know it.
                             if crate::cut::hides(&p, true) {
                                 show = true;
-                                self.say("Saved, but the part before the cut stays hidden in the file");
+                                self.say("Saved, but some removed pictures stay hidden in the file");
                             } else if starred {
                                 self.say(if over { "Clip overwritten" } else { "Saved as a new clip" });
                             }
@@ -4660,7 +4660,7 @@ impl Ui {
             }
             self.take_clips(new);
         }
-        if self.asked_save.map_or(false, |t| t.elapsed().as_secs() > 15) {
+        if self.asked_save.map_or(false, |t| t.elapsed().as_secs() > 60) {
             (self.asked_save, self.saved) = (None, Some((false, Instant::now())));
         }
         let old_pill = self.saved.map_or(false, |s| s.1.elapsed().as_secs_f32() > 2.0);
@@ -4741,7 +4741,7 @@ impl Ui {
 
     /// The place of the video format in `codec::ALL`. Automatic: the same choice as in `encoder::pick`.
     fn format(&self) -> usize {
-        crate::codec::choose(self.s.format, self.encoders.as_ref().map_or(true, |l| !l[2].0.is_empty() && l[2].1)) as usize
+        crate::codec::choose(self.s.format, self.encoders.as_ref().map_or(true, |l| !l[2].0.is_empty() && l[2].1 && l[2].0.iter().all(|n| crate::codec::good_av1(n)))) as usize
     }
 
     /// The lists come from a thread: some sound drivers need a moment.
@@ -4940,7 +4940,9 @@ impl Ui {
         }
         // The player holds the file open.
         self.player.take().map(Player::close);
-        if new.exists() {
+        // Another case of the letters is the same file.
+        let same = new.to_string_lossy().to_lowercase() == old.to_string_lossy().to_lowercase();
+        if new.exists() && !same {
             self.fail("Name is in use");
         } else if self.favs.contains(&old) && !self.set_favs(&mut |f| _ = f.insert(new.clone())) {
             // Without the star the storage limit could delete it.
@@ -7704,7 +7706,7 @@ mod tests {
             }
             settle();
             assert!(!ui.hits.iter().any(|x| x.1 == Act::ProgramMenu));
-            let files = || Settings::load().wish().programs.iter().map(|p| p.0.clone()).collect::<Vec<_>>();
+            let files = || Settings::load().wish().programs.iter().map(|p| p.0.rsplit('\\').next().unwrap().to_string()).collect::<Vec<_>>();
             assert_eq!(files(), ["one.exe", "two.exe", "three.exe", "four.exe"]);
             assert_eq!(Settings::load().programs[0].1, "Name | x");
             click(h, |a| *a == Act::ProgramGone(1));
