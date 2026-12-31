@@ -53,9 +53,9 @@ Drag the two ends to the part you want and save it as a new clip, or overwrite t
 
 <img src="docs/readme/editor.webp" alt="The editor, with a PEAK clip cut to four seconds">
 
-If your friend was too loud, turn them down afterwards. OpenClip can record the game, the voice chat and your microphone as separate tracks. The voice chat gets its own track only while "Sound device" is "Same as Windows".
+If your friend was too loud, turn them down afterwards. OpenClip records the game, the voice chat, all other sounds and your microphone as separate tracks. Or choose up to four programs yourself: each gets its own track, and other programs are not in the clip. The automatic tracks work only while "Sound device" is "Same as Windows".
 
-<p align="center"><img src="docs/readme/sounds.webp" width="348" alt="Sliders for game, voice and microphone"></p>
+<p align="center"><img src="docs/readme/sounds.webp" width="404" alt="Sliders for game, voice chat, other sounds and microphone"></p>
 
 "Copy for Discord" makes a copy that fits under your upload limit and puts it on the clipboard.
 

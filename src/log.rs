@@ -391,6 +391,7 @@ fn facts(s: &Settings) -> Vec<(&'static str, String)> {
         ("Only while a game runs", on(s.while_game)),
         ("Replay", if s.disk { "on the disk" } else { "in RAM" }.into()),
         ("Desktop sound", if s.desktop_audio { format!("on, device {}", own(&s.sound_device)) } else { on(false) }),
+        ("Sound tracks", if s.by_hand { format!("by hand, {} programs", s.programs.len()) } else { "automatic".into() }),
         ("Microphone", if s.mic { format!("on, device {}, {} %", own(&s.mic_device), s.mic_volume) } else { on(false) }),
         ("Storage limit", if s.limit_gb == 0 { on(false) } else { format!("{} GB", s.limit_gb) }),
         ("Popup, sound, folders for games", [s.popup, s.sound, s.folders].map(on).join(", ")),
@@ -644,7 +645,7 @@ mod tests {
 
     #[test]
     fn settings_have_no_folder() {
-        let s = Settings { folder: "D:\\secret".into(), name: "secret {game}".into(), screen: "secret".into(), mic: true, mic_device: "secret".into(), ..Default::default() };
+        let s = Settings { folder: "D:\\secret".into(), name: "secret {game}".into(), screen: "secret".into(), mic: true, mic_device: "secret".into(), by_hand: true, programs: vec![("secret".into(), "secret".into())], ..Default::default() };
         let t: String = facts(&s).into_iter().map(|f| format!("{}: {}\n", f.0, f.1)).collect();
         assert!(!t.contains("secret") && t.contains("F8 30 s"), "{t}");
     }

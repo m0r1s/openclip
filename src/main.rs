@@ -66,13 +66,13 @@ fn test_mode(args: &[String]) {
             "--test" => seconds = num(&mut i),
             "--fps" => cfg.fps = num(&mut i),
             "--height" => cfg.height = num(&mut i),
-            "--no-audio" => cfg.desktop_audio = false,
+            "--no-audio" => cfg.sound.desktop = None,
             "--probe" => cfg.probe = num(&mut i),
             "--trim" => cfg.trim = true,
             "--no-fill" => cfg.no_fill = true,
             "--no-direct" => cfg.no_direct = true,
             "--no-shader" => cfg.no_shader = true,
-            "--mic" => cfg.mic = true,
+            "--mic" => cfg.sound.mic = Some(String::new()),
             "--disk" => cfg.disk = true,
             "--film" => film = true,
             "--screen" => {
@@ -194,8 +194,7 @@ fn main() {
     } else if args.iter().any(|a| a == "--ui") {
         ui::run(args.iter().any(|a| a == "--updated"));
     } else if first == "--hears" {
-        let s = settings::Settings::load();
-        std::process::exit(audio::hears(s.desktop_audio.then_some(&s.sound_device), s.mic.then_some(&s.mic_device)) as i32);
+        std::process::exit(audio::hears(&settings::Settings::load().wish()) as i32);
     } else if args.first().map_or(false, |a| a == "--toast") {
         toast::run(args.get(1).map_or("", |s| s), args.get(2).map(PathBuf::from));
     } else if args.first().map_or(false, |a| a == "--cover") && args.len() == 3 {

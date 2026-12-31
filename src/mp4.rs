@@ -134,7 +134,7 @@ pub struct AudioInfo {
     /// Silence before the first audio sample, in ms.
     pub lead_ms: u32,
     pub bitrate: u32,
-    pub name: &'static str,
+    pub name: String,
 }
 
 const A_RATE: u32 = 48000;
@@ -454,7 +454,7 @@ pub struct Sound {
     /// Silence before the first sample, in ms.
     pub lead: u32,
     pub bitrate: u32,
-    pub name: &'static str,
+    pub name: String,
 }
 
 /// The index of a clip or a recording. `lengths` is how long the pictures stay, in frames: (count, length).
@@ -469,7 +469,7 @@ pub fn moov(v: &VideoInfo, video: &Track, lengths: &[(u32, u32)], keys: &[u32], 
     // With no missing frame this is one entry: constant frame rate.
     let lengths: Vec<_> = lengths.iter().map(|l| (l.0, l.1.wrapping_mul(unit))).collect();
     let mut list = vec![Trak { on: true, id: 1, len: ms, edit: None, place: &size, scale: v.fps * unit, total: (span as u32).wrapping_mul(unit), hdlr: &kind, head: PICTURE, stsd: &format, lengths: &lengths, shifts: &[], keys: Some(keys), data: video }];
-    let boxes: Vec<_> = sound.iter().map(|s| (hdlr(b"soun", s.name), mp4a(s.bitrate), [(s.track.sizes.len() as u32, A_FRAME)])).collect();
+    let boxes: Vec<_> = sound.iter().map(|s| (hdlr(b"soun", &s.name), mp4a(s.bitrate), [(s.track.sizes.len() as u32, A_FRAME)])).collect();
     let none = place(0, 0);
     // The mix is the first one in `sound`, but the last one in the file. Windows plays the last track, whatever
     // the flags say. Browsers, Discord and ffmpeg look at the flags. So all of them play the mix.
@@ -499,7 +499,7 @@ pub fn header(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo]) -> (Vec<u8>,
         tracks[c.track].runs.push((c.offset, c.count as u32));
     }
     let mut video = tracks.remove(0);
-    let mut sound: Vec<_> = tracks.into_iter().zip(audio).map(|(track, a)| Sound { track, lead: a.lead_ms, bitrate: a.bitrate, name: a.name }).collect();
+    let mut sound: Vec<_> = tracks.into_iter().zip(audio).map(|(track, a)| Sound { track, lead: a.lead_ms, bitrate: a.bitrate, name: a.name.clone() }).collect();
     // Frame numbers follow the real clock. A missing number means the frame before it stays longer.
     let mut lengths = vec![];
     for (i, f) in frames.iter().enumerate() {

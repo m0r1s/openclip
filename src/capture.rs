@@ -1938,7 +1938,7 @@ mod spare_tests {
     #[ignore]
     fn no_encoder_keeps_the_device() {
         use std::sync::atomic::Ordering::Relaxed;
-        let cfg = crate::recorder::Config { fps: 1_000_000, format: 0, desktop_audio: false, mic: false, test: false, ..crate::app::config(&Default::default()) };
+        let cfg = crate::recorder::Config { fps: 1_000_000, format: 0, sound: Default::default(), test: false, ..crate::app::config(&Default::default()) };
         let shared = crate::recorder::Shared::new();
         let s = shared.clone();
         let t = std::thread::spawn(move || crate::recorder::run(cfg, s));

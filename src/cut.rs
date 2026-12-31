@@ -17,7 +17,7 @@
 //! negative display offsets instead, which all players read correctly.
 
 use crate::aac::Aac;
-use crate::audio::{FRAME, PARTS, RATE};
+use crate::audio::{FRAME, OLD_NAMES, PARTS, RATE};
 use crate::mp4::{self, add_run, u32b, Trak};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -52,8 +52,11 @@ const OWN: u64 = 1 << 63;
 #[derive(Clone)]
 struct Track {
     video: bool,
-    /// One of `audio::PARTS`: a separate sound that is also in the mix. Players must not play it.
+    /// The number of a separate sound that is also in the mix. Players must not play it.
     part: Option<usize>,
+    name: String,
+    /// Do players play it?
+    on: bool,
     scale: u32,
     /// The matrix and the size, see `mp4::place`.
     place: [u8; 44],
@@ -327,7 +330,7 @@ fn mkv_track(d: &[u8], list: &mut Vec<Track>) -> Option<u64> {
     };
     let video = !sound && codec != b"A_AAC";
     let (kind, head) = if video { (b"vide", mp4::PICTURE) } else { (b"soun", mp4::SOUND) };
-    list.push(Track { video, part: None, scale: scale.max(1), place, hdlr: mp4::hdlr(kind, ""), head: head.to_vec(), stsd, samples: vec![], zero: 0, own: vec![], sets: vec![] });
+    list.push(Track { video, part: None, name: String::new(), on: true, scale: scale.max(1), place, hdlr: mp4::hdlr(kind, ""), head: head.to_vec(), stsd, samples: vec![], zero: 0, own: vec![], sets: vec![] });
     Some(nr)
 }
 
@@ -371,6 +374,12 @@ fn index(f: &mut File) -> io::Result<(Vec<u8>, Vec<Track>)> {
         if b.0 == *b"trak" {
             track(b.2, movie, end, &mut v).ok_or_else(damaged)?;
         }
+    }
+    // Only OpenClip has the mix with its name, and separate sounds that are off.
+    let mix = v.iter().any(|t| !t.video && t.on && t.name == "OpenClip");
+    let own = |t: &&mut Track| !t.video && !t.on && !t.name.is_empty() && (mix || OLD_NAMES.contains(&&t.name[..]));
+    for (i, t) in v.iter_mut().filter(own).take(PARTS).enumerate() {
+        t.part = Some(i);
     }
     Ok((ftyp, v))
 }
@@ -483,10 +492,8 @@ fn track(t: &[u8], movie: u32, size: u64, list: &mut Vec<Track>) -> Option<()> {
             zero -= (len as f64 * scale as f64 / movie as f64) as i64;
         }
     }
-    // Only OpenClip has tracks with these names that are off.
-    let name = h.get(24..).unwrap_or(&[]).split(|b| *b == 0).next().unwrap_or(&[]);
-    let part = PARTS.iter().position(|p| p.as_bytes() == name).filter(|_| !video && tkhd[3] & 1 == 0);
-    list.push(Track { video, part, scale, place, hdlr: hdlr.to_vec(), head, stsd, samples, zero, own: vec![], sets: vec![] });
+    let name = String::from_utf8_lossy(h.get(24..).unwrap_or(&[]).split(|b| *b == 0).next().unwrap_or(&[])).into_owned();
+    list.push(Track { video, part: None, name, on: tkhd.get(3)? & 1 == 1, scale, place, hdlr: hdlr.to_vec(), head, stsd, samples, zero, own: vec![], sets: vec![] });
     Some(())
 }
 
@@ -688,8 +695,8 @@ pub fn louder(x: f32, gain: f32) -> f32 {
 pub struct Sound {
     /// 1.0 = no change.
     pub gain: f32,
-    /// Game, voice and microphone. 0.0 = off, 1.0 = no change.
-    pub parts: [f32; 3],
+    /// The separate sounds, see `parts`. 0.0 = off, 1.0 = no change.
+    pub parts: [f32; PARTS],
     /// Only the mix goes to the new file.
     pub only_mix: bool,
     pub no_video: bool,
@@ -698,7 +705,7 @@ pub struct Sound {
 }
 
 impl Sound {
-    pub const SAME: Sound = Sound { gain: 1.0, parts: [1.0; 3], only_mix: false, no_video: false, bitrate: 0 };
+    pub const SAME: Sound = Sound { gain: 1.0, parts: [1.0; PARTS], only_mix: false, no_video: false, bitrate: 0 };
 }
 
 /// Compares sound tracks: which ones are also inside of another track? Many programs write a mix and its parts,
@@ -758,14 +765,12 @@ pub fn add(sum: &mut Vec<f32>, v: &[f32], level: f32) {
     sum.iter_mut().zip(v).for_each(|(o, x)| *o += x * level);
 }
 
-/// Which separate sounds the clip has, and how long one picture is in seconds (0 = not known).
-pub fn parts(src: &Path) -> ([bool; 3], f64) {
+/// The names of the separate sounds in the clip, and how long one picture is in seconds (0 = not known).
+pub fn parts(src: &Path) -> (Vec<String>, f64) {
     let list = open(src).map_or(vec![], |x| x.2);
-    let (mut has, mut step) = ([false; 3], 0.0);
+    let mut step = 0.0;
+    let names = list.iter().filter(|t| t.part.is_some()).map(|t| if t.name == OLD_NAMES[1] { "Voice chat".into() } else { t.name.clone() }).collect();
     for t in list.iter().rev() {
-        if let Some(p) = t.part {
-            has[p] = true;
-        }
         if t.video {
             // The length in the middle of all lengths.
             let mut s = t.samples.clone();
@@ -776,7 +781,7 @@ pub fn parts(src: &Path) -> ([bool; 3], f64) {
             step = times(&s).get(s.len() / 2).map_or(0.0, |d| *d as f64 / t.scale as f64);
         }
     }
-    (has, step)
+    (names, step)
 }
 
 /// Write one separate sound of a clip from `a` to `b` seconds to its own file. Returns the place of `a` in that file.
@@ -1272,7 +1277,7 @@ pub fn samples(src: &Path) -> (Vec<(Vec<u8>, bool, u64)>, Vec<Vec<u8>>, Vec<u8>)
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::audio::{Coder, AAC_BITRATE, PARTS};
+    use crate::audio::{Coder, AAC_BITRATE};
     use crate::mp4::{self, AudioInfo, Frame, VideoInfo};
 
     fn size(t: &Track) -> (u32, u32) {
@@ -1281,6 +1286,7 @@ pub mod tests {
 
     /// A tone for each part of the sound.
     pub const TONES: [f32; 3] = [440.0, 1000.0, 3000.0];
+    const NAMES: [&str; 3] = ["Game", "My program", "Microphone"];
 
     /// The picture of the clip OPENCLIP_TEST_FILE with new sound: the mix and three parts, each with its tone,
     /// written as the recorder does it. The tone of part 1 starts at second 2.
@@ -1319,7 +1325,7 @@ pub mod tests {
                 }
                 c.frame(&mut pcm, t != 2 || on(1, b * FRAME + FRAME - 1), &mut |f| frames.push(f)).unwrap();
             }
-            AudioInfo { frames, lead_ms: 0, bitrate: AAC_BITRATE, name: if t == 0 { "OpenClip" } else { PARTS[t - 1] } }
+            AudioInfo { frames, lead_ms: 0, bitrate: AAC_BITRATE, name: if t == 0 { "OpenClip" } else { NAMES[t - 1] }.into() }
         }).collect();
         mp4::write(out, &VideoInfo { width: size(v).0, height: size(v).1, fps, sps, pps, pps2: None }, &frames, &sound).unwrap();
         len
@@ -1357,7 +1363,7 @@ pub mod tests {
             assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < by));
         };
         // 2 s with a beep at 0.5 and 1.5 s. The sound starts 7 ms after the picture.
-        let sound = |name: &'static str| {
+        let sound = |name: &str| {
             let mut c = Coder::new_quiet().unwrap();
             let mut frames = vec![];
             for b in 0..2 * RATE / FRAME + 3 {
@@ -1369,16 +1375,16 @@ pub mod tests {
                 }
                 c.frame(&mut pcm, true, &mut |f| frames.push(f)).unwrap();
             }
-            AudioInfo { frames, lead_ms: 7, bitrate: AAC_BITRATE, name }
+            AudioInfo { frames, lead_ms: 7, bitrate: AAC_BITRATE, name: name.into() }
         };
-        let clip = |p: &Path, fps: u32, count: u64, names: &[&'static str]| {
+        let clip = |p: &Path, fps: u32, count: u64, names: &[&str]| {
             let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, fps as u8];
             let frames: Vec<Frame> = (0..count).map(|i| Frame { data: vec![0, 0, 0, 1, 0x65].into(), key: i % 30 == 0, index: i }).collect();
             mp4::write(p, &VideoInfo { width: 1920, height: 1080, fps, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &names.iter().map(|n| sound(n)).collect::<Vec<_>>()).unwrap();
         };
         let (a, b, out) = (file("a.mp4"), file("b.mp4"), file("cut.mp4"));
         clip(&a, 60, 120, &["OpenClip"]);
-        clip(&b, 50, 101, &["OpenClip", PARTS[0], PARTS[2]]);
+        clip(&b, 50, 101, &["OpenClip", NAMES[0], NAMES[2]]);
         near(&a, &[0.5, 1.5], 0.002);
         for (from, bitrate) in [(0.0, 0), (0.2, 0), (0.21, 0), (0.2, 128_000), (0.21, 128_000)] {
             cut(&a, &out, &[(from, 9.0)], &Sound { bitrate, ..Sound::SAME }, &|_| 0.0, &|p, x, y| unsafe { crate::media::pcm(p, x, y) }.map_err(|e| bad(&e.message())), &|_, _, _| Err(bad("no encoder here"))).unwrap();
@@ -1400,6 +1406,29 @@ pub mod tests {
         let _ = std::fs::remove_dir(&dir);
     }
 
+    /// Which tracks are the separate sounds, in clips of this version, of older ones and of other programs.
+    #[test]
+    fn names_of_parts() {
+        let file = std::env::temp_dir().join(format!("openclip-names-{}.mp4", std::process::id()));
+        let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 60];
+        let long = "n".repeat(200);
+        for (names, want) in [
+            (&["OpenClip", "Game", "Voice", "Microphone"][..], &["Game", "Voice chat", "Microphone"][..]),
+            (&["OpenClip", "Voice chat", "Desktop sound"], &["Voice chat", "Desktop sound"]),
+            (&["OpenClip", "Spotify", "Caf\u{e9}", &long, "Game", "Microphone"], &["Spotify", "Caf\u{e9}", &long, "Game", "Microphone"]),
+            (&["OpenClip"], &[]),
+            // Another program: its tracks have other names, and no mix of OpenClip is there.
+            (&["Mix", "Desktop", "Mic"], &[]),
+        ] {
+            let frames: Vec<Frame> = (0..30).map(|i| Frame { data: vec![0, 0, 0, 1, 0x65].into(), key: i == 0, index: i }).collect();
+            let sound: Vec<AudioInfo> = names.iter().map(|n| AudioInfo { frames: (0..20).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name: n.to_string() }).collect();
+            let _ = std::fs::remove_file(&file);
+            mp4::write(&file, &VideoInfo { width: 640, height: 360, fps: 60, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &sound).unwrap();
+            assert_eq!(parts(&file).0, want);
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
     /// A clip with more than 4 GB: each sample has its right place. Only the index, without the data.
     #[test]
     fn large_clips() {
@@ -1407,7 +1436,7 @@ pub mod tests {
         let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 60];
         for size in [10_000_000, 30_000_000] {
             let frames: Vec<Frame> = (0..200).map(|i| Frame { data: crate::ring::large(&store, size), key: i % 30 == 0, index: i }).collect();
-            let sound = AudioInfo { frames: (0..150).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name: "OpenClip" };
+            let sound = AudioInfo { frames: (0..150).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name: "OpenClip".into() };
             let (head, data) = mp4::header(&VideoInfo { width: 640, height: 360, fps: 60, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &[sound]);
             assert_eq!(data, 200 * size as u64 + 150 * 9);
             let end = head.len() as u64 + data;
@@ -1430,8 +1459,8 @@ pub mod tests {
         let (good, test, out) = (dir.join("good.mp4"), dir.join("test"), dir.join("out.mp4"));
         let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 60];
         let frames: Vec<Frame> = (0..90).map(|i| Frame { data: vec![0, 0, 0, 1, 0x65].into(), key: i % 30 == 0, index: i }).collect();
-        let sound = |name| AudioInfo { frames: (0..70).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name };
-        mp4::write(&good, &VideoInfo { width: 640, height: 360, fps: 60, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &[sound("OpenClip"), sound(PARTS[0]), sound(PARTS[1])]).unwrap();
+        let sound = |name: &str| AudioInfo { frames: (0..70).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name: name.into() };
+        mp4::write(&good, &VideoInfo { width: 640, height: 360, fps: 60, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &[sound("OpenClip"), sound(NAMES[0]), sound(NAMES[1])]).unwrap();
         let mp4 = std::fs::read(&good).unwrap();
         // Header, segment, one track, a cluster with three blocks.
         let el = |id: &[u8], v: &[u8]| [id, &[0x40 | (v.len() >> 8) as u8, v.len() as u8], v].concat();
@@ -1477,7 +1506,7 @@ pub mod tests {
     fn b_frames_keep_their_time() {
         let show = [0, 3, 1, 2, 6, 4, 5];
         let samples = show.iter().enumerate().map(|(i, s)| Sample { at: 0, size: 1, dts: i as u64 * 1000, len: 1000, shift: (s + 2 - i as i32) * 1000, key: i == 0, sets: false }).collect();
-        let mut t = Track { video: true, part: None, scale: 60000, place: [0; 44], hdlr: vec![], head: vec![], stsd: vec![], samples, zero: 2000, own: vec![], sets: vec![] };
+        let mut t = Track { video: true, part: None, name: String::new(), on: true, scale: 60000, place: [0; 44], hdlr: vec![], head: vec![], stsd: vec![], samples, zero: 2000, own: vec![], sets: vec![] };
         // From picture 2 to the end of picture 5. Two early pictures, one late picture, one tick each.
         t.hide_outside(2.0 / 60.0, 6.0 / 60.0);
         let at: Vec<i64> = t.samples.iter().map(|s| s.dts as i64 + s.shift as i64).collect();

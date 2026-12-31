@@ -597,7 +597,7 @@ pub fn no_video() -> windows::core::Error {
 struct Parts {
     sound: Arc<Tracks>,
     /// 1000 = no change.
-    level: [AtomicU32; 3],
+    level: [AtomicU32; crate::audio::PARTS],
 }
 
 impl Parts {
@@ -607,8 +607,8 @@ impl Parts {
         if !self.sound.on() {
             return;
         }
-        let level = [0, 1, 2].map(|i| self.level[i].load(Ordering::Relaxed) as f32 / 1000.0);
-        if level == [1.0; 3] {
+        let level = self.level.each_ref().map(|l| l.load(Ordering::Relaxed) as f32 / 1000.0);
+        if level.iter().all(|l| *l == 1.0) {
             // The user can change a level at any moment.
             return self.sound.go(time);
         }
@@ -655,7 +655,7 @@ pub unsafe fn loud(path: &Path, a: f64, b: f64) -> Result<bool> {
 /// The streams that together are the complete sound. Empty: there are fewer than two, or the clip is from OpenClip.
 /// Windows plays only the last track. In clips of other programs that can be the microphone alone.
 unsafe fn tracks_to_play(path: &Path, go_on: &dyn Fn() -> bool) -> Result<Vec<u32>> {
-    if crate::cut::parts(path).0.contains(&true) {
+    if !crate::cut::parts(path).0.is_empty() {
         return Ok(vec![]);
     }
     let (list, len) = sounds(path)?;
@@ -703,32 +703,31 @@ impl Tracks {
     /// The longest time that the player waits for a piece. It has more sound than this ready.
     const WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-    /// `parts`: the separate sounds, game, voice and microphone. If not: the complete sound.
-    fn start(self: &Arc<Self>, path: &Path, parts: bool) {
+    /// `parts`: so many separate sounds. 0 = the complete sound.
+    fn start(self: &Arc<Self>, path: &Path, parts: usize) {
         let (me, path) = (self.clone(), path.to_path_buf());
         crate::go(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let mut list = vec![];
-            if !parts {
+            if parts == 0 {
                 list = tracks_to_play(&path, &|| !me.now.lock().unwrap().quit).unwrap_or_default();
                 me.now.lock().unwrap().on = Some(!list.is_empty());
                 me.news.notify_all();
             }
-            if parts || !list.is_empty() {
+            if parts > 0 || !list.is_empty() {
                 me.serve(&|from| {
                     let mut out = vec![];
                     let mut sum = vec![];
                     for i in &list {
                         crate::cut::add(&mut sum, &pcm_of(&path, *i, from, from + 10.0).unwrap_or_default(), 1.0);
                     }
-                    if !parts {
+                    if parts == 0 {
                         out.push(Self::short(&sum));
                     }
-                    for i in 0..if parts { 3 } else { 0 } {
+                    for i in 0..parts {
                         let step = std::env::temp_dir().join(own_name("part"));
                         let v = crate::cut::take_part(&path, &step, i, from, from + 10.0).ok().and_then(|at| pcm(&step, at, at + 10.0).ok());
                         let _ = std::fs::remove_file(&step);
-                        // A clip does not need to have all three.
                         out.push(Self::short(&v.unwrap_or_default()));
                     }
                     out
@@ -1241,9 +1240,9 @@ impl Player {
     /// Returns at once. The player tells the window with `msg` when it is ready.
     pub fn open(path: &Path, hwnd: HWND, msg: u32) -> Player {
         let gain = Arc::new(AtomicU32::new(1000));
-        let parts = Arc::new(Parts { level: [1000, 1000, 1000].map(AtomicU32::new), ..Default::default() });
+        let parts = Arc::new(Parts { level: [1000; crate::audio::PARTS].map(AtomicU32::new), ..Default::default() });
         let tracks = Arc::new(Tracks::default());
-        tracks.start(path, false);
+        tracks.start(path, 0);
         let start = Arc::new(Start::default());
         let (me, file, h) = (start.clone(), path.to_path_buf(), hwnd.0 as isize);
         let (g, p, t) = (gain.clone(), parts.clone(), tracks.clone());
@@ -1341,15 +1340,15 @@ impl Player {
     pub fn gain(&self, g: f32) {
         self.gain.store((g * 1000.0) as u32, Ordering::Relaxed);
     }
-    /// Get the separate sounds of the clip ready, so that `levels` works.
-    pub unsafe fn load_parts(&self) {
+    /// Get the `n` separate sounds of the clip ready, so that `levels` works.
+    pub unsafe fn load_parts(&self, n: usize) {
         if !self.loading.replace(true) {
             self.parts.sound.go(self.pos());
-            self.parts.sound.start(&self.path, true);
+            self.parts.sound.start(&self.path, n);
         }
     }
-    /// Game, voice and microphone. 1.0 = no change.
-    pub fn levels(&self, v: [f32; 3]) {
+    /// The separate sounds. 1.0 = no change.
+    pub fn levels(&self, v: [f32; crate::audio::PARTS]) {
         self.parts.level.iter().zip(v).for_each(|(l, v)| l.store((v * 1000.0) as u32, Ordering::Relaxed));
     }
     pub unsafe fn play(&self, on: bool) {
@@ -1736,17 +1735,17 @@ mod tests {
             // Else the new one gets another name.
             let _ = std::fs::remove_file(&clip);
             crate::cut::tests::clip_with_parts(&clip);
-            assert_eq!(crate::cut::parts(&clip).0, [true; 3]);
+            assert_eq!(crate::cut::parts(&clip).0, ["Game", "My program", "Microphone"]);
             let mut p = Player::open(&clip, HWND::default(), 0);
             let t = std::time::Instant::now();
-            p.load_parts();
+            p.load_parts(3);
             while !p.parts.sound.on() || !p.ready() {
                 p.update();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             println!("parts ready after {} ms", t.elapsed().as_millis());
             // Almost no change: the sound from the parts must be equal to the mix of the file, also after jumps.
-            for (at, level) in [(0.0, [0.998; 3]), (9.3, [0.998; 3]), (4.21, [0.998; 3]), (6.0, [0.5, 0.0, 1.0])] {
+            for (at, level) in [(0.0, [0.998; 5]), (9.3, [0.998; 5]), (4.21, [0.998; 5]), (6.0, [0.5, 0.0, 1.0, 1.0, 1.0])] {
                 p.seek(at);
                 p.levels(level);
                 while p.seeking() {
@@ -1794,10 +1793,10 @@ mod tests {
             crate::cut::tests::clip_with_parts(&clip);
             let some = |v: &[f32]| tones(&v[48000..67200]);
             for (how, want, left) in [
-                (Sound { gain: 1.5, parts: [0.5, 0.0, 1.0], only_mix: false, ..Sound::SAME }, [0.14, 0.0, 0.27], [true, false, true]),
-                (Sound { gain: 1.0, parts: [0.0, 1.0, 0.0], only_mix: false, ..Sound::SAME }, [0.0, 0.18, 0.0], [false; 3]),
-                (Sound { gain: 1.0, parts: [1.0, 1.0, 0.25], only_mix: true, ..Sound::SAME }, [0.18, 0.18, 0.05], [false; 3]),
-                (Sound::SAME, [0.18; 3], [true; 3]),
+                (Sound { gain: 1.5, parts: [0.5, 0.0, 1.0, 1.0, 1.0], only_mix: false, ..Sound::SAME }, [0.14, 0.0, 0.27], &["Game", "Microphone"][..]),
+                (Sound { gain: 1.0, parts: [0.0, 1.0, 0.0, 1.0, 1.0], only_mix: false, ..Sound::SAME }, [0.0, 0.18, 0.0], &[]),
+                (Sound { gain: 1.0, parts: [1.0, 1.0, 0.25, 1.0, 1.0], only_mix: true, ..Sound::SAME }, [0.18, 0.18, 0.05], &[]),
+                (Sound::SAME, [0.18; 3], &["Game", "My program", "Microphone"]),
             ] {
                 // One part, and three that are as long together.
                 for some_parts in [&[(3.3, 7.7)][..], &[(2.2, 2.7), (4.0, 5.9), (6.0, 8.0)]] {
@@ -1807,7 +1806,7 @@ mod tests {
                     let ms = t.elapsed().as_millis();
                     assert_eq!(crate::cut::parts(&out).0, left);
                     let mix = some(&pcm(&out, 0.0, 4.4).unwrap());
-                    let each: Vec<_> = (0..3).filter(|i| left[*i]).map(|i| {
+                    let each: Vec<_> = (0..left.len()).map(|i| {
                         let one = dir.join("one.part");
                         let at = crate::cut::take_part(&out, &one, i, 0.0, 4.4).unwrap();
                         some(&pcm(&one, at, at + 4.4).unwrap())

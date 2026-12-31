@@ -8,6 +8,7 @@
 //! windows, except one text field while the user types.
 
 use crate::dust::{Dust, Piece};
+use crate::audio::PARTS;
 use crate::cut::Sound;
 use crate::app::{autostart_is_on, load_icon, set_autostart, wide, Mark, WINDOW_CLASS, UI_CLASS, WM_APP_EVENT, WM_APP_INFO, WM_APP_PAUSE, WM_APP_RELOAD, WM_APP_SAVE, WM_APP_STATUS};
 use crate::gfx::*;
@@ -53,6 +54,8 @@ const HEIGHTS: [(u32, &str); 4] = [(0, "Screen"), (1440, "1440p"), (1080, "1080p
 
 /// Width of the buttons with the sound devices, and of their menus.
 const DEVICE_W: f32 = 300.0;
+/// The width of the menu with the separate sounds.
+const PARTS_W: f32 = 356.0;
 
 /// Pictures in the timeline.
 const STRIP: usize = 12;
@@ -257,7 +260,7 @@ enum Act {
     GainReset,
     /// The menu with the separate sounds.
     SoundMenu,
-    /// One sound on or off. 0 to 2 = `audio::PARTS`, 3 = the whole sound of a clip without parts.
+    /// One sound on or off: its number, or `PARTS` = the whole sound of a clip without parts.
     PartOff(usize),
     PartLevel(usize),
     Prev,
@@ -335,6 +338,13 @@ enum Act {
     GameFile,
     GameName(usize),
     GameGone(usize),
+    /// The sound tracks: 0 = automatic, 1 = the programs that the user chose.
+    ByHand(u32),
+    /// As the ones for games.
+    ProgramMenu,
+    ProgramAdd(String, String),
+    ProgramFile,
+    ProgramGone(usize),
     Folder,
     Browse,
 }
@@ -354,6 +364,8 @@ enum Menu {
     Encoders,
     /// The open programs, to add a missing game.
     Games,
+    /// The same for a sound track.
+    Programs,
 }
 
 /// One line of a menu.
@@ -471,8 +483,8 @@ enum Done {
     Thumb(PathBuf, Option<Img>, Option<f64>),
     Strip(PathBuf, usize, Img),
     Levels(PathBuf, Vec<f32>),
-    /// Which separate sounds the clip has, and the length of one picture.
-    Parts(PathBuf, ([bool; 3], f64)),
+    /// The names of the separate sounds of the clip, and the length of one picture.
+    Parts(PathBuf, (Vec<String>, f64)),
     /// How much of the file for Discord is done, then the file.
     Step(f32),
     /// True: the copy has no sound, because Windows cannot decode it.
@@ -654,6 +666,7 @@ struct Ui {
     /// The open programs when the menu for a missing game opened, and the place of its button.
     programs: Vec<(String, String)>,
     games_at: R,
+    programs_at: R,
     /// The technical values from the recorder, their time, and what they were before.
     stats: HashMap<String, String>,
     stats_time: Instant,
@@ -694,10 +707,10 @@ struct Ui {
     pan_from: f64,
     /// Loudness of the new clip. 1.0 = no change.
     gain: f32,
-    /// Game, voice and microphone: the level, and false when it is off.
-    parts: [(f32, bool); 3],
-    /// Which of them the open clip has.
-    has: [bool; 3],
+    /// The separate sounds: the level, and false when it is off.
+    parts: [(f32, bool); PARTS],
+    /// Their names. Empty: the open clip has only one sound.
+    has: Vec<String>,
     /// The length of one picture in seconds.
     one: f64,
     /// The loudness and the mouse at the start of a drag.
@@ -1082,8 +1095,8 @@ impl Ui {
             filled_at: Instant::now(),
             trouble: None,
             gain: 1.0,
-            parts: [(1.0, true); 3],
-            has: [false; 3],
+            parts: [(1.0, true); PARTS],
+            has: vec![],
             one: 0.0,
             gain_from: (1.0, 0.0),
             wave_box: R::default(),
@@ -1129,6 +1142,7 @@ impl Ui {
             encoder_at: R::default(),
             programs: vec![],
             games_at: R::default(),
+            programs_at: R::default(),
             stats: HashMap::new(),
             stats_time: Instant::now(),
             stats_at: (Instant::now(), HashMap::new()),
@@ -2373,10 +2387,16 @@ impl Ui {
                 v.push(item("Choose a file", icons::FOLDER, Act::GameFile, false));
                 (DEVICE_W, v)
             }
+            Menu::Programs => {
+                let mut v = vec![Line::Head("Start the program, or choose its file")];
+                v.extend(self.programs.iter().take(12).map(|(exe, name)| item(name, icons::VOLUME, Act::ProgramAdd(exe.clone(), name.clone()), false)));
+                v.push(item("Choose a file", icons::FOLDER, Act::ProgramFile, false));
+                (DEVICE_W, v)
+            }
             Menu::Save => (228.0, vec![key("Save as new clip", icons::FILE, Act::SaveCut(false), "N"), key("Overwrite this clip", icons::REFRESH, Act::SaveCut(true), "O")]),
             Menu::Parts => {
-                let v: Vec<Line> = (0..3).filter(|i| self.has[*i]).map(Line::Part).collect();
-                (300.0, if v.is_empty() { vec![Line::Part(3)] } else { v })
+                let n = self.has.len();
+                (PARTS_W, if n == 0 { vec![Line::Part(PARTS)] } else { (0..n).map(Line::Part).collect() })
             }
             Menu::Pill => {
                 let on = self.state != 4;
@@ -2507,8 +2527,15 @@ impl Ui {
 
     /// One sound in the menu: a click on the icon turns it off, the slider sets the loudness.
     unsafe fn part_line(&mut self, c: &Canvas, q: R, i: usize) {
-        let (level, on, most) = if i < 3 { (self.parts[i].0, self.parts[i].1, 1.0) } else { (self.gain, self.gain > 0.0, 2.0) };
-        let (name, icon, off) = [("Game", icons::DEVICE_GAMEPAD_2, icons::DEVICE_GAMEPAD_2), ("Voice", icons::HEADSET, icons::HEADSET_OFF), ("Mic", icons::MICROPHONE, icons::MICROPHONE_OFF), ("Sound", icons::VOLUME, icons::VOLUME_OFF)][i];
+        let (level, on, most) = if i < PARTS { (self.parts[i].0, self.parts[i].1, 1.0) } else { (self.gain, self.gain > 0.0, 2.0) };
+        let name = self.has.get(i).map_or("Sound", |n| n).to_string();
+        let (icon, off) = match &name[..] {
+            "Game" => (icons::DEVICE_GAMEPAD_2, icons::DEVICE_GAMEPAD_2),
+            "Voice chat" => (icons::HEADSET, icons::HEADSET_OFF),
+            "Microphone" => (icons::MICROPHONE, icons::MICROPHONE_OFF),
+            "Other sounds" => (icons::MUSIC, icons::MUSIC),
+            _ => (icons::VOLUME, icons::VOLUME_OFF),
+        };
         let k = self.mo.on(("part", i), on, 34.0);
         let b = r(q.x + 1.0, q.y + 1.0, 34.0, 34.0);
         let l = self.lit(b, &Act::PartOff(i));
@@ -2517,8 +2544,8 @@ impl Ui {
         // The sign with the line fades over the other one.
         c.group(k, 0.0, 1.0, b, || c.icon(icon, b, 18.0, col));
         c.group(1.0 - k, 0.0, 1.0, b, || c.icon(off, b, 18.0, col));
-        c.text(name, r(q.x + 43.0, q.y - 0.5, 52.0, q.h), 13.0, false, Al::L, mix(DIM, WHITE, k));
-        let t = r(q.x + 98.0, q.y + q.h / 2.0 - 2.0, q.w - 98.0 - 66.0, 4.0);
+        c.text(&name, r(q.x + 43.0, q.y - 0.5, 104.0, q.h), 13.0, false, Al::L, mix(DIM, WHITE, k));
+        let t = r(q.x + 154.0, q.y + q.h / 2.0 - 2.0, q.w - 154.0 - 66.0, 4.0);
         let ms = if self.is_down(&Act::PartLevel(i)) { 0.0 } else { 60.0 };
         c.group(0.4 + 0.6 * k, 0.0, 1.0, q, || self.slider(c, t, level / most, 9.0, Act::PartLevel(i), ms));
         let s = if on { format!("{:.0} %", F(level as f64 * 100.0)) } else { "Off".to_string() };
@@ -2526,7 +2553,7 @@ impl Ui {
     }
 
     unsafe fn set_part(&mut self, i: usize, level: f32) {
-        if i < 3 {
+        if i < PARTS {
             // 0 is the same as off. The slider starts at 100 % when the sound comes back.
             self.parts[i] = ((level.within(0.0, 1.0) * 100.0).round() / 100.0, level > 0.005);
         } else {
@@ -2540,7 +2567,7 @@ impl Ui {
         let parts = self.sound().parts;
         if let Some(p) = &self.player {
             if parts != Sound::SAME.parts {
-                p.load_parts();
+                p.load_parts(self.has.len());
             }
             p.levels(parts);
         }
@@ -2734,7 +2761,7 @@ impl Ui {
 
     /// The changes to the sound of the open clip.
     fn sound(&self) -> Sound {
-        let level = [0, 1, 2].map(|i| if !self.has[i] { 1.0 } else if self.parts[i].1 { self.parts[i].0 } else { 0.0 });
+        let level = std::array::from_fn(|i| if i >= self.has.len() { 1.0 } else if self.parts[i].1 { self.parts[i].0 } else { 0.0 });
         Sound { gain: self.gain, parts: level, only_mix: false, ..Sound::SAME }
     }
 
@@ -3428,6 +3455,32 @@ impl Ui {
         }
     }
 
+    /// The programs with their own sound track, and the line that adds one.
+    unsafe fn program_lines(&mut self, c: &Canvas, first: R, list: &[(String, String)]) {
+        let (x, w) = (first.x, first.w);
+        let y = self.mo.px("programadd", first.y + self.scroll + list.len() as f32 * first.h, 36.0) - self.scroll;
+        let q = r(x, y, w, first.h);
+        if list.len() < crate::audio::PROGRAMS {
+            self.programs_at = q;
+            self.add_line(c, q, "Add a program", Act::ProgramMenu, 1.0);
+        }
+        for (i, (exe, name)) in list.iter().enumerate() {
+            let y = self.mo.px(("programy", exe), first.y + self.scroll + i as f32 * first.h, 36.0) - self.scroll;
+            let a = self.mo.enter(("programin", exe), if self.is_new() { -1.0 } else { 0.0 }, 36.0);
+            let q = r(x, y, w, first.h);
+            c.group(a, 0.0, 1.0, q, || {
+                c.fill(r(x + 16.0, y, w - 32.0, 1.0), 0.0, wa(0.09));
+                c.icon_text(icons::VOLUME, r(x + 18.0, y, 32.0, q.h), 13.5, false, TEXT);
+                let cross = r(x + w - 42.0, y + 10.0, 32.0, 32.0);
+                self.icon_button(c, cross, icons::X, Act::ProgramGone(i));
+                let half = ((w - 100.0) * 0.6).floor();
+                c.text(name, r(x + 46.0, y - 0.5, half, q.h), 13.5, false, Al::L, TEXT);
+                let file = exe.rsplit('\\').next().unwrap_or("");
+                c.text(file, r(x + 56.0 + half, y - 0.5, cross.x - 6.0 - x - 56.0 - half, q.h), 13.0, false, Al::R, SUB);
+            });
+        }
+    }
+
     /// The lengths of one key. "Custom" changes the row into a slider with a field for the value.
     unsafe fn length_box(&mut self, c: &Canvas, right: f32, y: f32, (i, id): (usize, u32), seconds: u32, room: f32) {
         const VALUE: f32 = 78.0;
@@ -3673,7 +3726,7 @@ impl Ui {
                 ("Last save", if v("saved_bytes") > 0.0 { format!("{} in {} ms", mb(v("saved_bytes")), t("saved_ms")) } else { "None".into() }),
             ]));
             out.push((1, "Sound", vec![
-                ("Desktop sound", if self.s.desktop_audio { device(t("sound_device")) } else { "Off".into() }),
+                ("Desktop sound", if !self.s.wish().programs.is_empty() { "Only the chosen programs".into() } else if self.s.desktop_audio { device(t("sound_device")) } else { "Off".into() }),
                 ("Microphone", if self.s.mic { device(t("mic_device")) } else { "Off".into() }),
                 ("Sound tracks", format!("{}, {}", t("tracks"), mb(v("sound")))),
                 ("Devices opened", t("opens")),
@@ -3732,7 +3785,10 @@ impl Ui {
         let lines = keys.len() + (keys.len() < settings::KEYS) as usize;
         let keys_h = self.mo.px("keysh", lines as f32 * ROW, 36.0);
         let games_h = self.mo.px("gamesh", (s.games.len() + 1) as f32 * ROW, 36.0);
-        let sound = self.mo.on("devsound", s.desktop_audio, 36.0);
+        let tracks = self.mo.on("tracks", s.desktop_audio, 36.0);
+        let sound = self.mo.on("devsound", s.desktop_audio && !s.by_hand, 36.0);
+        let programs = if s.desktop_audio && s.by_hand { (s.programs.len() + 1).min(crate::audio::PROGRAMS) } else { 0 };
+        let programs_h = self.mo.px("programsh", programs as f32 * ROW, 36.0);
         let mic = self.mo.on("devmic", s.mic, 36.0);
         let spot = self.mo.on("popupspot", s.popup, 36.0);
         // Windows has no player for the chosen format.
@@ -3744,7 +3800,7 @@ impl Ui {
             (0, "Screen", &[("", "Screens"), (icons::SPARKLES, "Automatic"), (icons::DEVICE_GAMEPAD_2, "Only the game"), (icons::PLAYER_RECORD, "Only while a game runs")]),
             (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Bitrate"), (icons::FILE, "Format"), (icons::ALERT_TRIANGLE, "Extension"), (icons::SETTINGS, "Encoder"), (icons::STACK_2, "Replay")]),
             (0, "After a save", &[(icons::BELL, "Popup"), (icons::LAYOUT_SIDEBAR, "Popup position"), (icons::MUSIC, "Sound")]),
-            (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::HEADSET, "Sound device"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
+            (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::STACK_2, "Sound tracks"), (icons::HEADSET, "Sound device"), ("", "Programs"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
             (1, "Clips", &[(icons::TAG, "Clip names"), (icons::CURSOR_TEXT, "Text"), (icons::CALENDAR, "Date"), (icons::EYE, "Example"), (icons::FOLDER, "Folder"), (icons::DEVICE_GAMEPAD_2, "A folder for each game"), (icons::BRAND_DISCORD, "Discord limit"), (icons::CHART_BAR, "Used space"), (icons::DATABASE, "Storage limit")]),
             (1, "Games", &[(icons::DEVICE_GAMEPAD_2, "Games")]),
             (1, "Program", &[(icons::POWER, "Start with Windows"), (icons::BRAND_DISCORD, "Discord status"), (icons::REFRESH, "Look for updates"), (icons::DOWNLOAD, "Version"), (icons::CHART_BAR, "Technical values"), (icons::FILE_TEXT, "Log")]),
@@ -3757,7 +3813,9 @@ impl Ui {
                 "Keys" => keys_h,
                 "Games" => games_h,
                 "Screens" => SCREENS,
+                "Sound tracks" => ROW * tracks,
                 "Sound device" => ROW * sound,
+                "Programs" => programs_h,
                 "Microphone device" => ROW * mic,
                 "Popup position" => ROW * spot,
                 "Extension" => ROW * lack,
@@ -3783,6 +3841,16 @@ impl Ui {
                     c.clip(b, BIG);
                     self.game_lines(c, r(x, ry, w, ROW), &s.games);
                     c.unclip();
+                    continue;
+                }
+                if *name == "Programs" {
+                    if programs_h > 0.0 {
+                        let was = std::mem::replace(&mut self.ghost, programs == 0);
+                        c.clip(r(x, ry, w, programs_h), 0.0);
+                        self.program_lines(c, r(x, ry, w, ROW), &s.programs);
+                        c.unclip();
+                        self.ghost = was;
+                    }
                     continue;
                 }
                 if *name == "Text" {
@@ -3814,7 +3882,8 @@ impl Ui {
                 }
                 // These rows open when the switch above them is on.
                 let part = match *name {
-                    "Sound device" => Some((sound, s.desktop_audio)),
+                    "Sound tracks" => Some((tracks, s.desktop_audio)),
+                    "Sound device" => Some((sound, s.desktop_audio && !s.by_hand)),
                     "Microphone device" => Some((mic, s.mic)),
                     "Popup position" => Some((spot, s.popup)),
                     "Extension" => Some((lack, lacks)),
@@ -3828,6 +3897,7 @@ impl Ui {
                             c.icon_text(ic, r(x + 18.0, ry, 32.0, ROW), 13.5, false, TEXT);
                             let text = match *name {
                                 "Popup position" => "Position",
+                                "Sound tracks" => "Tracks",
                                 "Extension" => "Windows needs an extension to play it",
                                 _ => "Device",
                             };
@@ -3836,6 +3906,19 @@ impl Ui {
                             if *name == "Popup position" {
                                 let l: Vec<(u32, &str)> = settings::CORNERS.iter().enumerate().map(|(i, t)| (i as u32, *t)).collect();
                                 self.seg_in(c, right, cy, &l, s.corner, &Act::Corner, w - 140.0);
+                            } else if *name == "Sound tracks" {
+                                self.seg(c, right, cy, &[(0, "Automatic"), (1, "Manual")], s.by_hand as u32, &Act::ByHand);
+                                let t = match (s.by_hand, s.programs.is_empty()) {
+                                    (true, true) => "Automatic until you add a program",
+                                    (true, false) => "Only these programs",
+                                    // Windows separates programs only in the sound of all devices together.
+                                    _ if !s.sound_device.is_empty() => "One track with this device",
+                                    _ => "Game, voice chat, other sounds",
+                                };
+                                let tw = right - 190.0 - x - 110.0;
+                                if c.g.text_width(t, 13.0, false) <= tw {
+                                    c.text(t, r(x + 110.0, ry - 0.5, tw, ROW), 13.0, false, Al::R, SUB);
+                                }
                             } else if *name == "Extension" {
                                 let bw = c.g.text_width("Get it", 13.0, true) + 28.0;
                                 self.button(c, r(right - bw, cy, bw, 32.0), None, "Get it", Act::Extension, false);
@@ -4183,7 +4266,7 @@ impl Ui {
         self.open_nr += 1;
         (self.pieces, self.steps, self.fade, self.look) = (vec![], vec![], None, (0.0, 1.0));
         self.gain = 1.0;
-        self.parts = [(1.0, true); 3];
+        self.parts = [(1.0, true); PARTS];
         self.drag_pos = None;
         self.jumped = Instant::now();
         if self.view.page == Page::Library && !same {
@@ -4196,7 +4279,7 @@ impl Ui {
         }
         if !same || v.page != Page::Editor {
             (self.strip, self.wave, self.wave_was) = (vec![(None, None, Instant::now()); STRIP], vec![], vec![]);
-            (self.has, self.one) = ([false; 3], 0.0);
+            (self.has, self.one) = (vec![], 0.0);
         }
         if let Some(s) = &self.surf {
             s.forget("video");
@@ -4696,11 +4779,11 @@ impl Ui {
         }
     }
 
-    /// Ask for the program file of a game.
-    unsafe fn browse_game(&mut self) {
+    /// Ask for the program file of a game, or of a program for `sound`.
+    unsafe fn browse_program(&mut self, sound: bool) {
         if let Some(path) = self.choose(false).filter(|p| p.to_lowercase().ends_with(".exe")) {
             let name = games::name_of(&path, &games::known_path());
-            self.act(Act::GameAdd(path, name));
+            self.act(if sound { Act::ProgramAdd(path, name) } else { Act::GameAdd(path, name) });
         }
     }
 
@@ -5240,11 +5323,11 @@ impl Ui {
             Act::SoundMenu => {
                 let b = self.sound_at;
                 self.menu = Some((b.x - 7.0, b.y - 6.0, Menu::Parts));
-                if let (true, Some(p)) = (self.has.contains(&true), &self.player) {
-                    p.load_parts();
+                if let (n @ 1.., Some(p)) = (self.has.len(), &self.player) {
+                    p.load_parts(n);
                 }
             }
-            Act::PartOff(3) => self.set_gain(if self.gain > 0.0 { 0.0 } else { 1.0 }),
+            Act::PartOff(PARTS) => self.set_gain(if self.gain > 0.0 { 0.0 } else { 1.0 }),
             Act::PartOff(i) => {
                 let p = &mut self.parts[i];
                 *p = if p.0 == 0.0 { (1.0, true) } else { (p.0, !p.1) };
@@ -5341,7 +5424,7 @@ impl Ui {
                 let b = self.games_at;
                 self.menu = Some((b.x + 12.0, b.bottom() - 4.0, Menu::Games));
             }
-            Act::GameFile => return self.browse_game(),
+            Act::GameFile => return self.browse_program(false),
             Act::GameAdd(exe, name) => match n.games.iter().any(|g| g.0.eq_ignore_ascii_case(&exe)) {
                 true => self.say("This game is in the list"),
                 false => n.games.push((exe, name)),
@@ -5353,6 +5436,27 @@ impl Ui {
             Act::GameGone(i) => {
                 if i < n.games.len() {
                     n.games.remove(i);
+                }
+            }
+            Act::ByHand(v) => n.by_hand = v == 1,
+            Act::ProgramMenu => {
+                self.programs = games::with_sound(&n.programs);
+                let b = self.programs_at;
+                self.menu = Some((b.x + 12.0, b.bottom() - 4.0, Menu::Programs));
+            }
+            Act::ProgramFile => return self.browse_program(true),
+            Act::ProgramAdd(exe, name) => {
+                // Only the name of the file counts, see `Settings::wish`.
+                let file = |p: &str| p.rsplit('\\').next().unwrap_or("").to_lowercase();
+                if n.programs.iter().any(|g| file(&g.0) == file(&exe)) {
+                    self.say("This program is in the list");
+                } else if n.programs.len() < crate::audio::PROGRAMS {
+                    n.programs.push((exe, name));
+                }
+            }
+            Act::ProgramGone(i) => {
+                if i < n.programs.len() {
+                    n.programs.remove(i);
                 }
             }
             Act::Fps(v) => n.fps = v,
@@ -5638,7 +5742,7 @@ impl Ui {
             }
             VK_LEFT | VK_RIGHT if matches!(self.focus, Some(Act::PartLevel(_))) => {
                 let Some(Act::PartLevel(i)) = self.focus else { return };
-                let now = if i < 3 { self.parts[i].0 } else { self.gain / 2.0 };
+                let now = if i < PARTS { self.parts[i].0 } else { self.gain / 2.0 };
                 self.set_part(i, now + if k == VK_LEFT { -0.05 } else { 0.05 });
             }
             VK_LEFT if alt => self.act(Act::Back),
@@ -6353,13 +6457,16 @@ fn shots(out: &Path, clips: &Path) {
         snap(&mut ui, "08-editor-discord-ready.png", w, h);
         ui.shared = None;
         // The menu with the sounds: three of them, and a clip without separate sounds.
-        (ui.has, ui.parts) = ([true; 3], [(0.8, true), (0.55, false), (1.0, true)]);
+        let names = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        (ui.has, ui.parts) = (names(&["Game", "Voice chat", "Other sounds", "Microphone"]), [(0.8, true), (0.55, false), (0.0, false), (1.0, true), (1.0, true)]);
         let b = ui.sound_at;
         ui.menu = Some((b.x - 7.0, b.y - 6.0, Menu::Parts));
         snap(&mut ui, "08-editor-sounds.png", w, h);
-        ui.has = [false; 3];
+        ui.has = names(&["Rocket League", "Discord", "Spotify", "A program with a very long name", "Microphone"]);
+        snap(&mut ui, "08-editor-sounds-manual.png", w, h);
+        ui.has = vec![];
         snap(&mut ui, "08-editor-sound.png", w, h);
-        ui.parts = [(1.0, true); 3];
+        ui.parts = [(1.0, true); PARTS];
         ui.menu = None;
         ui.fail("Cut not saved");
         snap(&mut ui, "08-editor-small-error.png", MIN.0, MIN.1);
@@ -6382,6 +6489,20 @@ fn shots(out: &Path, clips: &Path) {
         snap(&mut ui, "09-settings-all.png", w, 1040.0);
         ui.s.games = vec![("D:\\Games\\Little Farm\\farm.exe".into(), "Little Farm".into()), ("D:\\Games\\Night\\night-win64.exe".into(), "A game with a very long name that does not fit in here".into())];
         snap(&mut ui, "09-settings-games.png", w, 1100.0);
+        // The sound tracks by hand: no program, two, and four with the menu before the last one.
+        ui.s.by_hand = true;
+        snap(&mut ui, "09-settings-tracks-none.png", w, 1100.0);
+        ui.s.programs = [("RocketLeague.exe", "Rocket League"), ("Discord.exe", "Discord"), ("a-very-long-name-of-a-file-for-windows.exe", "A program with a very long name that does not fit"), ("Spotify.exe", "Spotify")].map(|p| (format!("C:\\x\\{}", p.0), p.1.to_string())).to_vec();
+        snap(&mut ui, "09-settings-tracks-four.png", w, 1100.0);
+        ui.s.programs.truncate(2);
+        snap(&mut ui, "09-settings-tracks.png", MIN.0, 1340.0);
+        snap(&mut ui, "09-settings-tracks-wide.png", w, 1100.0);
+        ui.programs = vec![("a".into(), "Spotify".into()), ("b".into(), "Brave Browser".into())];
+        let b = ui.programs_at;
+        ui.menu = Some((b.x + 12.0, b.bottom() - 4.0, Menu::Programs));
+        snap(&mut ui, "09-settings-tracks-menu.png", w, 1100.0);
+        (ui.menu, ui.menu_was) = (None, None);
+        (ui.s.by_hand, ui.s.programs) = (false, vec![]);
         ui.programs = vec![("a".into(), "Little Farm".into()), ("b".into(), "Notepad++".into())];
         let b = ui.games_at;
         ui.menu = Some((b.x + 12.0, b.bottom() - 4.0, Menu::Games));
@@ -7180,11 +7301,11 @@ mod tests {
             for (name, kind) in [("saved.png", Kind::Saved), ("ready.png", Kind::Ready)] {
                 alone(name, toast::W + 2.0 * toast::PAD, toast::H + 2.0 * toast::PAD, &mut |c| Toast { kind, img: img.clone(), len: len.map(|l| l as _), hotkey: "F8".into(), keys: keys.keys_text(), record: None }.draw(c, Some(0.62)));
             }
-            let (pad, high, size) = (tray::PAD, 120.0, (ui.w, ui.h));
-            (ui.has, ui.parts) = ([true; 3], [(0.8, true), (0.55, true), (1.0, true)]);
-            (ui.w, ui.h, ui.menu) = (300.0 + 2.0 * pad, high + 2.0 * pad, Some((pad, pad + high, Menu::Parts)));
+            let (pad, high, size) = (tray::PAD, 156.0, (ui.w, ui.h));
+            (ui.has, ui.parts) = (["Game", "Voice chat", "Other sounds", "Microphone"].map(String::from).to_vec(), [(0.8, true), (0.55, true), (0.3, true), (1.0, true), (1.0, true)]);
+            (ui.w, ui.h, ui.menu) = (PARTS_W + 2.0 * pad, high + 2.0 * pad, Some((pad, pad + high, Menu::Parts)));
             alone("sounds.png", ui.w, ui.h, &mut |c| ui.draw_menu(c));
-            (ui.menu, ui.menu_was, ui.has, ui.parts) = (None, None, [false; 3], [(1.0, true); 3]);
+            (ui.menu, ui.menu_was, ui.has, ui.parts) = (None, None, vec![], [(1.0, true); PARTS]);
             (ui.w, ui.h) = size;
             if std::env::var("OPENCLIP_NO_FILM").is_ok() {
                 return;
@@ -7371,26 +7492,26 @@ mod tests {
             let first = ui.clips[0].path.clone();
             ui.go(View { page: Page::Editor, clip: Some(first.clone()) });
             let t = Instant::now();
-            while t.elapsed().as_secs() < 5 && (ui.has != [true; 3] || ui.length() < 1.0 || ui.pieces.is_empty()) {
+            while t.elapsed().as_secs() < 5 && (ui.has.len() != 3 || ui.length() < 1.0 || ui.pieces.is_empty()) {
                 pump(50);
             }
-            assert_eq!(ui.has, [true; 3]);
+            assert_eq!(ui.has, ["Game", "My program", "Microphone"]);
             assert!(!ui.is_changed());
             settle();
             click(h, |a| *a == Act::SoundMenu);
             settle();
             // The voice goes off, and the menu stays.
             click(h, |a| *a == Act::PartOff(1));
-            assert!(ui.menu.is_some() && ui.sound().parts == [1.0, 0.0, 1.0] && ui.is_changed());
+            assert!(ui.menu.is_some() && ui.sound().parts == [1.0, 0.0, 1.0, 1.0, 1.0] && ui.is_changed());
             let q = place(|a| *a == Act::PartLevel(0));
             mouse(h, WM_LBUTTONDOWN, q.x + 9.0 + (q.w - 18.0) * 0.25, q.y + 17.0);
             mouse(h, WM_MOUSEMOVE, q.x + 9.0 + (q.w - 18.0) * 0.5, q.y + 17.0);
             mouse(h, WM_LBUTTONUP, q.x + 9.0 + (q.w - 18.0) * 0.5, q.y + 17.0);
-            assert!(ui.menu.is_some() && ui.sound().parts == [0.5, 0.0, 1.0], "{:?}", ui.sound());
+            assert!(ui.menu.is_some() && ui.sound().parts == [0.5, 0.0, 1.0, 1.0, 1.0], "{:?}", ui.sound());
             // To the left end: off. The icon brings it back.
             mouse(h, WM_LBUTTONDOWN, q.x + 9.0, q.y + 17.0);
             mouse(h, WM_LBUTTONUP, q.x + 9.0, q.y + 17.0);
-            assert_eq!(ui.sound().parts, [0.0, 0.0, 1.0]);
+            assert_eq!(ui.sound().parts, [0.0, 0.0, 1.0, 1.0, 1.0]);
             click(h, |a| *a == Act::PartOff(0));
             click(h, |a| *a == Act::PartOff(1));
             assert!(!ui.is_changed());
@@ -7411,7 +7532,7 @@ mod tests {
             println!("for Discord after {} ms, {:?}", t.elapsed().as_millis(), steps);
             let copies = std::fs::read_dir(std::env::temp_dir().join("OpenClip")).unwrap().flatten().map(|f| f.path().join("OpenClip sounds.mp4"));
             let small = copies.filter(|f| f.exists()).last().unwrap();
-            assert!(std::fs::metadata(&small).unwrap().len() < 20_000_000 && crate::cut::parts(&small).0 == [false; 3]);
+            assert!(std::fs::metadata(&small).unwrap().len() < 20_000_000 && crate::cut::parts(&small).0.is_empty());
             pump(2000);
             settle();
             // Save it as a new clip: only two sounds are left.
@@ -7425,7 +7546,8 @@ mod tests {
             let new = ui.view.clip.clone().unwrap();
             assert_ne!(new, first);
             pump(500);
-            assert_eq!((ui.has, crate::cut::parts(&new).0), ([true, false, true], [true, false, true]));
+            assert_eq!(ui.has, ["Game", "Microphone"]);
+            assert_eq!(crate::cut::parts(&new).0, ui.has);
             let _ = DestroyWindow(h);
             std::fs::remove_file(&new).unwrap();
         }
@@ -7538,6 +7660,49 @@ mod tests {
             click(h, |a| *a == Act::GameGone(0));
             settle();
             assert_eq!(Settings::load().games, [("C:\\Two\\two.exe".to_string(), "Two".to_string())]);
+            let _ = std::fs::remove_file(Settings::path());
+        }
+    }
+
+    /// The programs with their own sound track in the settings, with a hidden window.
+    #[test]
+    #[ignore]
+    fn sound_tracks() {
+        unsafe {
+            Settings { folder: std::env::temp_dir().join("openclip-no-clips"), ..Default::default() }.save().unwrap();
+            no_recorder();
+            let h = create().expect("window");
+            let ui = &mut *UI;
+            let _ = SetWindowPos(h, None, 0, 0, 1200, 1500, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            click(h, |a| *a == Act::Go(Page::Settings));
+            settle();
+            assert!(!ui.hits.iter().any(|x| x.1 == Act::ProgramMenu) && ui.hits.iter().any(|x| x.1 == Act::DeviceMenu(false)));
+            click(h, |a| *a == Act::ByHand(1));
+            settle();
+            assert!(Settings::load().by_hand && Settings::load().wish().programs.is_empty());
+            assert!(!ui.hits.iter().any(|x| x.1 == Act::DeviceMenu(false)));
+            click(h, |a| *a == Act::ProgramMenu);
+            println!("open programs: {:#?}", ui.programs);
+            ui.menu = None;
+            // The same file in another folder is the same program. The fifth one has no place.
+            for n in ["C:\\One\\one.exe", "D:\\Two\\ONE.exe", "C:\\two.exe", "C:\\three.exe", "C:\\four.exe", "C:\\five.exe"] {
+                ui.act(Act::ProgramAdd(n.into(), "Name | x".into()));
+            }
+            settle();
+            assert!(!ui.hits.iter().any(|x| x.1 == Act::ProgramMenu));
+            let files = || Settings::load().wish().programs.iter().map(|p| p.0.clone()).collect::<Vec<_>>();
+            assert_eq!(files(), ["one.exe", "two.exe", "three.exe", "four.exe"]);
+            assert_eq!(Settings::load().programs[0].1, "Name | x");
+            click(h, |a| *a == Act::ProgramGone(1));
+            settle();
+            assert_eq!(files(), ["one.exe", "three.exe", "four.exe"]);
+            // Automatic again. The list stays for the next time.
+            click(h, |a| *a == Act::ByHand(0));
+            settle();
+            assert!(files().is_empty() && Settings::load().programs.len() == 3 && !ui.hits.iter().any(|x| x.1 == Act::ProgramGone(0)));
+            click(h, |a| *a == Act::Desktop);
+            settle();
+            assert!(!ui.hits.iter().any(|x| x.1 == Act::ByHand(1)));
             let _ = std::fs::remove_file(Settings::path());
         }
     }

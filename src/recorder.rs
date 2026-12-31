@@ -40,11 +40,7 @@ pub struct Config {
     /// Output height in pixels. 0 = the height of the screen.
     pub height: u32,
     pub folder: PathBuf,
-    pub desktop_audio: bool,
-    pub mic: bool,
-    /// The ids of the sound devices. Empty = the default device of Windows.
-    pub sound_device: String,
-    pub mic_device: String,
+    pub sound: audio::Wish,
     /// Keep the replay in a temporary file, not in RAM.
     pub disk: bool,
     /// Record only the game, not the other windows. See only.rs.
@@ -128,7 +124,7 @@ pub struct Shared {
     /// The screen to record: its name, and a number that goes up with each change.
     pub screen: std::sync::Mutex<String>,
     pub screen_nr: AtomicU32,
-    /// The window of the game, 0 = no game runs. Only for `Config::only_game`.
+    /// The window of the game, 0 = no game runs. For `Config::only_game`, and for the track with the sound of the game.
     pub window: AtomicIsize,
     /// For how many ms the game is not visible. `u32::MAX`: the buffer has no picture of a game.
     pub unseen: AtomicU32,
@@ -180,17 +176,21 @@ fn clip_audio(sh: &audio::AudioShared, first: u64, last: u64, fps: u32) -> Vec<m
     let k_start = (d0 + FRAME - 1).div_euclid(FRAME).max(0) as u64;
     let k_end = ((d1 + FRAME - 1) / FRAME) as u64;
     sh.wait_until(k_end);
-    let names = std::iter::once("OpenClip").chain(audio::PARTS);
-    let mut v: Vec<mp4::AudioInfo> = sh.rings.lock().unwrap().iter().zip(names).map(|(ring, name)| {
+    let mut v: Vec<mp4::AudioInfo> = sh.rings.lock().unwrap().iter().map(|ring| {
         let (got, frames) = ring.range(k_start, k_end);
         let lead_ms = (((got as i64 * FRAME - d0).max(0) * 1000 + RATE / 2) / RATE) as u32;
-        mp4::AudioInfo { frames, lead_ms, bitrate: audio::AAC_BITRATE, name }
+        mp4::AudioInfo { frames, lead_ms, bitrate: audio::AAC_BITRATE, name: "OpenClip".into() }
     }).collect();
     let mix = v.remove(0);
     if mix.frames.is_empty() {
         return vec![];
     }
-    v.retain(|t| t.frames.iter().any(|f| f[..] != audio::SILENT_FRAME));
+    let loud: Vec<bool> = v.iter().map(|t| t.frames.iter().any(|f| f[..] != audio::SILENT_FRAME)).collect();
+    if v.len() == sh.names.len() {
+        v.iter_mut().zip(audio::labels(&sh.names, &loud)).for_each(|(t, n)| t.name = n);
+    }
+    let mut on = loud.iter();
+    v.retain(|_| *on.next().unwrap());
     if v.len() < 2 {
         v.clear();
     }
@@ -518,14 +518,14 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     }
 
     // The audio thread uses the same start moment. This keeps sound and picture in sync.
-    let audio = if cfg.desktop_audio || cfg.mic {
-        let sh = audio::AudioShared::new(cfg.clip_seconds + 4, shared.mic_volume.clone());
+    let audio = if cfg.sound.desktop.is_some() || cfg.sound.mic.is_some() {
+        let sh = audio::AudioShared::new(cfg.clip_seconds + 4, shared.mic_volume.clone(), &cfg.sound);
         let sh2 = sh.clone();
-        let desktop = cfg.desktop_audio.then(|| cfg.sound_device.clone());
-        let mic = cfg.mic.then(|| cfg.mic_device.clone());
+        sh.game.store(shared.window.load(Ordering::Relaxed), Ordering::Relaxed);
+        let wish = cfg.sound.clone();
         let thread = crate::go(move || {
             // After an error the sound starts again. The part between is silent, and all stays in sync.
-            while let Err(e) = audio::run(sh2.clone(), start, desktop.as_deref(), mic.as_deref()) {
+            while let Err(e) = audio::run(sh2.clone(), start, &wish) {
                 eprintln!("audio stopped: {e}");
                 crate::log::fault(format!("The sound stopped: {e}"));
                 for _ in 0..20 {
@@ -838,6 +838,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             (s.frames, s.late, s.images, s.encoded, s.bytes) = (n, late_frames, new_images, encoded, bytes_total);
             (s.ring, s.ram, s.lost) = (ring.bytes, ring.ram, cap.lost_count);
             if let Some((a, _)) = &audio {
+                a.game.store(shared.window.load(Ordering::Relaxed), Ordering::Relaxed);
                 let r = a.rings.lock().unwrap();
                 (s.sound, s.tracks) = (r.iter().map(|r| r.bytes()).sum(), r.len());
                 (s.opens, s.jumps) = (a.opens.load(Ordering::Relaxed), a.resyncs.load(Ordering::Relaxed));
@@ -939,8 +940,8 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("openclip-end-{}", std::process::id()));
         for disk in [false, true] {
             let cfg = Config {
-                fps: 60, clip_seconds: 5, rc: RateControl::mean(12), encoder: String::new(), format: 0, height: 0, folder: folder.clone(), desktop_audio: true, mic: false,
-                sound_device: String::new(), mic_device: String::new(), disk, only_game: false, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false,
+                fps: 60, clip_seconds: 5, rc: RateControl::mean(12), encoder: String::new(), format: 0, height: 0, folder: folder.clone(), sound: audio::Wish { desktop: Some(String::new()), ..Default::default() },
+                disk, only_game: false, test: false, probe: 0, trim: false, no_fill: false, no_direct: false, no_shader: false,
             };
             let shared = Shared::new();
             *shared.name.lock().unwrap() = Naming { pattern: "same".into(), date: 0, folders: false };

@@ -182,6 +182,9 @@ pub struct Settings {
     /// The ids of the devices. Empty = the default one of Windows.
     pub sound_device: String,
     pub mic_device: String,
+    /// Only the sound of `programs`: the path and the name of each one. Without a program it is automatic.
+    pub by_hand: bool,
+    pub programs: Vec<(String, String)>,
     /// The id of the screen to record. Empty = automatic.
     pub screen: String,
     /// Record only the game, not the other windows.
@@ -246,6 +249,8 @@ impl Default for Settings {
             mic: false,
             sound_device: String::new(),
             mic_device: String::new(),
+            by_hand: false,
+            programs: vec![],
             screen: String::new(),
             only_game: false,
             while_game: false,
@@ -381,6 +386,12 @@ impl Settings {
                 ("mic", _) => s.mic = flag,
                 ("sound_device", _) => s.sound_device = v.into(),
                 ("mic_device", _) => s.mic_device = v.into(),
+                ("sound_by_hand", _) => s.by_hand = flag,
+                ("program", _) => {
+                    if let Some((path, name)) = v.split_once('|').filter(|g| !g.0.is_empty() && !g.1.is_empty() && s.programs.len() < crate::audio::PROGRAMS) {
+                        s.programs.push((path.into(), name.into()));
+                    }
+                }
                 ("screen", _) => s.screen = v.into(),
                 ("only_game", _) => s.only_game = flag,
                 ("while_game", _) => s.while_game = flag,
@@ -423,7 +434,7 @@ impl Settings {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let text = format!(
-            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nbitrate={}\r\nencoder={}\r\nformat={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\nonly_game={}\r\nwhile_game={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
+            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nbitrate={}\r\nencoder={}\r\nformat={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\nonly_game={}\r\nwhile_game={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\nsound_by_hand={}\r\n{}{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -460,6 +471,8 @@ impl Settings {
             self.date,
             self.folders as u32,
             self.discord as u32,
+            self.by_hand as u32,
+            self.programs.iter().map(|g| format!("program={}|{}\r\n", g.0, g.1)).collect::<String>(),
             self.games.iter().map(|g| format!("game={}|{}\r\n", g.0, g.1)).collect::<String>()
         );
         write_whole(&Self::path(), &text)
@@ -471,11 +484,22 @@ impl Settings {
         std::iter::once(first).chain(self.more.iter().copied()).collect()
     }
 
+    /// Which sound goes into the clips.
+    pub fn wish(&self) -> crate::audio::Wish {
+        // Only the name of the file: the folder of some programs changes with each update.
+        let file = |p: &str| p.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+        crate::audio::Wish {
+            desktop: self.desktop_audio.then(|| self.sound_device.clone()),
+            programs: if self.by_hand && self.desktop_audio { self.programs.iter().map(|p| (file(&p.0), p.1.clone())).collect() } else { vec![] },
+            mic: self.mic.then(|| self.mic_device.clone()),
+        }
+    }
+
     /// Does the recorder need a new start for these settings?
     pub fn restarts(&self, new: &Settings) -> bool {
         // The buffer depends only on the longest clip.
-        let part = |s: &Settings| (s.fps, s.height, (s.bitrate, s.format), s.desktop_audio, s.mic, s.disk, s.only_game, s.unread, s.longest());
-        let names = |s: &Settings| [s.folder.clone().into(), s.sound_device.clone().into(), s.mic_device.clone().into(), s.encoder.clone().into()] as [std::ffi::OsString; 4];
+        let part = |s: &Settings| (s.fps, s.height, (s.bitrate, s.format), s.wish(), s.disk, s.only_game, s.unread, s.longest());
+        let names = |s: &Settings| [s.folder.clone().into(), s.encoder.clone().into()] as [std::ffi::OsString; 2];
         part(self) != part(new) || names(self) != names(new)
     }
 
@@ -573,7 +597,7 @@ mod tests {
             assert!(new != old, "the test changes nothing");
             old.restarts(&new)
         };
-        let yes: [&dyn Fn(&mut Settings); 13] = [
+        let yes: [&dyn Fn(&mut Settings); 14] = [
             &|s| s.format = 2,
             &|s| s.fps = 30,
             &|s| s.height = 720,
@@ -583,13 +607,18 @@ mod tests {
             &|s| s.desktop_audio = !s.desktop_audio,
             &|s| s.mic = !s.mic,
             &|s| s.sound_device = "x".into(),
-            &|s| s.mic_device = "x".into(),
+            &|s| (s.mic, s.mic_device) = (true, "x".into()),
+            &|s| (s.by_hand, s.programs) = (true, vec![("C:\\x.exe".into(), "X".into())]),
             &|s| s.disk = !s.disk,
             // Else the buffer could still have pictures of other windows.
             &|s| s.only_game = !s.only_game,
             &|s| s.clip_seconds = 600,
         ];
-        let no: [&dyn Fn(&mut Settings); 22] = [
+        let no: [&dyn Fn(&mut Settings); 25] = [
+            // By hand without a program is the same as automatic. And what is off can change.
+            &|s| s.by_hand = true,
+            &|s| s.programs = vec![("C:\\x.exe".into(), "X".into())],
+            &|s| s.mic_device = "x".into(),
             &|s| s.while_game = !s.while_game,
             &|s| s.discord_mb = 10,
             &|s| s.discord = !s.discord,

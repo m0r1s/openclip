@@ -282,8 +282,8 @@ fn has_engine(exe: &str) -> bool {
     unity() || unreal() || dir.join("data.win").exists() || dir.join(format!("{stem}.pck")).exists()
 }
 
-/// The open programs that the user can add: file and name. Games that we know are not in it.
-pub unsafe fn programs(own: &[(String, String)]) -> Vec<(String, String)> {
+/// All windows that people see: the process and the title.
+unsafe fn windows() -> Vec<(u32, String)> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         if IsWindowVisible(h).as_bool() && GetWindowTextLengthW(h) > 0 {
             let mut pid = 0;
@@ -294,10 +294,32 @@ pub unsafe fn programs(own: &[(String, String)]) -> Vec<(String, String)> {
     }
     let mut all: Vec<(u32, String)> = vec![];
     let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
+    all
+}
+
+/// The open programs that the user can add: file and name. Games that we know are not in it.
+pub unsafe fn programs(own: &[(String, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
-    for (pid, title) in all {
+    for (pid, title) in windows() {
         let Some(exe) = exe_of(pid) else { continue };
         if is_never(&exe) || out.iter().any(|o| o.0 == exe) || matches!(judge(&exe, &title, false, own, &known_path()), Verdict::Game(_)) {
+            continue;
+        }
+        let name = name_of(&exe, &known_path());
+        out.push((exe, name));
+    }
+    out
+}
+
+/// The open programs that can have their own sound: file and name. Also games, browsers and players,
+/// and a voice chat program that has no window now. Not the ones in `own`.
+pub unsafe fn with_sound(own: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    let folder = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()).to_lowercase() + "\\";
+    for pid in windows().into_iter().map(|w| w.0).chain(crate::audio::chat()) {
+        let Some(exe) = exe_of(pid) else { continue };
+        let file = file_of(&exe);
+        if exe.to_lowercase().starts_with(&folder) || is_helper(&file) || out.iter().chain(own).any(|o| file_of(&o.0) == file) {
             continue;
         }
         let name = name_of(&exe, &known_path());

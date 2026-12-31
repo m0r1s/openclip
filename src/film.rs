@@ -257,17 +257,19 @@ fn take(w: &mut Writer, rx: Receiver<Msg>, waiting: &AtomicU64, shared: &Shared)
 
 // ---------------------------------------------------------------- the two files
 
-/// Kinds of entries in the list. 0 is the picture, 1 the mix, 2 to 4 are the parts. An entry has 12 bytes: the kind
+/// Kinds of entries in the list. 0 is the picture, 1 the mix, 2 to 6 are the parts. An entry has 12 bytes: the kind
 /// and the flags, a number, and the size in the data file.
 const VIDEO: u32 = 0;
 /// Silence before the first sound, in ms.
 const LEAD: u32 = 17;
-/// The parts begin after this number of frames of the mix.
+/// The parts begin after this number of frames of the mix. The size is the number of the part that has all sound before.
 const PARTS: u32 = 18;
 /// The name of the game: its length, then the text.
 const GAME: u32 = 19;
 /// All before this entry is on the disk itself, and not only in the memory of Windows.
 const SAFE: u32 = 20;
+/// The name of a part: its number and the length, then the text.
+const NAME: u32 = 21;
 const KEY: u32 = 0x100;
 /// So often the data goes to the disk itself. A power cut takes no more than this.
 const SYNC: Duration = Duration::from_secs(2);
@@ -283,7 +285,7 @@ struct Writer {
     first: u64,
     next: u64,
     /// The next sound frame of the mix and of the parts. None: no sound yet.
-    sound: Option<[u64; 4]>,
+    sound: Option<[u64; audio::PARTS + 1]>,
     sound_first: u64,
     parts: bool,
     /// How long each game was in front.
@@ -298,6 +300,13 @@ fn entry(v: &mut Vec<u8>, kind: u32, number: u32, size: u32) {
     for x in [kind, number, size] {
         v.extend_from_slice(&x.to_le_bytes());
     }
+}
+
+/// An entry with a text after it.
+fn text(v: &mut Vec<u8>, kind: u32, number: u32, text: &str) {
+    entry(v, kind, number, text.len() as u32);
+    v.extend_from_slice(text.as_bytes());
+    zeros(v, text.len().next_multiple_of(4) - text.len());
 }
 
 fn head() -> Vec<u8> {
@@ -393,11 +402,7 @@ impl Writer {
         let all: u32 = self.games.iter().map(|g| g.1).sum();
         let most = self.games.iter().filter(|g| g.0.is_some()).max_by_key(|g| g.1).filter(|g| g.1 * 4 >= all).and_then(|g| g.0.clone());
         if most != self.game {
-            let text = most.as_deref().unwrap_or("").as_bytes();
-            entry(&mut self.notes, GAME, 0, text.len() as u32);
-            self.notes.extend_from_slice(text);
-            let pad = self.notes.len().next_multiple_of(4) - self.notes.len();
-            zeros(&mut self.notes, pad);
+            text(&mut self.notes, GAME, 0, most.as_deref().unwrap_or(""));
             self.game = most;
         }
     }
@@ -417,17 +422,18 @@ impl Writer {
                 let (got, f) = rings[0].range((d0 + FRAME - 1).div_euclid(FRAME).max(0) as u64, to);
                 if !f.is_empty() {
                     entry(&mut self.notes, LEAD, (((got as i64 * FRAME - d0).max(0) * 1000 + RATE / 2) / RATE) as u32, 0);
-                    self.sound = Some([got; 4]);
+                    self.sound = Some([got; audio::PARTS + 1]);
                     self.sound_first = got;
                 }
             }
             if let Some(at) = &mut self.sound {
-                if !self.parts && rings.len() >= 4 {
+                if !self.parts && rings.len() > 1 {
                     self.parts = true;
-                    *at = [at[0]; 4];
-                    entry(&mut self.notes, PARTS, (at[0] - self.sound_first) as u32, 0);
+                    *at = [at[0]; audio::PARTS + 1];
+                    sh.names.iter().enumerate().for_each(|(i, n)| text(&mut self.notes, NAME, i as u32, n));
+                    entry(&mut self.notes, PARTS, (at[0] - self.sound_first) as u32, sh.first as u32);
                 }
-                for (i, r) in rings.iter().take(if self.parts { 4 } else { 1 }).enumerate() {
+                for (i, r) in rings.iter().take(if self.parts { at.len() } else { 1 }).enumerate() {
                     let (got, frames) = r.range(at[i], to);
                     // The disk was so slow that the buffer dropped some. The rest stays in sync.
                     let lost = if frames.is_empty() { 0 } else { got - at[i] };
@@ -520,9 +526,11 @@ struct Listed {
     /// How long each picture stays, in frames: number of pictures, length.
     lengths: Vec<(u32, u32)>,
     keys: Vec<u32>,
-    sound: [Track; 4],
+    sound: [Track; audio::PARTS + 1],
     lead: u32,
-    parts: Option<u32>,
+    /// See `PARTS`: the number of frames, and the part.
+    parts: Option<(u32, usize)>,
+    names: Vec<String>,
     game: Option<String>,
     /// The end of the data that the list knows.
     end: u64,
@@ -552,7 +560,7 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
     }
     let mut f = Listed {
         fps: u32_at(8)?, size: (u32_at(12)?, u32_at(16)?), time, sets, video: Track::default(), lengths: vec![], keys: vec![],
-        sound: Default::default(), lead: 0, parts: None, game: None, end: head().len() as u64, read: at, unsure: vec![],
+        sound: Default::default(), lead: 0, parts: None, names: vec![], game: None, end: head().len() as u64, read: at, unsure: vec![],
     };
     if !(1..=1000).contains(&f.fps) || !crate::codec::ready(&f.sets[0], &f.sets[1]) {
         return None;
@@ -563,7 +571,7 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
         at += 12;
         let track = kind & 0xff;
         match track {
-            0..=4 => {
+            0..=6 => {
                 if size == 0 || f.end + size as u64 > limit || number as u64 > LONGEST * f.fps as u64 {
                     break;
                 }
@@ -586,15 +594,24 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
             SAFE => f.unsure.clear(),
             LEAD => f.lead = number,
             // Never more than there is: a damaged number would need all the RAM.
-            PARTS => f.parts = Some(number.min(f.sound[0].sizes.len() as u32)),
-            GAME => {
+            PARTS => f.parts = Some((number.min(f.sound[0].sizes.len() as u32), size as usize)),
+            GAME | NAME => {
                 let Some(text) = b.get(at..at + size as usize) else { break };
-                f.game = Some(String::from_utf8_lossy(text).into_owned()).filter(|t| !t.is_empty());
+                let text = String::from_utf8_lossy(text).into_owned();
+                if track == GAME {
+                    f.game = Some(text).filter(|t| !t.is_empty());
+                } else if number as usize == f.names.len() && f.names.len() < audio::PARTS {
+                    f.names.push(text);
+                }
                 at += (size as usize).next_multiple_of(4);
             }
             _ => break,
         }
         f.read = at;
+    }
+    // A recording of an older version.
+    if f.names.is_empty() {
+        f.names = audio::OLD_NAMES.map(String::from).to_vec();
     }
     // The last picture.
     add_run(&mut f.lengths, 1);
@@ -604,29 +621,30 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
 impl Listed {
     /// The sound tracks of the file: the mix, then the parts when at least two of them have sound.
     fn tracks(&self) -> Vec<Sound> {
-        let sound = |track, name| Sound { track, lead: self.lead, bitrate: audio::AAC_BITRATE, name };
+        let sound = |track, name: &str| Sound { track, lead: self.lead, bitrate: audio::AAC_BITRATE, name: name.into() };
         let mut v = vec![];
         if self.sound[0].sizes.is_empty() {
             return v;
         }
         v.push(sound(self.sound[0].clone(), "OpenClip"));
-        if let Some(from) = self.parts {
-            for (i, own) in self.sound[1..].iter().enumerate() {
-                // Before there were parts, all sound was sound of the game. Its samples lie in the file one time only.
-                let mut t = if i == 0 { self.sound[0].cut(from as usize) } else { Track::default() };
-                while i > 0 && (t.sizes.len() as u32) < from {
+        if let Some((from, first)) = self.parts {
+            let mut parts = vec![];
+            for (i, own) in self.sound[1..].iter().take(self.names.len()).enumerate() {
+                // Before there were parts, all sound was sound of one of them. Its samples lie in the file one time only.
+                let mut t = if i == first { self.sound[0].cut(from as usize) } else { Track::default() };
+                while i != first && (t.sizes.len() as u32) < from {
                     let n = (from - t.sizes.len() as u32).min(SILENT as u32);
                     t.runs.push(((head().len() - SILENT * SILENT_FRAME.len()) as u64, n));
                     t.sizes.resize(t.sizes.len() + n as usize, SILENT_FRAME.len() as u32);
                 }
                 t.sizes.extend(&own.sizes);
                 t.runs.extend(&own.runs);
-                if t.sound() {
-                    v.push(sound(t, audio::PARTS[i]));
-                }
+                parts.push(t);
             }
-            if v.len() < 3 {
-                v.truncate(1);
+            let loud: Vec<bool> = parts.iter().map(|t| t.sound()).collect();
+            if loud.iter().filter(|l| **l).count() > 1 {
+                let names = audio::labels(&self.names, &loud);
+                v.extend(parts.into_iter().zip(names).zip(loud).filter(|p| p.1).map(|((t, n), _)| sound(t, &n)));
             }
         }
         v
@@ -990,7 +1008,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("openclip-film-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let shared = Shared::new();
-        let sh = AudioShared::new(60, Arc::new(std::sync::atomic::AtomicU32::new(100)));
+        let sh = AudioShared::new(60, Arc::new(std::sync::atomic::AtomicU32::new(100)), &crate::audio::Wish { desktop: Some(String::new()), programs: vec![], mic: Some(String::new()) });
         let setup = |folder: &Path, sound: bool| Setup {
             folder: folder.into(), size: (64, 64), fps: 60, sps: vec![0x67, 0x64, 0, 42, 1], pps: vec![0x68, 1], vps: vec![], info: None, audio: sound.then(|| sh.clone()),
         };
@@ -1088,6 +1106,25 @@ mod tests {
             list.extend_from_slice(&(x.len() as u32).to_le_bytes());
             list.extend_from_slice(x);
         }
+        // All before the names: a recording of an older version. The first part has the old sound.
+        let old = |rest: &dyn Fn(&mut Vec<u8>)| {
+            let mut l = list.clone();
+            entry(&mut l, VIDEO | KEY, 0, 50);
+            for _ in 0..3 {
+                entry(&mut l, 1, 0, 90);
+            }
+            rest(&mut l);
+            for k in [1, 2, 3, 4, 5] {
+                entry(&mut l, k, 0, 80);
+            }
+            read_list(&l, u64::MAX).unwrap().tracks().iter().map(|t| (t.name.clone(), t.track.sizes.clone())).collect::<Vec<_>>()
+        };
+        let quiet = SILENT_FRAME.len() as u32;
+        let t = |n: &str, first: u32| (n.to_string(), vec![first, first, first, 80]);
+        assert_eq!(old(&|l| entry(l, PARTS, 3, 0)), [t("OpenClip", 90), t("Game", 90), t("Voice", quiet), t("Microphone", quiet)]);
+        let names = |l: &mut Vec<u8>| ["Game", "Voice chat", "Other sounds", "Caf\u{e9}"].iter().enumerate().for_each(|(i, n)| text(l, NAME, i as u32, n));
+        assert_eq!(old(&|l| { names(l); entry(l, PARTS, 3, 2) }), [t("OpenClip", 90), t("Game", quiet), t("Voice chat", quiet), t("Other sounds", 90), t("Caf\u{e9}", quiet)]);
+        text(&mut list, NAME, 0, "One");
         for i in 0..40u32 {
             entry(&mut list, [VIDEO | KEY, 1, 1, LEAD, PARTS, 2, 3, 4][i as usize % 8], i % 3, 10 + i);
         }
@@ -1123,7 +1160,7 @@ mod tests {
         let shared = Shared::new();
         shared.film.store(true, Ordering::Relaxed);
         *shared.film_game.lock().unwrap() = Some("Test Game".into());
-        let sh = AudioShared::new(600, Arc::new(std::sync::atomic::AtomicU32::new(100)));
+        let sh = AudioShared::new(600, Arc::new(std::sync::atomic::AtomicU32::new(100)), &crate::audio::Wish { desktop: Some(String::new()), programs: vec![], mic: Some(String::new()) });
         let info = StreamInfo::parse(&sets[0], &sets[1]);
         assert!(info.is_some());
         let s = Setup { folder: out.clone(), size: (size(0), size(1)), fps, sps: sets[0].clone(), pps: sets[1].clone(), vps: vec![], info, audio: Some(sh.clone()) };
@@ -1140,14 +1177,14 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         {
             let mut r = sh.rings.lock().unwrap();
-            let parts = [r[0].twin(true), r[0].twin(false), r[0].twin(false)];
+            let parts = [0, 1, 2, 3].map(|i| r[0].twin(i == sh.first));
             r.extend(parts);
         }
-        // The third part stays silent.
+        // The voice chat (3 with the mix) stays silent.
         let all = (video.len() + STILL as usize) * 47 / fps as usize;
         for i in half * 47 / fps as usize..all {
             for (n, r) in sh.rings.lock().unwrap().iter_mut().enumerate() {
-                r.push(Arc::from(if n == 3 { &SILENT_FRAME[..] } else { &sound[i % sound.len()][..] }));
+                r.push(Arc::from(if n == 2 { &SILENT_FRAME[..] } else { &sound[i % sound.len()][..] }));
             }
         }
         video[half + 1..].iter().for_each(|f| film.frame(&frame(f, STILL)));
