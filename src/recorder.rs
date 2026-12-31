@@ -691,11 +691,10 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             crate::log::note("The PC was asleep, so the replay starts from zero");
             ring.begin(n);
             // A still screen gets a keyframe too.
-            (key_at, changed_since_key) = (0, true);
-            if film.is_some() {
-                crate::log::note("The recording ended with the sleep");
+            changed_since_key = true;
+            if let Some(x) = film.take() {
                 shared.film.store(false, Ordering::Relaxed);
-                ending.extend(film.take().map(|x| x.stop()));
+                ending.push(x.stop());
             }
         }
         if changed {
