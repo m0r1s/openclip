@@ -61,8 +61,7 @@ pub fn run() {
         Err(e) => return crate::log::fault(format!("The list of favorites cannot be read, so nothing is deleted: {e}")),
     };
     // The same folder can come with other cases of its letters.
-    let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
-    let l = list(&media::scan(&s.folder), s.limit_gb, &|p| favorites.iter().any(|f| same(f, p)));
+    let l = list(&media::scan(&s.folder), s.limit_gb, &|p| favorites.iter().any(|f| f.as_os_str().eq_ignore_ascii_case(p)));
     if !l.is_empty() {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);

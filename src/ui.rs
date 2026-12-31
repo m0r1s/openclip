@@ -4941,8 +4941,7 @@ impl Ui {
         // The player holds the file open.
         self.player.take().map(Player::close);
         // Another case of the letters is the same file.
-        let same = new.to_string_lossy().to_lowercase() == old.to_string_lossy().to_lowercase();
-        if new.exists() && !same {
+        if new.exists() && new.to_string_lossy().to_lowercase() != old.to_string_lossy().to_lowercase() {
             self.fail("Name is in use");
         } else if self.favs.contains(&old) && !self.set_favs(&mut |f| _ = f.insert(new.clone())) {
             // Without the star the storage limit could delete it.
