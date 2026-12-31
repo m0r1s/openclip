@@ -24,8 +24,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const CLASS: PCWSTR = w!("openclip_mirror");
 
 unsafe extern "system" fn on_message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    // Only `Drop` closes this window.
-    if m == WM_CLOSE { LRESULT(0) } else { DefWindowProcW(h, m, w, l) }
+    if m != WM_CLOSE {
+        return DefWindowProcW(h, m, w, l);
+    }
+    // Only `Drop` closes this window. For Windows it is the visible one of the program, so "End task" and `taskkill` ask
+    // this window to close and not the main one.
+    if let Ok(main) = FindWindowW(crate::app::WINDOW_CLASS, None) {
+        let _ = PostMessageW(main, m, w, l);
+    }
+    LRESULT(0)
 }
 
 /// Our window. It closes itself, also when a later step of `Mirror::new` fails.
