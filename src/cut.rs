@@ -870,7 +870,7 @@ fn picture(f: &mut File, v: &mut Track, (a, b): (f64, f64), late: f64, out: &Pat
         }
     }
 
-    let step = Steps(vec![out.with_extension("openclip-start.mp4")]);
+    let step = Steps(vec![out.with_extension("openclip-start.part")]);
     let clean = if how.no_video { Ok(false) } else { v.clean_start(f, (first, last), a, b, &step.0[0], &|x, y, p| encode(x + late, y + late, p)) };
     if let Err(e) = &clean {
         #[cfg(test)]

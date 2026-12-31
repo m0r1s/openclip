@@ -54,7 +54,7 @@ pub fn scan(folder: &Path) -> Vec<Clip> {
                 continue;
             }
             let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if matches!(ext.as_str(), "mp4" | "mkv" | "mov") && owner(&path).is_none() {
+            if matches!(ext.as_str(), "mp4" | "mkv" | "mov") {
                 out.push(Clip { path, time: m.modified().unwrap_or(SystemTime::UNIX_EPOCH), bytes: m.len(), len: None, game: None });
             }
         }
@@ -317,7 +317,6 @@ pub unsafe fn trim(path: &Path, parts: &[(f64, f64)], how: &Sound, over: bool) -
         out = free_name(path, &format!("{base} cut"), "mp4");
     }
     // Not a clip name: the library does not show it.
-    clean(path.parent());
     let tmp = path.with_file_name(own_name("openclip-part"));
     let r = make_cut(path, &tmp, parts, how).and_then(|joints| {
         // Never give the user a clip without a picture, and never replace a good clip by it.
@@ -386,22 +385,6 @@ pub fn own_name(ext: &str) -> String {
     format!("openclip-{}-{}.{ext}", std::process::id(), NR.fetch_add(1, Ordering::Relaxed))
 }
 
-/// The process that made a file with a name from `own_name`.
-fn owner(p: &Path) -> Option<u32> {
-    let (pid, rest) = p.file_name()?.to_str()?.strip_prefix("openclip-")?.split_once('-')?;
-    rest.split_once('.')?.0.parse::<u32>().ok()?;
-    pid.parse().ok()
-}
-
-/// Remove what a cut left behind when its process ended too early.
-fn clean(dir: Option<&Path>) {
-    for f in dir.and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten().map(|f| f.path()) {
-        if owner(&f).is_some_and(|pid| pid != std::process::id() && !crate::games::runs(pid)) {
-            let _ = std::fs::remove_file(f);
-        }
-    }
-}
-
 /// Returns where each part is in the new file.
 pub unsafe fn make_cut(path: &Path, out: &Path, parts: &[(f64, f64)], how: &Sound) -> Result<Vec<Joint>> {
     let own = |p: &Path, parts: &[(f64, f64)]| {
@@ -430,14 +413,13 @@ pub unsafe fn make_cut(path: &Path, out: &Path, parts: &[(f64, f64)], how: &Soun
         crate::log::note("The new pictures at the start of a cut are not right, so the old ones stay in the file");
         run(&|_, _, _| Err(no_video().into()))
     };
-    match own(path, parts) {
-        // The file from Windows has no names of the tracks. A sound that the user turned off would be there again.
-        Err(e) if how.parts != Sound::SAME.parts => return Err(e.into()),
-        Err(_) => {}
-        Ok(t) => return Ok(t),
+    let r = own(path, parts);
+    // The file from Windows has no names of the tracks. A sound that the user turned off would be there again.
+    if r.is_ok() || how.parts != Sound::SAME.parts {
+        return Ok(r?);
     }
     // Not a normal mp4 or mkv file: Windows writes the mp4 file. It starts at the keyframe before `a`.
-    let step = out.with_file_name(own_name("mp4"));
+    let step = out.with_file_name(own_name("part"));
     let (Some(first), Some(last)) = (parts.first(), parts.last()) else { return Err(no_video()) };
     let r = trim_to(path, &step, first.0, last.1).and_then(|key| {
         let mut parts: Vec<(f64, f64)> = parts.iter().map(|p| ((p.0 - key).max(0.0), p.1 - key)).collect();
@@ -556,7 +538,9 @@ pub unsafe fn seconds(path: &Path) -> Result<f64> {
 unsafe fn trim_to(path: &Path, out: &Path, a: f64, b: f64) -> Result<f64> {
     let dst = wide_path(out);
     let rd = mf::reader(path, None)?;
-    let wr = MFCreateSinkWriterFromURL(PCWSTR(dst.as_ptr()), None, None)?;
+    let to = mf::attributes(1)?;
+    to.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+    let wr = MFCreateSinkWriterFromURL(PCWSTR(dst.as_ptr()), None, &to)?;
     let mut map = vec![];
     let mut video = None;
     let mut i = 0;
@@ -1587,24 +1571,6 @@ pub unsafe fn show_in_folder(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Files that a cut leaves behind when its process ends. Others stay, also when their names are similar.
-    #[test]
-    fn files_of_a_dead_cut() {
-        let dir = std::env::temp_dir().join(format!("openclip-dead-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // No process has an odd number.
-        let me = std::process::id();
-        let names = ["openclip-7-0.openclip-part", "openclip-7-1.openclip-start.mp4", "openclip-7-2.mp4", "openclip-7.mp4", "openclip-7-x.mp4", "openclip-7-2 cut.mp4", "Game.mp4", &format!("openclip-{me}-3.mp4")];
-        names.iter().for_each(|n| std::fs::write(dir.join(n), "x").unwrap());
-        let seen = |v: Vec<Clip>| { let mut v: Vec<String> = v.iter().map(|c| c.path.file_name().unwrap().to_string_lossy().into_owned()).collect(); v.sort(); v };
-        let clips = ["Game.mp4", "openclip-7-2 cut.mp4", "openclip-7-x.mp4", "openclip-7.mp4"];
-        assert_eq!(seen(scan(&dir)), clips);
-        clean(Some(&dir));
-        assert_eq!(seen(scan(&dir)), clips);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 
     /// Blocks of sound that went through `Louder`.
     pub static LOUD: AtomicU32 = AtomicU32::new(0);
