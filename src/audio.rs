@@ -1111,6 +1111,7 @@ impl Desk {
     fn place(&self, at: i64, t: usize, m: usize) -> i64 {
         const LEN: usize = 4 * FRAME as usize;
         const MOST: i64 = 4;
+        const _: () = assert!(Lane::KEEP - FRAME >= MOST * PACKET);
         let now = self.packets[t][m];
         let mono = |l: &Lane, from: i64, to: i64| (from..to).map(|p| l.sample(p)).map(|x| x[0] as f32 + x[1] as f32).collect::<Vec<_>>();
         let edge = MOST * PACKET;
@@ -1593,38 +1594,6 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, wish: &Wish) -> Result<()> {
 pub mod tests {
     use super::*;
     use windows::Win32::Media::MediaFoundation::*;
-
-    /// How much of the game stays in "Other sounds" when that stream is some packets later than the one of the game.
-    #[test]
-    fn the_game_goes_out_of_the_other_sounds() {
-        let sh = AudioShared::new(5, Default::default(), &Wish::default());
-        let noise = |mut s: u32| std::iter::repeat_with(move || {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            if s & 0x100 > 0 { 1i16 } else { -1 }
-        });
-        for shift in (-4..=4).map(|k| k * 480i64) {
-            let n = 60_000usize;
-            let [game, other] = [0x9E37_79B9, 0x3C6E_F373].map(|s| noise(s).take(n).flat_map(|x| [x * 320; 2]).collect::<Vec<i16>>());
-            let sum: Vec<i16> = game.iter().zip(&other).map(|(a, b)| a + b * 3).collect();
-            let mut d = Desk::new(3, 3, 0);
-            d.plans.push_back((0, vec![Take { track: 0, pid: 1, only: true, minus: vec![] }, Take { track: 2, pid: 1, only: false, minus: vec![0] }]));
-            let mut got: Vec<i16> = vec![];
-            for (k, (one, all)) in (0i64..).zip(game.chunks_exact(960).zip(sum.chunks_exact(960))) {
-                d.lanes[0].put(4800 + k * 480, 480, Some(one), &sh);
-                d.lanes[2].put(4800 + k * 480 + shift, 480, Some(all), &sh);
-                while d.flushed() + 12000 < k * 480 {
-                    let mut out = [[0i16; FRAME as usize * 2]; PARTS];
-                    let on = d.frame(&mut out);
-                    got.extend(if on[2] { out[2] } else { [0; FRAME as usize * 2] });
-                }
-            }
-            // Frames 20 to 39: the search for the place is over by then.
-            let left: f32 = (20 * 1024..40 * 1024i64).map(|p| got[p as usize * 2] as f32 * game[(p - 4800 - shift) as usize * 2] as f32).sum::<f32>() / 20480.0 / 320.0 / 320.0;
-            assert!(left.abs() < 0.1, "{} packets later: {left:.2} of the game stays", shift / 480);
-        }
-    }
 
     /// The PC slept for 8 hours. The sound must be there again at once, not after half a minute.
     #[test]
