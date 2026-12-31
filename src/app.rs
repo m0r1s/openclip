@@ -390,7 +390,8 @@ impl App {
             return;
         }
         let size = |n: &str| crate::screens::list().iter().find(|s| s.name == n).map(|s| (s.at.2, s.at.3));
-        let new_game = game != 0 && game != self.sized_for;
+        // The user can also leave the game for a window on another screen. Its replay must stay then.
+        let new_game = game != 0 && game != self.sized_for && crate::screens::shows(game).as_ref() == Some(&want);
         let other = self.sized != size(&want);
         if !self.rests() {
             crate::log::note(format!("Goes to screen {}", want.trim_start_matches(|c: char| !c.is_ascii_digit())));
