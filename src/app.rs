@@ -611,6 +611,9 @@ impl App {
 
     /// Start a recording, or stop it. The replay goes on in both cases.
     unsafe fn film(&mut self) {
+        if self.settings.unread {
+            return;
+        }
         let on = !self.filming();
         if on && self.settings.only_game {
             self.watch.see();
@@ -758,6 +761,10 @@ impl App {
 
     /// Stop the recorder and free its buffer, or start it again.
     unsafe fn pause(&mut self) {
+        // The user can have the microphone off there. `reload` starts the recorder.
+        if self.settings.unread {
+            return;
+        }
         self.paused = !self.paused;
         crate::log::note(if self.paused { "The user pauses the replay" } else { "The replay goes on" });
         if self.paused {
@@ -956,7 +963,7 @@ impl App {
         // The user turned it on: at once, so they see what it does.
         self.follow_game(if self.settings.while_game && !old.while_game { Duration::ZERO } else { self.keep() });
         self.tell_discord();
-        if old.unread && self.paused {
+        if old.unread && !std::env::args().any(|a| a == "--paused") {
             self.pause();
         }
         self.tray(NIM_MODIFY);
@@ -1154,9 +1161,8 @@ pub fn run(args: &[String]) {
                 return;
             }
         }
-        let mut settings = Settings::load();
-        // Nothing is recorded until they can be read. After `--paused` it starts only when the user wants it.
-        settings.unread &= !paused;
+        let settings = Settings::load();
+        // Nothing is recorded until they can be read.
         let paused = paused || settings.unread;
         if !Settings::path().exists() {
             let _ = settings.save();
