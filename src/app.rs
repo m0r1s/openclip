@@ -611,9 +611,6 @@ impl App {
 
     /// Start a recording, or stop it. The replay goes on in both cases.
     unsafe fn film(&mut self) {
-        if self.settings.unread {
-            return;
-        }
         let on = !self.filming();
         if on && self.settings.only_game {
             self.watch.see();
@@ -761,10 +758,6 @@ impl App {
 
     /// Stop the recorder and free its buffer, or start it again.
     unsafe fn pause(&mut self) {
-        // The user can have the microphone off there. `reload` starts the recorder.
-        if self.settings.unread {
-            return;
-        }
         self.paused = !self.paused;
         crate::log::note(if self.paused { "The user pauses the replay" } else { "The replay goes on" });
         if self.paused {
@@ -963,9 +956,6 @@ impl App {
         // The user turned it on: at once, so they see what it does.
         self.follow_game(if self.settings.while_game && !old.while_game { Duration::ZERO } else { self.keep() });
         self.tell_discord();
-        if old.unread && !std::env::args().any(|a| a == "--paused") {
-            self.pause();
-        }
         self.tray(NIM_MODIFY);
     }
 }
@@ -1058,9 +1048,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.flash = false;
                 let _ = KillTimer(hwnd, TIMER_FLASH);
             } else {
-                if app.settings.unread {
-                    app.reload();
-                }
                 app.look();
                 // The other program may be gone now.
                 let bad = app.keys_bad;
@@ -1161,9 +1148,12 @@ pub fn run(args: &[String]) {
                 return;
             }
         }
-        let settings = Settings::load();
-        // Nothing is recorded until they can be read.
-        let paused = paused || settings.unread;
+        let mut settings = Settings::load();
+        // Nothing is recorded until they can be read. The user can have the microphone off there.
+        while settings.unread {
+            std::thread::sleep(Duration::from_secs(1));
+            settings = Settings::load();
+        }
         if !Settings::path().exists() {
             let _ = settings.save();
         }

@@ -503,7 +503,7 @@ impl Settings {
     /// Does the recorder need a new start for these settings?
     pub fn restarts(&self, new: &Settings) -> bool {
         // The buffer depends only on the longest clip.
-        let part = |s: &Settings| (s.fps, (s.height, s.stretch), (s.bitrate, s.format), s.wish(), s.disk, s.only_game, s.unread, s.longest());
+        let part = |s: &Settings| (s.fps, (s.height, s.stretch), (s.bitrate, s.format), s.wish(), s.disk, s.only_game, s.longest());
         let names = |s: &Settings| [s.folder.clone().into(), s.encoder.clone().into()] as [std::ffi::OsString; 2];
         part(self) != part(new) || names(self) != names(new)
     }
