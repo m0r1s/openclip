@@ -7,7 +7,7 @@ use crate::mf::{self, VIDEO};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::SystemTime;
 use windows::core::{implement, w, Error, Interface, Result, HRESULT, BSTR, PCWSTR};
@@ -987,10 +987,43 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
     }
 }
 
+/// Windows was asked for the speakers and does not answer. The audio service of Windows can hang for minutes,
+/// and then its player waits too and gives no picture.
+static DEAF: AtomicBool = AtomicBool::new(false);
+/// The number of `NoSound` while Windows takes it in place of the real list of sound devices.
+static MUTE: Mutex<Option<u32>> = Mutex::new(None);
+
+/// A list of sound devices that says no at once. With it, the player of Windows plays without sound.
+#[implement(IClassFactory)]
+struct NoSound;
+
+#[allow(non_snake_case)]
+impl IClassFactory_Impl for NoSound_Impl {
+    fn CreateInstance(&self, _: Option<&windows::core::IUnknown>, _: *const windows::core::GUID, _: *mut *mut core::ffi::c_void) -> Result<()> {
+        Err(E_FAIL.into())
+    }
+    fn LockServer(&self, _: BOOL) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The next player of this process gets no sound device, or the real ones again.
+unsafe fn mute(on: bool) {
+    let mut m = MUTE.lock().unwrap();
+    if !on {
+        if let Some(n) = m.take() {
+            let _ = CoRevokeClassObject(n);
+        }
+    } else if m.is_none() {
+        *m = CoRegisterClassObject(&windows::Win32::Media::Audio::MMDeviceEnumerator, &IClassFactory::from(NoSound), CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE).ok();
+    }
+}
+
 /// The player of Windows. It works from each thread.
 struct Engine {
     e: IMFMediaEngine,
     wic: IWICImagingFactory,
+    silent: bool,
 }
 
 unsafe impl Send for Engine {}
@@ -999,7 +1032,8 @@ unsafe impl Sync for Engine {}
 type Bitmap = Option<(IWICBitmap, u32, u32)>;
 
 impl Engine {
-    unsafe fn new(path: &Path, hwnd: isize, msg: u32, fx: Louder) -> Result<Engine> {
+    unsafe fn new(path: &Path, hwnd: isize, msg: u32, fx: Louder, silent: bool) -> Result<Engine> {
+        mute(silent);
         // With such a clip the player never gets ready, and its end waits for ever too.
         if mf::reader(path, None).is_ok_and(|rd| mf::blocks(&rd)) {
             return Err(no_video());
@@ -1010,7 +1044,7 @@ impl Engine {
         attr.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &n)?;
         attr.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
         let e = f.CreateInstance(0, &attr)?;
-        let me = Engine { e, wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+        let me = Engine { e, wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?, silent };
         // Tests make no sound.
         me.e.SetMuted(cfg!(test))?;
         let fx: IMFTransform = fx.into();
@@ -1078,16 +1112,22 @@ struct Wish {
     first: Option<Img>,
 }
 
-impl Start {
-    /// Make the player and wait for its first picture. Then the window gets both.
-    unsafe fn run(&self, path: &Path, hwnd: isize, msg: u32, fx: Louder) {
-        let quit = || self.wish.lock().unwrap().quit;
-        let mut first = None;
-        let made = if quit() { Err(no_video()) } else { Engine::new(path, hwnd, msg, fx) };
+/// One player on its way, in its own thread: Windows can hang in each step.
+#[derive(Default)]
+struct Try {
+    /// The player, and its first picture.
+    done: Mutex<Option<(Result<Engine>, Option<Img>)>>,
+    /// Nobody waits for it any more.
+    left: AtomicBool,
+}
+
+impl Try {
+    unsafe fn run(&self, path: &Path, hwnd: isize, msg: u32, fx: Louder, silent: bool) {
+        let made = Engine::new(path, hwnd, msg, fx, silent);
+        let (mut first, mut since) = (None, None);
         if let Ok(e) = &made {
-            let mut since = None;
             // A clip can have sound but no picture. Then it does not wait for ever.
-            while !quit() && !e.broken() && since.map_or(true, |t: std::time::Instant| t.elapsed().as_millis() < 1000) {
+            while !self.left.load(Ordering::Relaxed) && !e.broken() && since.map_or(true, |t: std::time::Instant| t.elapsed().as_millis() < 1000) {
                 if e.ready() {
                     since.get_or_insert_with(std::time::Instant::now);
                     if e.tick() && e.copy(&mut None, &mut first).is_ok() {
@@ -1097,6 +1137,58 @@ impl Start {
                 std::thread::sleep(std::time::Duration::from_millis(4));
             }
         }
+        let mut d = self.done.lock().unwrap();
+        if !self.left.load(Ordering::Relaxed) {
+            *d = Some((made, first));
+        } else if let Ok(e) = made {
+            let _ = e.e.Shutdown();
+        }
+    }
+}
+
+impl Start {
+    /// Make the player and wait for its first picture. Then the window gets both.
+    unsafe fn run(&self, hwnd: isize, msg: u32, begin: impl Fn(Arc<Try>, bool)) {
+        let quit = || self.wish.lock().unwrap().quit;
+        let mut silent = DEAF.load(Ordering::Relaxed);
+        let mut now = Arc::new(Try::default());
+        begin(now.clone(), silent);
+        let (born, mut asked) = (std::time::Instant::now(), None);
+        let late = |t: std::time::Instant| t.elapsed().as_millis() >= 1000;
+        let (made, first) = loop {
+            if quit() {
+                now.left.store(true, Ordering::Relaxed);
+            }
+            let done = now.done.lock().unwrap().take();
+            if let Some(d) = done {
+                break d;
+            }
+            // With `left` the thread ends the player itself. Then it is the only one that still knows `now`.
+            if now.left.load(Ordering::Relaxed) && Arc::strong_count(&now) == 1 {
+                break (Err(no_video()), None);
+            }
+            // Is it only slow, or does it wait for a sound device that never comes?
+            if !silent && asked.is_none() && late(born) {
+                asked = Some(std::time::Instant::now());
+                DEAF.store(true, Ordering::Relaxed);
+                crate::go(|| {
+                    crate::audio::knock();
+                    DEAF.store(false, Ordering::Relaxed);
+                });
+            }
+            if !silent && asked.map_or(false, late) && DEAF.load(Ordering::Relaxed) {
+                now.left.store(true, Ordering::Relaxed);
+                // It can be ready in this moment.
+                if now.done.lock().unwrap().is_some() {
+                    continue;
+                }
+                crate::log::note("Windows does not answer when a program wants to play sound. The clip plays without sound");
+                silent = true;
+                now = Arc::new(Try::default());
+                begin(now.clone(), true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        };
         let mut w = self.wish.lock().unwrap();
         match made {
             Ok(e) if w.quit => {
@@ -1158,7 +1250,13 @@ impl Player {
         crate::go(move || unsafe {
             // No CoUninitialize: the player still needs COM after the end of this thread.
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            me.run(&file, h, msg, Louder { gain: g, parts: p, tracks: t, ty: Default::default(), held: Default::default() });
+            me.run(h, msg, |one, silent| {
+                let (file, g, p, t) = (file.clone(), g.clone(), p.clone(), t.clone());
+                crate::go(move || {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    one.run(&file, h, msg, Louder { gain: g, parts: p, tracks: t, ty: Default::default(), held: Default::default() }, silent);
+                });
+            });
         });
         Player { start, bmp: None, frame: None, to: Cell::new(None), over: Cell::new(None), next: Cell::new(None), around: Cell::new(false), gain, parts, tracks, path: path.to_path_buf(), loading: Cell::new(false) }
     }
@@ -1174,6 +1272,10 @@ impl Player {
     }
     pub unsafe fn ready(&self) -> bool {
         self.engine().map_or(false, |e| e.ready())
+    }
+    /// Windows gives no sound device, so the clip plays without sound.
+    pub fn silent(&self) -> bool {
+        self.engine().map_or(false, |e| e.silent)
     }
     /// Windows cannot play this file.
     pub unsafe fn broken(&self) -> bool {
@@ -1474,6 +1576,72 @@ mod tests {
             }
             ((a * a + b * b).sqrt() * 2.0 / n as f32 * 100.0).round() / 100.0
         })
+    }
+
+    /// A list of sound devices that fails after this time, as while the audio service of Windows hangs.
+    #[implement(IClassFactory)]
+    struct Hangs(std::time::Duration);
+
+    #[allow(non_snake_case)]
+    impl IClassFactory_Impl for Hangs_Impl {
+        fn CreateInstance(&self, _: Option<&windows::core::IUnknown>, _: *const windows::core::GUID, _: *mut *mut core::ffi::c_void) -> Result<()> {
+            std::thread::sleep(self.0);
+            Err(E_FAIL.into())
+        }
+        fn LockServer(&self, _: BOOL) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Open OPENCLIP_TEST_FILE, play, jump and close it: with sound, while Windows hangs, and after that.
+    /// Run it alone: it changes the sound devices of its process.
+    #[test]
+    #[ignore]
+    fn plays_while_the_sound_hangs() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
+            let file = PathBuf::from(std::env::var("OPENCLIP_TEST_FILE").unwrap());
+            let ms = |t: std::time::Instant| t.elapsed().as_millis();
+            let show = |what: &str, silent: bool, most: u128| {
+                let t = std::time::Instant::now();
+                let until = |p: &mut Player, most: u128, done: &dyn Fn(&Player) -> bool| {
+                    let t = std::time::Instant::now();
+                    while !done(p) && ms(t) < most {
+                        p.update();
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    ms(t)
+                };
+                let mut p = Player::open(&file, HWND::default(), 0);
+                let first = until(&mut p, 9000, &|p| p.frame.is_some());
+                p.play(true);
+                let go = until(&mut p, 5000, &|p| p.pos() > 0.3);
+                p.seek(5.0);
+                let jump = until(&mut p, 5000, &|p| !p.seeking());
+                let (at, quiet, on) = (p.pos(), p.silent(), p.playing());
+                let e = std::time::Instant::now();
+                p.close();
+                let end = ms(e);
+                println!("{what}: picture after {first} ms, plays after {go}, jump {jump} to {at:.2}, silent {quiet}, end {end} ms, all {} ms", ms(t));
+                assert!(first < most && go < 2000 && jump < 2000 && (at - 5.0).abs() < 0.3 && on && quiet == silent && end < 1000);
+                // Closed means that the file can get another name.
+                let other = file.with_extension("other");
+                std::fs::rename(&file, &other).unwrap();
+                std::fs::rename(&other, &file).unwrap();
+            };
+            show("with sound", false, 2000);
+            let hang = IClassFactory::from(Hangs(std::time::Duration::from_secs(12)));
+            let n = CoRegisterClassObject(&windows::Win32::Media::Audio::MMDeviceEnumerator, &hang, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE).unwrap();
+            show("Windows hangs", true, 4000);
+            show("the next clip", true, 1000);
+            CoRevokeClassObject(n).unwrap();
+            let t = std::time::Instant::now();
+            while DEAF.load(Ordering::Relaxed) && ms(t) < 15000 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            show("Windows answers again", false, 2000);
+        }
     }
 
     /// Which sound track does Windows play? Prints the tones of each file in OPENCLIP_TEST_FILES.

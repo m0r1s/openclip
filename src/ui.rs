@@ -4341,6 +4341,9 @@ impl Ui {
             self.piece_nr += 1;
             self.pieces = vec![Part { id: self.piece_nr, a: 0.0, b: p.len() }];
             p.gain(self.gain);
+            if p.silent() {
+                self.note = Some(("Windows gives no sound now. The clip plays without sound".into(), Instant::now(), true));
+            }
             // An opened clip waits for the user. Only the next or previous one goes on when the last one played.
             if self.go_on {
                 p.play(true);

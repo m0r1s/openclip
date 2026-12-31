@@ -337,6 +337,11 @@ pub fn hears(desktop: Option<&str>, mic: Option<&str>) -> u32 {
     works(eRender, desktop) | works(eCapture, mic) << 1
 }
 
+/// Open the speakers and close them. While the audio service of Windows hangs, this does not come back.
+pub fn knock() {
+    let _ = open_device(eRender, "");
+}
+
 /// For the log: the name of the device with this id, or why there is none.
 fn note_device(flow: EDataFlow, id: std::result::Result<String, Failed>) {
     if !crate::log::is_on() {
