@@ -1161,7 +1161,7 @@ mod tests {
         shared.film.store(true, Ordering::Relaxed);
         *shared.film_game.lock().unwrap() = Some("Test Game".into());
         let sh = AudioShared::new(600, Arc::new(std::sync::atomic::AtomicU32::new(100)), &crate::audio::Wish { desktop: Some(String::new()), programs: vec![], mic: Some(String::new()) });
-        let info = StreamInfo::parse(&sets[0], &sets[1]);
+        let info = StreamInfo::parse(&sets[0], &sets[1]).ok();
         assert!(info.is_some());
         let s = Setup { folder: out.clone(), size: (size(0), size(1)), fps, sps: sets[0].clone(), pps: sets[1].clone(), vps: vec![], info, audio: Some(sh.clone()) };
         let frame = |f: &(Vec<u8>, bool, u64), plus: u64| Frame { data: f.0[..].into(), key: f.1, index: f.2 + plus };

@@ -108,8 +108,9 @@ fn escape(raw: &[u8], out: &mut Vec<u8>) {
 }
 
 /// The first part of a sequence parameter set, up to the size of the picture: the number of the set, the bits of
-/// `frame_num` and the number of blocks. None when repeat frames are not possible for this stream.
-fn head(r: &mut BitReader) -> Option<(u32, u32, u32)> {
+/// `frame_num` and the number of blocks. An error is the reason why repeat frames are not possible for this stream.
+/// None: the data ends too early.
+fn head(r: &mut BitReader) -> Option<Result<(u32, u32, u32), String>> {
     let profile = r.bits(8)?;
     r.bits(16)?;
     let sps_id = r.ue()?;
@@ -121,23 +122,25 @@ fn head(r: &mut BitReader) -> Option<(u32, u32, u32)> {
         r.ue()?;
         r.bit()?;
         if r.bit()? != 0 {
-            return None; // scaling lists
+            return Some(Err("scaling lists".into()));
         }
     }
     let frame_num_bits = r.ue()? + 4;
-    if r.ue()? != 2 {
-        return None; // picture order type
+    let order = r.ue()?;
+    if order != 2 {
+        return Some(Err(format!("picture order type {order}")));
     }
-    if r.ue()? != 1 {
-        return None; // more than one reference frame
+    let references = r.ue()?;
+    if references != 1 {
+        return Some(Err(format!("{references} reference frames")));
     }
     r.bit()?;
     let width = r.ue()? + 1;
     let height = r.ue()? + 1;
     if r.bit()? != 1 {
-        return None; // interlaced
+        return Some(Err("interlaced".into()));
     }
-    Some((sps_id, frame_num_bits, width * height))
+    Some(Ok((sps_id, frame_num_bits, width * height)))
 }
 
 /// The encoder on the processor does not write that the colours are BT.709. Then some players show them too green.
@@ -145,7 +148,7 @@ fn head(r: &mut BitReader) -> Option<(u32, u32, u32)> {
 fn with_colours(sps: &[u8]) -> Option<Vec<u8>> {
     let raw = unescape(sps);
     let mut r = BitReader { data: &raw, pos: 8 };
-    head(&mut r)?;
+    head(&mut r)?.ok()?;
     r.bit()?;
     if r.bit()? != 0 {
         // The part of the picture that is visible.
@@ -224,18 +227,17 @@ pub struct StreamInfo {
 }
 
 impl StreamInfo {
-    /// `sps` and `pps` are the parameter sets of the encoder. Returns None when
+    /// `sps` and `pps` are the parameter sets of the encoder. An error is the reason why
     /// repeat frames are not possible for this stream.
-    pub fn parse(sps: &[u8], pps: &[u8]) -> Option<StreamInfo> {
+    pub fn parse(sps: &[u8], pps: &[u8]) -> Result<StreamInfo, String> {
         let raw = unescape(sps);
         let mut r = BitReader { data: &raw, pos: 8 };
-        let (sps_id, frame_num_bits, macroblocks) = head(&mut r)?;
+        let (sps_id, frame_num_bits, macroblocks) = head(&mut r).unwrap_or_else(|| Err("the parameter set is not complete".into()))?;
         let raw_pps = unescape(pps);
         let mut p = BitReader { data: &raw_pps, pos: 8 };
-        let their_id = p.ue()?;
-        if p.ue()? != sps_id {
-            return None;
-        }
+        let (Some(their_id), true) = (p.ue(), p.ue() == Some(sps_id)) else {
+            return Err("the parameter sets do not match".into());
+        };
         let pps_id = their_id + 1;
 
         // Our parameter set: simple entropy coding (CAVLC), so a repeat frame needs no arithmetic coder.
@@ -257,7 +259,7 @@ impl StreamInfo {
         w.bits(0, 1); // redundant_pic_cnt_present_flag
         let mut nal = vec![0x68]; // reference, type 8
         escape(&w.finish(), &mut nal);
-        Some(StreamInfo { frame_num_bits, macroblocks, pps_id, pps: nal })
+        Ok(StreamInfo { frame_num_bits, macroblocks, pps_id, pps: nal })
     }
 
     fn max_frame_num(&self) -> u32 {
@@ -493,6 +495,38 @@ mod tests {
             assert_eq!(frame_with_colours(&frame), Some(want));
         }
         assert!(frame_with_colours(&[0, 0, 0, 1, 0x41, 7, 7]).is_none() && frame_with_colours(&[]).is_none());
+    }
+
+    #[test]
+    fn why_not() {
+        let sps = |lists: u32, order: u32, references: u32, whole: u32| {
+            let mut w = BitWriter::default();
+            w.bits(0x6764002a, 32);
+            for v in [0, 1, 0, 0] {
+                w.ue(v);
+            }
+            w.bits(lists, 2);
+            for v in [4, order, references] {
+                w.ue(v);
+            }
+            w.bits(0, 1);
+            w.ue(119);
+            w.ue(67);
+            w.bits(whole, 1);
+            let mut sps = vec![];
+            escape(&w.finish(), &mut sps);
+            sps
+        };
+        let pps = [0x68, 0xee, 0x3c, 0xb0];
+        let why = |sps: &[u8], pps: &[u8]| StreamInfo::parse(sps, pps).err().unwrap_or_default();
+        assert_eq!(why(&sps(0, 2, 1, 1), &pps), "");
+        assert_eq!(why(&sps(1, 2, 1, 1), &pps), "scaling lists");
+        assert_eq!(why(&sps(0, 0, 1, 1), &pps), "picture order type 0");
+        assert_eq!(why(&sps(0, 2, 4, 1), &pps), "4 reference frames");
+        assert_eq!(why(&sps(0, 2, 1, 0), &pps), "interlaced");
+        assert_eq!(why(&sps(0, 2, 1, 1)[..6], &pps), "the parameter set is not complete");
+        // This one belongs to the sequence parameter set 1.
+        assert_eq!(why(&sps(0, 2, 1, 1), &[0x68, 0b1010_1110]), "the parameter sets do not match");
     }
 
     #[test]

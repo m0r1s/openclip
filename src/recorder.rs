@@ -707,7 +707,8 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         if changed {
             new_images += 1;
             idle_passes = 0;
-            if cfg.only_game {
+            // Only repeat frames make a picture free, so only then an exact repeat is worth a search.
+            if cfg.only_game && fill.is_some() {
                 cap.small = if scratch.len() <= 128 { cap.small.saturating_add(1) } else { 0 };
             }
         } else {
@@ -715,15 +716,25 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         }
         if !fill_checked && codec::ready(&ring.sps, &ring.pps) {
             fill_checked = true;
-            if enc.can_force && !cfg.no_fill && enc.format == codec::Format::H264 {
-                fill = h264::StreamInfo::parse(&ring.sps, &ring.pps);
-            }
-            // With repeat frames, an image is only necessary when it is new. Then no copy is necessary.
-            cap.direct = fill.is_some() && !cfg.no_direct;
-            println!("repeat frames: {}", if fill.is_some() { "on" } else { "off" });
-            if fill.is_none() && !cfg.no_fill {
-                crate::log::note("This encoder cannot repeat frames, so a still screen needs more work");
-            }
+            let info = if cfg.no_fill {
+                Err("--no-fill".into())
+            } else if enc.format != codec::Format::H264 {
+                Err(format!("the format is {}", enc.format.name()))
+            } else if !enc.can_force {
+                Err("no keyframe on request".into())
+            } else {
+                h264::StreamInfo::parse(&ring.sps, &ring.pps)
+            };
+            // The encoder has a picture now. From here on an image is only necessary when it is new, so no copy is.
+            cap.direct = !cfg.no_direct;
+            let line = format!(
+                "Capture: {}. Repeat frames: {}",
+                if cap.direct { "direct" } else { "copy" },
+                info.as_ref().map_or_else(|why| format!("off ({why})"), |_| "on".into())
+            );
+            println!("{line}");
+            crate::log::note(line);
+            fill = info.ok();
         }
         // A keyframe is due every `gop` frames. On a still screen it is made one time, from the last picture.
         let key_due = encoded == 0 || begins || n.saturating_sub(key_at) >= gop as u64;
@@ -754,11 +765,14 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                     changed_since_key = true;
                 }
                 encoded += 1;
-                let (sample, tex) = enc.alloc_frame(&mut sink)?;
-                cap.convert(&tex)?;
-                drop(tex);
-                mark(2);
-                enc.encode(&sample, n, keyframe, &mut sink)?;
+                // Without a change there can be no image to convert. The encoder still has the last picture.
+                if changed || !enc.again(n, keyframe, &mut sink)? {
+                    let (sample, tex) = enc.alloc_frame(&mut sink)?;
+                    cap.convert(&tex)?;
+                    drop(tex);
+                    mark(2);
+                    enc.encode(&sample, n, keyframe, &mut sink)?;
+                }
                 mark(3);
             } else if key_due && changed_since_key && enc.keyframe_again(n, &mut sink)? {
                 key_at = n;

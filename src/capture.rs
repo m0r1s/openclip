@@ -1315,7 +1315,7 @@ impl Capture {
                                 Some(v)
                             }
                             Err(_) => {
-                                // This GPU cannot read the desktop image directly. Use a copy from now on.
+                                crate::log::note("The video processor cannot read the image of Windows, so from now on it gets a copy");
                                 self.direct = false;
                                 self.ensure_held()?;
                                 self.context.CopyResource(self.held.as_ref().unwrap(), &desk);

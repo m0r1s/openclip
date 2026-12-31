@@ -125,7 +125,7 @@ pub struct Encoder {
     need_input: u32,
     /// Frames that are in the encoder now.
     pending: u32,
-    /// The newest input frame. With it the encoder can make a keyframe of a still screen.
+    /// The newest input frame. With it the encoder can repeat the picture, also as a keyframe.
     last: Option<IMFSample>,
     frame_time: i64,
     pub name: String,
@@ -320,10 +320,7 @@ impl Encoder {
                     Err(e) => return Err(e),
                 }
             };
-            let buf: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
-            let mut raw = std::ptr::null_mut();
-            buf.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
-            let tex = ID3D11Texture2D::from_raw(raw);
+            let tex = texture(&sample)?;
             Ok((sample, tex))
         }
     }
@@ -358,6 +355,26 @@ impl Encoder {
     /// True when all frames came out of the encoder.
     pub fn idle(&self) -> bool {
         self.pending == 0
+    }
+
+    /// Encode the newest picture one more time, with the number `index`. The encoder can still have the sample of that
+    /// picture, so it gets a new one. Returns false when there is no picture yet.
+    pub fn again(&mut self, index: u64, keyframe: bool, sink: &mut dyn FnMut(&[u8], i64)) -> Result<bool> {
+        let Some(last) = self.last.clone() else { return Ok(false) };
+        let sample = if self.by_ram {
+            // Nobody writes into this buffer again, so both samples can use it.
+            unsafe {
+                let s = MFCreateSample()?;
+                s.AddBuffer(&last.GetBufferByIndex(0)?)?;
+                s
+            }
+        } else {
+            let (s, tex) = self.alloc_frame(sink)?;
+            unsafe { tex.GetDevice()?.GetImmediateContext()?.CopyResource(&tex, &texture(&last)?) };
+            s
+        };
+        self.give(&sample, index, keyframe, sink)?;
+        Ok(true)
     }
 
     /// Encode the newest picture one more time, as a keyframe with the number `index`.
@@ -429,6 +446,14 @@ impl Encoder {
     }
 }
 
+/// The GPU texture of a sample of the pool.
+unsafe fn texture(sample: &IMFSample) -> Result<ID3D11Texture2D> {
+    let buf: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
+    let mut raw = std::ptr::null_mut();
+    buf.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+    Ok(ID3D11Texture2D::from_raw(raw))
+}
+
 /// A copy of the picture in RAM. This waits until the graphics card has drawn it.
 unsafe fn in_ram(sample: &IMFSample) -> Result<IMFSample> {
     let from: IMF2DBuffer = sample.GetBufferByIndex(0)?.cast()?;
@@ -476,8 +501,8 @@ mod tests {
         (device, ctx)
     }
 
-    /// Each encoder of this PC with 3 s of moving pictures, 1 s of a still one, and a keyframe on request. No screen is read.
-    /// The frames go to `openclip-encoders` in the temporary folder, for a check with another program.
+    /// Each encoder of this PC with 3 s of moving pictures, 1 s of a still one, a keyframe on request, and 1 s without a pause
+    /// in which each picture comes three times. No screen is read. The frames go to `openclip-encoders` in the temporary folder, for a check with another program.
     #[test]
     #[ignore]
     fn all_choices() {
@@ -500,6 +525,15 @@ mod tests {
         // `OPENCLIP_TEST_FORMAT`: only this one.
         let only: Option<u32> = std::env::var("OPENCLIP_TEST_FORMAT").ok().map(|n| n.parse().unwrap());
         let mut runs: Vec<(Format, String, bool)> = vec![];
+        let plays = found.each_ref().map(|f| f.1);
+        // The first row of picture `n`.
+        let row = |n: u64| if n < 243 { (n.min(180) as usize * 6) % H } else { 150 + n as usize / 3 % 3 * 300 };
+        let picture = |n: u64| {
+            let mut pic = tall[row(n) * W..(row(n) + H) * W].to_vec();
+            pic.extend((0..W * H / 2).map(|i| 110 + (i / W / 30) as u8));
+            pic
+        };
+        let quick = [243, 246, 249].map(picture);
         for (i, (l, _)) in found.into_iter().enumerate().filter(|f| only.map_or(true, |n| n == f.0 as u32)) {
             let f = Format::of(i as u32);
             runs.extend([(f, String::new(), false), (f, "Not there".into(), false)]);
@@ -532,18 +566,23 @@ mod tests {
                 windows::Win32::System::Threading::GetProcessTimes(windows::Win32::System::Threading::GetCurrentProcess(), a, b, c, d).unwrap();
                 (t[2].dwLowDateTime + t[3].dwLowDateTime) as f64 / 1e4
             };
+            let draw = |enc: &mut Encoder, pic: &[u8], n: u64, sink: &mut dyn FnMut(&[u8], i64)| unsafe {
+                let (sample, tex) = enc.alloc_frame(sink).unwrap();
+                ctx.UpdateSubresource(&tex, 0, None, pic.as_ptr() as *const _, W as u32, 0);
+                enc.encode(&sample, n, n % 120 == 0, sink).unwrap();
+            };
+            // Nothing to give again.
+            assert!(!enc.again(0, true, &mut sink).unwrap());
             let (start, before) = (std::time::Instant::now(), cpu());
             let (mut sum, mut max, mut late) = (0.0, 0f64, 0);
             for n in 0..240u64 {
                 std::thread::sleep(std::time::Duration::from_micros(n * 16_667).saturating_sub(start.elapsed()));
-                let at = (n.min(180) as usize * 6) % H;
-                let mut pic = tall[at * W..(at + H) * W].to_vec();
-                pic.extend((0..W * H / 2).map(|i| 110 + (i / W / 30) as u8));
+                let pic = picture(n);
                 let t = std::time::Instant::now();
-                unsafe {
-                    let (sample, tex) = enc.alloc_frame(&mut sink).unwrap();
-                    ctx.UpdateSubresource(&tex, 0, None, pic.as_ptr() as *const _, W as u32, 0);
-                    enc.encode(&sample, n, n % 120 == 0, &mut sink).unwrap();
+                if n > 180 {
+                    assert!(enc.again(n, false, &mut sink).unwrap());
+                } else {
+                    draw(&mut enc, &pic, n, &mut sink);
                 }
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 (sum, max, late) = (sum + ms, max.max(ms), late + (ms > 16.6) as u32);
@@ -555,13 +594,22 @@ mod tests {
                 enc.poll(&mut sink).unwrap();
             }
             assert!(enc.idle() && enc.keyframe_again(240, &mut sink).unwrap());
+            let mut inside = 0;
+            for n in 241..301u64 {
+                inside = inside.max(enc.pending);
+                if n % 3 == 0 {
+                    draw(&mut enc, &quick[n as usize / 3 % 3], n, &mut sink);
+                } else {
+                    assert!(enc.again(n, n == 271, &mut sink).unwrap());
+                }
+            }
             while !enc.idle() && t.elapsed().as_secs() < 4 {
                 std::thread::sleep(std::time::Duration::from_millis(2));
                 enc.poll(&mut sink).unwrap();
             }
             println!(
-                "{format:?} '{want}' elsewhere {elsewhere}: {} {:?}, {} frames, keys {keys:?}, {:.1} Mbit/s, call mean {:.2} max {max:.1} ms, over a frame {late}, CPU {used:.0} % of a core with the test, repeat frames {}",
-                enc.name, enc.notes, times.len(), raw.len() as f64 * 8.0 / 4.0 / 1e6, sum / 240.0, crate::h264::StreamInfo::parse(&sps, &pps).is_some()
+                "{format:?} '{want}' elsewhere {elsewhere}: {} {:?}, {} frames, at most {inside} at the same time, keys {keys:?}, {:.1} Mbit/s, call mean {:.2} max {max:.1} ms, over a frame {late}, CPU {used:.0} % of a core with the test, repeat frames {}",
+                enc.name, enc.notes, times.len(), raw.len() as f64 * 8.0 / 5.0 / 1e6, sum / 240.0, crate::h264::StreamInfo::parse(&sps, &pps).is_ok()
             );
             let name = format!("{format:?}-{}-{elsewhere}", if want.is_empty() { "automatic" } else { &want });
             std::fs::write(folder.join(format!("{name}.raw")), &raw).unwrap();
@@ -570,10 +618,41 @@ mod tests {
             let _ = std::fs::remove_file(&file);
             let v = crate::mp4::VideoInfo { width: W as u32, height: H as u32, fps: 60, sps: &sps, pps: &pps, pps2: (!vps.is_empty()).then_some(&vps) };
             crate::mp4::write(&file, &v, &frames, &[]).unwrap();
-            assert!(times.iter().copied().eq(0..241), "{times:?}");
-            assert_eq!(keys, [0, 120, 240]);
+            assert!(times.iter().copied().eq(0..301), "{times:?}");
+            assert_eq!(keys, [0, 120, 240, 271]);
+            if plays[format as usize] {
+                let off = unsafe { differences(&file, &|n| &tall[row(n) * W..(row(n) + H) * W]) };
+                println!("  mean difference of the pictures: first {:.1}, moving {:.1}, still {:.1}, three times each {:.1}", off[0], most(&off[..181]), most(&off[181..243]), most(&off[243..]));
+                // Two different ones of the last pictures have a difference of more than 30.
+                assert!(off.len() == 301 && most(&off[181..]) < 12.0, "{off:?}");
+            }
         }
         ELSEWHERE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn most(v: &[f64]) -> f64 {
+        v.iter().copied().fold(0.0, f64::max)
+    }
+
+    /// Decode a file. For each picture: how far its brightness is from the right one, as the mean of its pixels.
+    unsafe fn differences<'a>(file: &std::path::Path, right: &dyn Fn(u64) -> &'a [u8]) -> Vec<f64> {
+        let rd = mf::pictures(file, None).unwrap();
+        rd.SetCurrentMediaType(mf::VIDEO, None, &mf::media_type(&MFMediaType_Video, &MFVideoFormat_NV12).unwrap()).unwrap();
+        let mut v = vec![];
+        loop {
+            let r = mf::read(&rd, mf::VIDEO).unwrap();
+            if let Some(s) = &r.sample {
+                let right = right(v.len() as u64);
+                mf::data(s, &mut |d| {
+                    let sum: u64 = d.iter().zip(right).step_by(7).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+                    v.push(sum as f64 / (right.len() / 7) as f64);
+                })
+                .unwrap();
+            }
+            if r.end() {
+                return v;
+            }
+        }
     }
 
     fn enc_time() -> i64 {
