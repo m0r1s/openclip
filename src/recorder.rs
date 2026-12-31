@@ -771,7 +771,10 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                     cap.convert(&tex)?;
                     drop(tex);
                     mark(2);
-                    enc.encode(&sample, n, keyframe, &mut sink)?;
+                    // When the shader fails, the game can be hidden only now. Then the last picture stays here too.
+                    if cap.hidden.is_none() || !enc.again(n, keyframe, &mut sink)? {
+                        enc.encode(&sample, n, keyframe, &mut sink)?;
+                    }
                 }
                 mark(3);
             } else if key_due && changed_since_key && enc.keyframe_again(n, &mut sink)? {

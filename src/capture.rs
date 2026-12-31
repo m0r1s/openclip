@@ -1165,6 +1165,12 @@ impl Capture {
                 crate::log::note(format!("The shader does not work on this graphics card, the video processor takes over: {}", r.unwrap_err()));
                 self.shader = None;
                 self.keep = false;
+                if self.view.as_ref().is_some_and(|v| !v.covers.is_empty()) {
+                    // Only the shader can paint the windows over the game black. So the game is hidden from now on, as in
+                    // `look`, and this picture comes from a new copy texture, which is black.
+                    self.release();
+                    (self.hidden, self.held) = (Some(Hidden::Covered(0)), None);
+                }
                 // The pointer needs another format there.
                 let had = self.cur_tex.take().is_some();
                 self.make_processor()?;
@@ -1300,29 +1306,22 @@ impl Capture {
                 let mut ov = None;
                 self.vdev.CreateVideoProcessorOutputView(target, self.vp_enum.as_ref().unwrap(), &od, Some(&mut ov)).map(|_| ov.unwrap())
             })?;
-            // The input: the desktop image of Windows (direct mode) or our copy.
+            // The input: the image of Windows (direct mode) or our copy. In copy mode, `grab` copies the image of the
+            // screen, but not the one of the mirror.
             let mut input = None;
-            if self.mirrored || self.direct && self.frame_held {
-                if let Some(desk) = self.desk.clone() {
-                    let key = desk.as_raw() as usize;
-                    input = match self.in_views.iter().find(|v| v.0 == key) {
-                        Some(v) => Some(v.1.clone()),
-                        None => match self.input_view(&desk) {
-                            Ok(v) => {
-                                if self.in_views.len() < 8 {
-                                    self.in_views.push((key, v.clone()));
-                                }
-                                Some(v)
-                            }
-                            Err(_) => {
-                                crate::log::note("The video processor cannot read the image of Windows, so from now on it gets a copy");
-                                self.direct = false;
-                                self.ensure_held()?;
-                                self.context.CopyResource(self.held.as_ref().unwrap(), &desk);
-                                None
-                            }
-                        },
-                    };
+            if let Some(desk) = self.desk.clone().filter(|_| self.mirrored || self.direct && self.frame_held) {
+                if self.direct {
+                    let mut views = std::mem::take(&mut self.in_views);
+                    input = cached(&mut views, 8, &desk, || self.input_view(&desk)).ok();
+                    self.in_views = views;
+                    if input.is_none() {
+                        crate::log::note("The video processor cannot read the image of Windows, so from now on it gets a copy");
+                        self.direct = false;
+                    }
+                }
+                if input.is_none() {
+                    self.ensure_held()?;
+                    self.context.CopyResource(self.held.as_ref().unwrap(), &desk);
                 }
             }
             let input = match input {
@@ -1646,6 +1645,53 @@ mod tests {
                 for i in 0..half {
                     let diff = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64;
                     println!("  shader to video processor, mean: brightness {:.3}, colour {:.3}", diff(&made[i].2 .0, &made[half + i].2 .0), diff(&made[i].2 .1, &made[half + i].2 .1));
+                }
+            }
+        }
+    }
+
+    /// The graphics card refuses to read the image of Windows. Here that image is a texture that no view can read.
+    /// First the shader fails while a window is over the game, then the video processor with the mirror.
+    #[test]
+    #[ignore]
+    fn images_that_nobody_can_read() {
+        unsafe {
+            for direct in [true, false] {
+                let mut c = Capture::new(60, 0, true, "").unwrap();
+                let (w, h) = (c.src_w, c.src_h);
+                let of = |c: &Capture, format, usage, bind: D3D11_BIND_FLAG, grey: u8| {
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: usage, BindFlags: bind.0 as u32, CPUAccessFlags: if usage == D3D11_USAGE_STAGING { D3D11_CPU_ACCESS_READ.0 as u32 } else { 0 }, ..Default::default()
+                    };
+                    let px = vec![grey; (w * h * 4) as usize];
+                    let data = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as *const _, SysMemPitch: w * 4, SysMemSlicePitch: 0 };
+                    let mut t = None;
+                    c.device.CreateTexture2D(&desc, (usage == D3D11_USAGE_STAGING).then_some(&data as *const _), Some(&mut t)).unwrap();
+                    t.unwrap()
+                };
+                let target = of(&c, DXGI_FORMAT_NV12, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0);
+                let image = |c: &Capture, grey| of(c, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_STAGING, D3D11_BIND_FLAG(0), grey);
+                c.only(0);
+                c.hidden = None;
+                c.view = Some(View { crop: [0, 0, w as i32, h as i32], covers: vec![[100, 100, 300, 200]] });
+                // In copy mode it is our copy that cannot be read.
+                let white = image(&c, 255);
+                (c.direct, c.frame_held) = (direct, direct);
+                if direct { c.desk = Some(white) } else { c.held = Some(white) }
+                c.convert(&target).unwrap();
+                assert!(c.shader.is_none() && matches!(c.hidden, Some(Hidden::Covered(_))) && !c.frame_held);
+                let (luma, _) = read_nv12(&c, &target);
+                assert!(luma.iter().all(|l| *l == 16), "the window over the game is in the picture");
+
+                (c.hidden, c.view, c.mirrored, c.cur_visible) = (None, None, true, false);
+                for grey in [100, 200] {
+                    c.desk = Some(image(&c, grey));
+                    c.convert(&target).unwrap();
+                    assert!(!c.direct);
+                    let (luma, _) = read_nv12(&c, &target);
+                    let want = 16.0 + grey as f64 * 219.0 / 255.0;
+                    assert!(luma.iter().all(|l| (*l as f64 - want).abs() < 2.0), "{} is not {want}", luma[0]);
                 }
             }
         }
