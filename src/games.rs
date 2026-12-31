@@ -108,7 +108,8 @@ impl Watch {
                 self.exe = exe_of(pid).unwrap_or_default();
                 (self.since, self.tries, self.looks) = (Some(Instant::now()), 0, 0);
                 // Back to the game: it stays a game, also in a small window.
-                self.verdict = self.playing.as_ref().filter(|p| p.exe == self.exe).map_or(Verdict::Unknown, |p| Verdict::Game(p.name.clone()));
+                // All programs in Java have the same file.
+                self.verdict = self.playing.as_ref().filter(|p| p.exe == self.exe && !is_java(&self.exe)).map_or(Verdict::Unknown, |p| Verdict::Game(p.name.clone()));
             }
         }
         if self.verdict == Verdict::Unknown {
@@ -165,7 +166,7 @@ pub fn runs(pid: u32) -> bool {
     unsafe { exe_of(pid) }.map_or(false, |e| e.to_lowercase().contains("openclip"))
 }
 
-unsafe fn exe_of(pid: u32) -> Option<String> {
+pub unsafe fn exe_of(pid: u32) -> Option<String> {
     let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
     let mut b = [0u16; 1024];
     let mut n = b.len() as u32;
@@ -219,8 +220,9 @@ pub unsafe fn judge(exe: &str, title: &str, covers: bool, own: &[(String, String
     if is_java(exe) {
         return if title.starts_with("Minecraft") { Game("Minecraft".into()) } else { Unknown };
     }
-    let low = exe.to_lowercase();
-    if let Some(i) = low.find("\\steamapps\\common\\") {
+    // For a place in the path only these letters change: the small form of others can be longer, for example of "İ".
+    let (low, plain) = (exe.to_lowercase(), exe.to_ascii_lowercase());
+    if let Some(i) = plain.find("\\steamapps\\common\\") {
         let Some((dir, _)) = exe[i + 18..].split_once('\\') else { return Unknown };
         let app = steam_app(&exe[..i + 10], dir);
         let kind = app.as_ref().and_then(|a| steam_kind(&steam_folder()?.join("appcache"), a.0));
@@ -235,7 +237,7 @@ pub unsafe fn judge(exe: &str, title: &str, covers: bool, own: &[(String, String
         return Game(clean(&n));
     }
     for store in ["\\riot games\\", "\\xboxgames\\", "\\gog games\\", "\\ubisoft game launcher\\games\\", "\\ea games\\", "\\origin games\\"] {
-        if let Some(i) = low.find(store) {
+        if let Some(i) = plain.find(store) {
             // A program without its own folder is a part of the store.
             return exe[i + store.len()..].split_once('\\').map_or(Never, |(dir, _)| if dir == "Riot Client" { Never } else { Game(clean(dir)) });
         }
@@ -261,7 +263,7 @@ pub unsafe fn name_of(exe: &str, list: &Path) -> String {
 }
 
 /// The same file. Some programs get a new folder with each update: one folder with a number may be different.
-fn same_program(a: &str, b: &str) -> bool {
+pub fn same_program(a: &str, b: &str) -> bool {
     if a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase() {
         return true;
     }
@@ -492,7 +494,7 @@ unsafe fn known_to_windows(exe: &str) -> bool {
 
 /// Unreal games are in `<game>\<project>\Binaries\Win64`.
 fn folder_name(exe: &str) -> Option<String> {
-    let i = exe.to_lowercase().find("\\binaries\\win")?;
+    let i = exe.to_ascii_lowercase().find("\\binaries\\win")?;
     let mut parts = exe[..i].rsplit('\\');
     let project = parts.next()?;
     Some(parts.next().filter(|p| !p.ends_with(':') && !p.eq_ignore_ascii_case("games")).unwrap_or(project).to_string())
@@ -594,6 +596,16 @@ pub fn bare(stem: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The small form of "İ" is one byte longer. That moved all places after it.
+    #[test]
+    fn a_letter_that_grows() {
+        let none = Path::new("C:\\no such list.txt");
+        for (path, want) in [("D:\\OYUN KÜTÜPHANESİ\\steamapps\\common\\Rust\\rust.exe", "Rust"), ("D:\\İİ\\steamapps\\common\\原神\\game.exe", "原神"), ("D:\\İ\\Riot Games\\VALORANT\\v.exe", "VALORANT")] {
+            assert_eq!(unsafe { judge(path, "", true, &[], none) }, Verdict::Game(want.into()));
+        }
+        assert_eq!(folder_name("D:\\İİ\\Fun\\Pro\\Binaries\\Win64\\x.exe").as_deref(), Some("Fun"));
+    }
 
     #[test]
     fn names() {
