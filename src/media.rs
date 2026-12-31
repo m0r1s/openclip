@@ -54,7 +54,7 @@ pub fn scan(folder: &Path) -> Vec<Clip> {
                 continue;
             }
             let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if matches!(ext.as_str(), "mp4" | "mkv" | "mov") {
+            if matches!(ext.as_str(), "mp4" | "mkv" | "mov") && owner(&path).is_none() {
                 out.push(Clip { path, time: m.modified().unwrap_or(SystemTime::UNIX_EPOCH), bytes: m.len(), len: None, game: None });
             }
         }
@@ -317,11 +317,21 @@ pub unsafe fn trim(path: &Path, parts: &[(f64, f64)], how: &Sound, over: bool) -
         out = free_name(path, &format!("{base} cut"), "mp4");
     }
     // Not a clip name: the library does not show it.
+    clean(path.parent());
     let tmp = path.with_file_name(own_name("openclip-part"));
     let r = make_cut(path, &tmp, parts, how).and_then(|joints| {
         // Never give the user a clip without a picture, and never replace a good clip by it.
         if !same_pictures(path, &tmp, &joints) {
             return Err(no_video());
+        }
+        // A damaged clip can end early for this program, and the rest of it can still be good for others.
+        if over {
+            let end = seconds(path)?;
+            let want: f64 = parts.iter().map(|p| p.1.min(end) - p.0).sum();
+            if seconds(&tmp)? < want - 3.0 {
+                crate::log::note("The new clip is too short, so the old one stays");
+                return Err(no_video());
+            }
         }
         let time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         // The old clip gets another name first. Only when the new one is in its place, the old one goes away.
@@ -376,6 +386,22 @@ pub fn own_name(ext: &str) -> String {
     format!("openclip-{}-{}.{ext}", std::process::id(), NR.fetch_add(1, Ordering::Relaxed))
 }
 
+/// The process that made a file with a name from `own_name`.
+fn owner(p: &Path) -> Option<u32> {
+    let (pid, rest) = p.file_name()?.to_str()?.strip_prefix("openclip-")?.split_once('-')?;
+    rest.split_once('.')?.0.parse::<u32>().ok()?;
+    pid.parse().ok()
+}
+
+/// Remove what a cut left behind when its process ended too early.
+fn clean(dir: Option<&Path>) {
+    for f in dir.and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten().map(|f| f.path()) {
+        if owner(&f).is_some_and(|pid| pid != std::process::id() && !crate::games::runs(pid)) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
 /// Returns where each part is in the new file.
 pub unsafe fn make_cut(path: &Path, out: &Path, parts: &[(f64, f64)], how: &Sound) -> Result<Vec<Joint>> {
     let own = |p: &Path, parts: &[(f64, f64)]| {
@@ -404,8 +430,11 @@ pub unsafe fn make_cut(path: &Path, out: &Path, parts: &[(f64, f64)], how: &Soun
         crate::log::note("The new pictures at the start of a cut are not right, so the old ones stay in the file");
         run(&|_, _, _| Err(no_video().into()))
     };
-    if let Ok(t) = own(path, parts) {
-        return Ok(t);
+    match own(path, parts) {
+        // The file from Windows has no names of the tracks. A sound that the user turned off would be there again.
+        Err(e) if how.parts != Sound::SAME.parts => return Err(e.into()),
+        Err(_) => {}
+        Ok(t) => return Ok(t),
     }
     // Not a normal mp4 or mkv file: Windows writes the mp4 file. It starts at the keyframe before `a`.
     let step = out.with_file_name(own_name("mp4"));
@@ -1559,6 +1588,24 @@ pub unsafe fn show_in_folder(path: &Path) {
 mod tests {
     use super::*;
 
+    /// Files that a cut leaves behind when its process ends. Others stay, also when their names are similar.
+    #[test]
+    fn files_of_a_dead_cut() {
+        let dir = std::env::temp_dir().join(format!("openclip-dead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // No process has an odd number.
+        let me = std::process::id();
+        let names = ["openclip-7-0.openclip-part", "openclip-7-1.openclip-start.mp4", "openclip-7-2.mp4", "openclip-7.mp4", "openclip-7-x.mp4", "openclip-7-2 cut.mp4", "Game.mp4", &format!("openclip-{me}-3.mp4")];
+        names.iter().for_each(|n| std::fs::write(dir.join(n), "x").unwrap());
+        let seen = |v: Vec<Clip>| { let mut v: Vec<String> = v.iter().map(|c| c.path.file_name().unwrap().to_string_lossy().into_owned()).collect(); v.sort(); v };
+        let clips = ["Game.mp4", "openclip-7-2 cut.mp4", "openclip-7-x.mp4", "openclip-7.mp4"];
+        assert_eq!(seen(scan(&dir)), clips);
+        clean(Some(&dir));
+        assert_eq!(seen(scan(&dir)), clips);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Blocks of sound that went through `Louder`.
     pub static LOUD: AtomicU32 = AtomicU32::new(0);
     /// Time, sound before the change, sound after it.
@@ -1874,6 +1921,31 @@ mod tests {
             assert!((seconds(&clip).unwrap() - 2.0).abs() < 0.05);
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
             assert_eq!(crate::games::label(&clip).as_deref(), Some("PEAK"));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// An mkv file (OPENCLIP_TEST_FILE) with a hole in the middle: this program reads only the first half. The user keeps
+    /// the old clip, and gets the first half only as a new one.
+    #[test]
+    #[ignore]
+    fn a_damaged_clip_stays() {
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
+            let dir = std::env::temp_dir().join(format!("openclip hole {}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let clip = dir.join("clip.mkv");
+            let mut d = std::fs::read(std::env::var("OPENCLIP_TEST_FILE").unwrap()).unwrap();
+            let mid = d.len() / 2;
+            d[mid..mid + 60_000].fill(0);
+            std::fs::write(&clip, &d).unwrap();
+            println!("{:.1} s for Windows", seconds(&clip).unwrap());
+            assert!(trim(&clip, &[(1.0, 1e9)], &Sound::SAME, true).is_err());
+            assert!(std::fs::read(&clip).unwrap() == d && std::fs::read_dir(&dir).unwrap().count() == 1);
+            println!("new clip: {:?}", trim(&clip, &[(1.0, 1e9)], &Sound::SAME, false).map(|p| seconds(&p)));
+            // A part before the hole is complete.
+            assert!((seconds(&trim(&clip, &[(1.0, 3.0)], &Sound::SAME, true).unwrap()).unwrap() - 2.0).abs() < 0.05);
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }

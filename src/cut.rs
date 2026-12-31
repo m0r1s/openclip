@@ -427,6 +427,10 @@ fn track(t: &[u8], movie: u32, size: u64, list: &mut Vec<Track>) -> Option<()> {
     if count == 0 {
         return Some(());
     }
+    // Sound that is not compressed has 48,000 entries in each second. A long file would need many GB of RAM.
+    if count > 20_000_000 {
+        return None;
+    }
     // A damaged file can tell any number here. Each sample has at least one byte in the file.
     if same as u64 * count as u64 > size {
         return None;
@@ -624,6 +628,11 @@ impl Track {
         (self.samples, self.own, self.sets) = (out, own, old_sets);
         self.zero -= start;
         Ok(true)
+    }
+
+    /// No clip has so many pictures in a second that they are this short.
+    fn hidden(&self, s: &Sample) -> bool {
+        (s.len as f64 / self.scale as f64) < 0.0005
     }
 
     /// Frames before second `a` and from second `b` get a length of one tick, and all others keep their place.
@@ -1091,11 +1100,16 @@ pub fn is_ours(src: &Path) -> bool {
     any_picture(src, &|t| t.hdlr.windows(9).any(|w| w == b"OpenClip\0"))
 }
 
-/// Are there pictures in the file that no player shows? See the top of this file. `start`: only those before the first
-/// one that the player shows. After the end there can be up to three.
-pub fn hides(src: &Path, start: bool) -> bool {
-    let most = if start { 1 } else { usize::MAX };
-    any_picture(src, &|t| t.samples.iter().take(most).any(|s| (s.len as f64 / t.scale as f64) < 0.0005))
+/// Are there pictures in the file that no player shows? See the top of this file. `early`: only those before the start
+/// of a part, they begin with a keyframe. After the end of a part there can be up to three.
+pub fn hides(src: &Path, early: bool) -> bool {
+    any_picture(src, &|t| t.samples.iter().any(|s| (s.key || !early) && t.hidden(s)))
+}
+
+/// The times of these pictures.
+pub fn hidden(src: &Path) -> Vec<f64> {
+    let tracks = open(src).map_or(vec![], |x| x.2);
+    tracks.iter().filter(|t| t.video).flat_map(|t| t.samples.iter().filter(|s| t.hidden(s)).map(|s| t.time(s))).collect()
 }
 
 /// Is the picture H.264?
@@ -1279,6 +1293,25 @@ pub mod tests {
     use super::*;
     use crate::audio::{Coder, AAC_BITRATE};
     use crate::mp4::{self, AudioInfo, Frame, VideoInfo};
+
+    /// A part from the middle goes out, and the start of the next part cannot be clean. The user must hear about it.
+    #[test]
+    fn hidden_pictures_in_the_middle() {
+        let dir = std::env::temp_dir().join(format!("openclip-middle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let av1: Vec<u8> = vec![0x0a, 0x0f, 0, 0, 0, 0x4e, 0xab, 0xbf, 0xc3, 0x7e, 0, 0x10, 0xcc, 0x81, 1, 1, 0, 0x82];
+        for (name, sps, pps) in [("av1", &av1[..], &[][..]), ("h264", &[0x67u8, 0x64, 0, 42, 1][..], &[0x68u8, 1, 2, 3][..])] {
+            let (src, out) = (dir.join(format!("{name}.mp4")), dir.join(format!("{name} cut.mp4")));
+            let frames: Vec<Frame> = (0..600u64).map(|i| Frame { data: [&[0, 0, 0, 12, 0x65][..], &[0xee; 3], &i.to_be_bytes()].concat().into(), key: i % 120 == 0, index: i }).collect();
+            mp4::write(&src, &VideoInfo { width: 64, height: 64, fps: 60, sps, pps, pps2: None }, &frames, &[]).unwrap();
+            // A keyframe is at each 2 s. So only the parts from 2 s and from 4 s start clean.
+            for (parts, early) in [(&[(0.0, 1.0), (3.5, 5.0)][..], true), (&[(3.5, 5.0)], true), (&[(0.0, 1.0), (4.0, 5.0)], false), (&[(2.0, 3.0), (4.0, 1e9)], false)] {
+                cut(&src, &out, parts, &Sound::SAME, &|_| 0.0, &|_, _, _| Ok(vec![]), &|_, _, _| Err(damaged())).unwrap();
+                assert_eq!(hides(&out, true), early, "{name} {parts:?}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn size(t: &Track) -> (u32, u32) {
         (uint(&t.place[36..38]) as u32, uint(&t.place[40..42]) as u32)

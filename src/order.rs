@@ -26,13 +26,16 @@ pub fn places(n: usize, less: &dyn Fn(usize, usize) -> bool) -> Vec<usize> {
 
 /// Bring the things to their new places.
 pub fn apply<T>(v: &mut [T], places: &[usize]) {
+    let mut places = places.to_vec();
     for i in 0..places.len() {
-        let mut from = places[i];
-        // This one was moved to make room.
-        while from < i {
-            from = places[from];
+        // Each one that moves makes the place free for the next one, until the circle is closed.
+        let mut at = i;
+        while places[at] != i {
+            let from = std::mem::replace(&mut places[at], at);
+            v.swap(at, from);
+            at = from;
         }
-        v.swap(i, from);
+        places[at] = at;
     }
 }
 
@@ -43,6 +46,17 @@ pub fn sort<T>(v: &mut [T], less: impl Fn(&T, &T) -> bool) {
 
 #[cfg(test)]
 mod tests {
+    /// The pictures of a long recording. With one long circle of places this took minutes.
+    #[test]
+    fn many_things() {
+        let n = 1_000_000;
+        let places: Vec<usize> = (1..n).chain([0]).collect();
+        let mut v: Vec<usize> = (0..n).collect();
+        let t = std::time::Instant::now();
+        super::apply(&mut v, &places);
+        assert!(v == places && t.elapsed().as_secs() < 5);
+    }
+
     #[test]
     fn same_as_the_library() {
         let mut x = 7u64;

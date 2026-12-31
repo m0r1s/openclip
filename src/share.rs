@@ -176,6 +176,8 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
     wr.SetInputMediaType(i, &inp, &how).or_else(|_| wr.SetInputMediaType(i, &inp, None))?;
     wr.BeginWriting()?;
 
+    // A cut can leave pictures in a clip that nobody sees. The scaler can take one of them, at a time near its own.
+    let hidden = if each { vec![] } else { cut::hidden(src) };
     mf::seek(&rd, (a * 1e7) as i64)?;
     let one = 10_000_000 / p.fps as i64;
     let mut last = -1i64;
@@ -201,7 +203,7 @@ unsafe fn video(src: &Path, out: &Path, a: f64, b: f64, p: &Plan, gpu: Option<&I
         let Some(s) = r.sample else { continue };
         // The place in the new frame rate. More pictures than places: the others are left out.
         let n = if each { last + 1 } else { ((t - a) * p.fps as f64 + 0.01).floor() as i64 };
-        if t < a - 0.002 || n <= last {
+        if t < a - 0.002 || n <= last || hidden.iter().any(|h| (t - h).abs() < 0.02) {
             continue;
         }
         let first = (last < 0).then(|| s.clone());
