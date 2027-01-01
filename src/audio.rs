@@ -1319,7 +1319,7 @@ impl Coder {
         let Some(own) = own else { return Ok(()) };
         // Right after another sound stops, it still affects which windows the mix gets. So wait for `HISTORY` blocks.
         // A part that was silent from the start is ahead of the mix until its encoder runs, so `quiet` must be over.
-        self.shares = self.same_run as usize >= crate::aac::HISTORY && !self.quiet() && made.is_some_and(|m| crate::aac::ends(m) == crate::aac::ends(&own));
+        self.shares = self.same_run as usize >= crate::aac::HISTORY && !self.quiet() && made.is_some_and(|m| crate::aac::same_end(m, &own));
         out(own);
         Ok(())
     }

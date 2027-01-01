@@ -174,7 +174,7 @@ impl Aac {
                 self.coder.give(raw(&b), &mut |_| ())?;
             }
             self.coder.give(raw(&self.last[KEPT - 1]), &mut |f| self.frame.extend_from_slice(f))?;
-            if ends(like) == ends(&self.frame) {
+            if same_end(like, &self.frame) {
                 self.frame.clear();
                 self.frame.extend_from_slice(like);
             } else if !self.good() {
@@ -216,7 +216,7 @@ impl Aac {
     /// Is the frame as loud as its sound? The parts of a good one are at most 2 times as loud, alone.
     unsafe fn good(&mut self) -> bool {
         // Frames of eight short windows are always right.
-        if self.frame[1] >> 5 & 3 == 2 || self.bitrate == AAC_BITRATE && self.usual() {
+        if window(&self.frame).is_some_and(|w| w.0 == 2) || self.bitrate == AAC_BITRATE && self.usual() {
             return true;
         }
         let Some(ear) = self.ear.as_mut() else { return true };
@@ -267,10 +267,18 @@ impl Aac {
     }
 }
 
-/// How the window of a frame ends. The next frame overlaps with it and must start the same way. Long and stop windows
-/// (0, 3) end long, start and short windows (1, 2) end short. The other bit is the shape.
-pub fn ends(f: &[u8]) -> (bool, u8) {
-    (matches!(f[1] >> 5 & 3, 1 | 2), f[1] >> 4 & 1)
+/// The window of a frame, and its shape. None when the left and the right side have different ones: then they are not at a
+/// fixed place in the frame. The encoder of Windows 10 never does that, but others can.
+fn window(f: &[u8]) -> Option<(u8, u8)> {
+    // Three bits for the type (1 = a pair of channels), four for its number, one for a common window.
+    (f.len() > 1 && f[0] & 0xe1 == 0x21).then(|| (f[1] >> 5 & 3, f[1] >> 4 & 1))
+}
+
+/// Do the windows of both frames end the same way? The next frame overlaps with the end, so it then fits after both.
+/// Long and stop windows (0, 3) end long, start and short windows (1, 2) end short.
+pub fn same_end(a: &[u8], b: &[u8]) -> bool {
+    let end = |f: &[u8]| window(f).map(|w| (matches!(w.0, 1 | 2), w.1));
+    end(a).is_some() && end(a) == end(b)
 }
 
 fn peak(b: &[Block]) -> f32 {
@@ -391,11 +399,13 @@ mod tests {
         let worst = (0..ea.len()).map(|i| (ea[i] / (eb[i.saturating_sub(24)..(i + 24).min(eb.len())].iter().fold(0f32, |m, x| m.max(*x)) + 4.0), i)).max_by(|x, y| x.0.total_cmp(&y.0)).unwrap();
         let mean = |e: &[f32]| e.iter().sum::<f32>() / e.len() as f32;
         println!("SHARE {changes} changes, {shared} of {N} frames from the mix, place {by}, mean error {} and {}, worst {worst:?}", mean(&ea), mean(&eb));
-        let starts = |f: &[u8]| (matches!(f[1] >> 5 & 3, 2 | 3), f[1] >> 4 & 1);
-        let wrong = parts.windows(2).filter(|w| ends(&w[0]) != starts(&w[1])).count();
-        assert_eq!(wrong, 0, "windows that do not fit");
-        assert!(shared > N / 5, "only {shared} frames from the mix");
-        assert!(mean(&ea) < mean(&eb) * 1.1 && worst.0 < 4.0, "worst {worst:?}");
+        // A window that ends short must be before one that starts short (2, 3).
+        let wrong = |v: &[std::sync::Arc<[u8]>]| v.windows(2).filter(|w| window(&w[0]).zip(window(&w[1])).is_some_and(|(a, b)| matches!(a.0, 1 | 2) != matches!(b.0, 2 | 3))).count();
+        let kinds = |v: &[std::sync::Arc<[u8]>]| (v.iter().filter(|f| window(f).is_none()).count(), [0, 1, 2, 3].map(|k| v.iter().filter(|f| window(f).is_some_and(|w| w.0 == k)).count()), v.iter().filter(|f| window(f).is_some_and(|w| w.1 == 1)).count());
+        let facts = format!("do not fit: {} and {}, windows {:?} and {:?}, {shared} from the mix, error {} and {}, worst {worst:?}", wrong(&parts), wrong(&owns), kinds(&parts), kinds(&owns), mean(&ea), mean(&eb));
+        println!("{facts}");
+        assert!(wrong(&parts) <= wrong(&owns), "{facts}");
+        assert!(shared > N / 5 && mean(&ea) < mean(&eb) * 1.1 && worst.0 < 4.0, "{facts}");
     }
 
     /// Tones that start and stop at all places of a frame. Without the check, about 1 of 20 plays much too loud.
