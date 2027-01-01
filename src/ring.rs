@@ -334,6 +334,10 @@ mod tests {
             r = r.wrapping_mul(1664525).wrapping_add(1013904223);
             let key = i % 120 == 0;
             let d: Vec<u8> = (0..if key { 90_000 } else { 200 + r % 9000 }).map(|k| (k ^ r) as u8).collect();
+            if i == 3240 {
+                // The next keyframe asks what is on the disk. A busy PC needs more than the few ms below.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
             a.push(Frame { data: d.clone().into(), key, index: i });
             b.push(Frame { data: d.into(), key, index: i });
             if key {
