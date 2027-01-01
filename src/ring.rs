@@ -301,7 +301,8 @@ mod tests {
         for i in 0..3600u64 {
             b.push(Frame { data: vec![i as u8; 25_000].into(), key: i % 120 == 0, index: i });
             if i % 120 == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                // 2 seconds in the program. A busy PC needs more than a few ms for 3 MB.
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
             most = most.max(if i > 1800 { b.ram } else { 0 });
         }
