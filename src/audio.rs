@@ -1087,7 +1087,7 @@ impl Desk {
             if loud {
                 fill(&mut mix[part.clone()], &speakers[part.clone()]);
             }
-            for (t, m) in minus {
+            for &(t, m) in &minus {
                 if !self.raw.1[t] || self.lanes[m].sound_end <= at - Lane::KEEP {
                     continue;
                 }
@@ -1099,6 +1099,13 @@ impl Desk {
                 }
                 // What stays of silence is noise of 1 or 2.
                 on[t] = out[t].iter().any(|x| x.unsigned_abs() > 2);
+                // The mix has the sound of `m` where `t` has it. Put it there in its own track too.
+                if by != 0 && !minus.iter().any(|x| x.0 == m || x.1 == t) {
+                    for (p, o) in (from..to).zip(out[m][part.clone()].chunks_exact_mut(2)) {
+                        o.copy_from_slice(&self.lanes[m].sample(p - by));
+                    }
+                    on[m] = out[m].iter().any(|x| *x != 0);
+                }
             }
         }
         self.mix = (loud || self.raw.1[..self.count].contains(&true)).then_some(mix);
@@ -1253,11 +1260,15 @@ pub struct Coder {
     aac: Aac,
     silent: Arc<[u8]>,
     silent_run: u32,
+    /// For a part: how many blocks in a row were the same as in the mix.
+    same_run: u32,
+    /// The part uses the frames of the mix.
+    shares: bool,
 }
 
 impl Coder {
     pub fn new() -> Result<Self> {
-        Ok(Coder { aac: Aac::new(AAC_BITRATE)?, silent: Arc::from(&SILENT_FRAME[..]), silent_run: 0 })
+        Ok(Coder { aac: Aac::new(AAC_BITRATE)?, silent: Arc::from(&SILENT_FRAME[..]), silent_run: 0, same_run: 0, shares: false })
     }
     /// For a part that starts with silence. The first frames of a new encoder are not `SILENT_FRAME`.
     pub fn new_quiet() -> Result<Self> {
@@ -1279,6 +1290,38 @@ impl Coder {
             pcm.fill(0);
         }
         self.aac.encode(pcm, &mut |f| out(Arc::from(f)))
+    }
+
+    /// One frame of a part. `made` is the frame that the mix got for the block `mix`. While both have the same sound, for
+    /// example when only the game plays, the part uses that frame and its own encoder has nothing to do.
+    ///
+    /// Frames overlap, so their windows must fit together. The part only switches where they do.
+    pub fn part(&mut self, pcm: &mut [i16], sound: bool, mix: &[i16], made: Option<&Arc<[u8]>>, out: &mut dyn FnMut(Arc<[u8]>)) -> Result<()> {
+        if !sound {
+            pcm.fill(0);
+        }
+        // Windows adds noise of 1 to each stream, so the same sound differs by up to 2.
+        let same = made.is_some() && pcm.iter().zip(mix).fold(0, |m, (x, y)| x.abs_diff(*y).max(m)) <= 2;
+        self.same_run = if same { self.same_run.saturating_add(1) } else { 0 };
+        if let (true, Some(f), false) = (std::mem::take(&mut self.shares), made, self.quiet() && !sound && !same) {
+            self.silent_run = if sound { 0 } else { self.silent_run.saturating_add(1) };
+            if same {
+                self.aac.skip(pcm);
+                self.shares = true;
+                out(f.clone());
+            } else {
+                out(Arc::from(self.aac.catch_up(pcm, f)?));
+            }
+            return Ok(());
+        }
+        let mut own = None;
+        self.frame(pcm, sound, &mut |f| own = Some(f))?;
+        let Some(own) = own else { return Ok(()) };
+        // Right after another sound stops, it still affects which windows the mix gets. So wait for `HISTORY` blocks.
+        // A part that was silent from the start is ahead of the mix until its encoder runs, so `quiet` must be over.
+        self.shares = self.same_run as usize >= crate::aac::HISTORY && !self.quiet() && made.is_some_and(|m| crate::aac::ends(m) == crate::aac::ends(&own));
+        out(own);
+        Ok(())
     }
 }
 
@@ -1554,13 +1597,17 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, wish: &Wish) -> Result<()> {
                 heard = heard || (0..mic).any(|i| on[i] && parts_pcm[i].iter().any(|x| x.unsigned_abs() > 8));
                 let voice = wish.mic.is_some() && on[mic];
                 sum_of(&[desk.mix.unwrap_or([0; FRAME as usize * 2]), parts_pcm[mic]], &[desk.mix.is_some(), voice], &mut pcm);
-                coder.frame(&mut pcm, desk.mix.is_some() || voice, &mut |f| sh.rings.lock().unwrap()[0].push(f))?;
+                let mut made = None;
+                coder.frame(&mut pcm, desk.mix.is_some() || voice, &mut |f| {
+                    made = Some(f.clone());
+                    sh.rings.lock().unwrap()[0].push(f);
+                })?;
                 #[cfg(test)]
                 for (i, h) in tests::HEARD.lock().unwrap().iter_mut().enumerate() {
                     h.extend(if on[i] { &parts_pcm[i] } else { &[0i16; FRAME as usize * 2] });
                 }
                 for (i, c) in coders.iter_mut().enumerate() {
-                    c.frame(&mut parts_pcm[i], on[i], &mut |f| sh.rings.lock().unwrap()[i + 1].push(f))?;
+                    c.part(&mut parts_pcm[i], on[i], &pcm, made.as_ref(), &mut |f| sh.rings.lock().unwrap()[i + 1].push(f))?;
                 }
             }
             if let Some(late) = next.as_mut().and_then(|n| n.answer()) {
@@ -2143,6 +2190,10 @@ pub mod tests {
         let bad: Vec<usize> = (0..left.len()).filter(|f| left[*f].abs() > 0.3).collect();
         println!("{bad:?}");
         assert!(bad.len() <= 8 && bad.iter().all(|f| (15..24).contains(f) || (33..42).contains(f)), "{left:?}");
+        // The game's own track has it at the same place as the mix.
+        let same = |f: &usize| (f * 1024 + 480..f * 1024 + 1504).all(|p| all[0][p * 2] == game[(p - of(*f)) * 2]);
+        let away: Vec<usize> = (0..left.len()).filter(|f| !same(f)).collect();
+        assert!(away.iter().all(|f| (14..24).contains(f) || (32..42).contains(f)), "{away:?}");
         // The hole of one packet is in the mix too. With the speakers there is none.
         assert!(mix[..80 * 960] == sum[..80 * 960] && mix[80 * 960..81 * 960].iter().all(|x| *x == 0) && mix[81 * 960..][..9600] == sum[80 * 960..][..9600]);
         let mut hole = sum[..2048].to_vec();

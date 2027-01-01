@@ -5,6 +5,7 @@
 
 use crate::audio::{AAC_BITRATE, FRAME, RATE, SILENT_FRAME};
 use crate::mf;
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use windows::core::{Result, GUID};
 use windows::Win32::Media::MediaFoundation::*;
@@ -115,6 +116,8 @@ impl Step {
 /// Frame i of the encoder comes with block i + 2, and it holds the sound of blocks i and i + 1.
 const KEPT: usize = 6;
 const OWN: std::ops::Range<usize> = KEPT - 3..KEPT - 1;
+/// After this many blocks, an encoder nearly always picks the same windows as one that got every block.
+pub const HISTORY: usize = 32;
 type Block = [i16; FRAME as usize * 2];
 
 pub struct Aac {
@@ -124,6 +127,10 @@ pub struct Aac {
     ear: Option<Step>,
     /// The last blocks, the newest one at the end.
     last: [Block; KEPT],
+    /// The mean energy of these blocks, left and right.
+    energy: [[f32; 2]; KEPT],
+    /// The latest blocks that the encoder did not get.
+    missed: VecDeque<Block>,
     frame: Vec<u8>,
     #[cfg(test)]
     pub fixed: Vec<u32>,
@@ -138,6 +145,8 @@ impl Aac {
                 coder: Step::encoder(bitrate)?,
                 ear: Step::decoder().ok(),
                 last: [[0; 2048]; KEPT],
+                energy: [[0.0; 2]; KEPT],
+                missed: VecDeque::new(),
                 frame: vec![],
                 #[cfg(test)]
                 fixed: vec![],
@@ -145,11 +154,52 @@ impl Aac {
         }
     }
 
-    /// Encode one block of 1024 stereo samples. Each finished AAC frame goes to `sink`.
-    pub fn encode(&mut self, pcm: &[i16], sink: &mut dyn FnMut(&[u8])) -> Result<()> {
+    /// Leave this block out of the encoder, because another encoder makes its frame.
+    pub fn skip(&mut self, pcm: &[i16]) {
+        self.keep(pcm);
+        if self.missed.len() == HISTORY {
+            self.missed.pop_front();
+        }
+        self.missed.push_back(self.last[KEPT - 1]);
+    }
+
+    /// Use this encoder again after some blocks were left out. `like` is the frame that the other encoder just made. It
+    /// holds only sound that both have, so it is used if our next frame can follow it. If not, the other encoder is
+    /// getting ready for a sound that only it has, and our own frame is used.
+    pub fn catch_up(&mut self, pcm: &[i16], like: &[u8]) -> Result<&[u8]> {
+        self.keep(pcm);
+        self.frame.clear();
+        unsafe {
+            for b in self.missed.drain(..) {
+                self.coder.give(raw(&b), &mut |_| ())?;
+            }
+            self.coder.give(raw(&self.last[KEPT - 1]), &mut |f| self.frame.extend_from_slice(f))?;
+            if ends(like) == ends(&self.frame) {
+                self.frame.clear();
+                self.frame.extend_from_slice(like);
+            } else if !self.good() {
+                self.again()?;
+            }
+        }
+        Ok(&self.frame)
+    }
+
+    fn keep(&mut self, pcm: &[i16]) {
         self.last.rotate_left(1);
         self.last[KEPT - 1].copy_from_slice(pcm);
+        self.energy.rotate_left(1);
+        let sum = pcm.chunks_exact(2).fold([0i64; 2], |s, x| [s[0] + (x[0] as i32 * x[0] as i32) as i64, s[1] + (x[1] as i32 * x[1] as i32) as i64]);
+        self.energy[KEPT - 1] = sum.map(|s| s as f32 / FRAME as f32);
+    }
+
+    /// Encode one block of 1024 stereo samples. Each finished AAC frame goes to `sink`.
+    pub fn encode(&mut self, pcm: &[i16], sink: &mut dyn FnMut(&[u8])) -> Result<()> {
+        self.keep(pcm);
         unsafe {
+            // Only after a pause. In all other cases, `catch_up` did this already.
+            for b in self.missed.drain(..) {
+                self.coder.give(raw(&b), &mut |_| ())?;
+            }
             self.frame.clear();
             self.coder.give(raw(&self.last[KEPT - 1]), &mut |f| self.frame.extend_from_slice(f))?;
             if self.frame.is_empty() {
@@ -175,13 +225,16 @@ impl Aac {
         ear.peak(&self.frame).map_or(true, |p| p <= most)
     }
 
-    /// Only for the bitrate of the recorder: a frame of usual size in an even sound needs no check. This saves most of
-    /// the work with the sound of a game. In a test, 1 of 4008 wrong frames was like this. At 96 kbit/s there are more.
+    /// Only for the bitrate of the recorder: a frame of usual size in an even sound needs no check. With game sound,
+    /// this skips about a third of the checks. In a test, 2 of 5589 wrong frames got through. "Even" is about the energy,
+    /// because the loudest sample jumps too much in noise. At 96 kbit/s more wrong frames would get through.
     fn usual(&self) -> bool {
         let part = self.frame.len() as f32 * 8.0 * RATE as f32 / (self.bitrate as f32 * FRAME as f32);
-        let near = [4, 3, 2, 1].map(|n| peak(&self.last[KEPT - n..][..1]) + 0.0001);
-        let (low, high) = near.iter().fold((1.0f32, 0.0f32), |(l, h), x| (l.min(*x), h.max(*x)));
-        (0.5..=1.0).contains(&part) && high <= low * 1.3
+        let even = |side: usize| {
+            let (low, high) = self.energy[KEPT - 4..].iter().map(|e| e[side] + 1.0).fold((f32::MAX, 0.0f32), |(l, h), x| (l.min(x), h.max(x)));
+            high <= low * 6.0
+        };
+        (0.5..=1.0).contains(&part) && even(0) && even(1)
     }
 
     /// A new encoder gets the last blocks with a little noise, and goes on from here.
@@ -212,6 +265,12 @@ impl Aac {
         self.fixed.push(9);
         Ok(())
     }
+}
+
+/// How the window of a frame ends. The next frame overlaps with it and must start the same way. Long and stop windows
+/// (0, 3) end long, start and short windows (1, 2) end short. The other bit is the shape.
+pub fn ends(f: &[u8]) -> (bool, u8) {
+    (matches!(f[1] >> 5 & 3, 1 | 2), f[1] >> 4 & 1)
 }
 
 fn peak(b: &[Block]) -> f32 {
@@ -255,6 +314,88 @@ mod tests {
             std::fs::write(format!("{f}.aac"), out).unwrap();
             println!("ENC {f}: {} frames, again {}, by round {:?}", many.len(), a.fixed.len(), [1, 2, 3, 4, 5, 6, 7, 8, 9].map(|n| a.fixed.iter().filter(|x| **x == n).count()));
         }
+    }
+
+    /// A part takes the frames of the mix while both have the same sound. The switch must not be audible: the decoded
+    /// part has to be as close to its sound as one that always had its own encoder.
+    /// `OPENCLIP_PCM` = a file with raw sound to use here.
+    #[test]
+    fn a_part_takes_the_frames_of_the_mix() {
+        use crate::audio::Coder;
+        const N: usize = 4000;
+        let mut s = 7u32;
+        let mut rnd = move || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 8) as f32 / (1u32 << 24) as f32
+        };
+        // Tones and noise, a hit now and then, and a pause.
+        let mut hit = 0f32;
+        let mut game: Vec<i16> = (0..N * 1024).flat_map(|k| {
+            let t = k as f32 / 48000.0;
+            hit = if rnd() < 0.00005 { 1.0 } else { hit * 0.9995 };
+            let on = if (k / 1024) % 900 > 850 { 0.0 } else { 1.0 };
+            let x = on * ((t * 1400.0).sin() * 2500.0 + (t * 5000.0).sin() * 900.0 * (t * 3.0).sin() + (rnd() - 0.5) * (300.0 + 14000.0 * hit));
+            [x as i16, (x * 0.7) as i16]
+        }).collect();
+        if let Ok(f) = std::env::var("OPENCLIP_PCM") {
+            let v: Vec<i16> = std::fs::read(f).unwrap().chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]])).collect();
+            game = v.into_iter().cycle().take(N * 2048).collect();
+        }
+        unsafe { start() };
+        let (mut mix, mut part, mut own) = (Coder::new().unwrap(), Coder::new_quiet().unwrap(), Coder::new_quiet().unwrap());
+        let (mut parts, mut owns) = (vec![], vec![]);
+        // The other sound comes and goes: every 5 to 125 blocks, at any place in a block.
+        let (mut next, mut other, mut changes, mut shared) = (20 * 1024, false, 0, 0);
+        for i in 0..N {
+            let mut g: Vec<i16> = game[i * 2048..][..2048].to_vec();
+            // Windows adds different noise to each stream.
+            let mut m: Vec<i16> = g.iter().map(|x| if *x == 0 { 0 } else { x.saturating_add((rnd() * 4.99) as i16 - 2) }).collect();
+            for k in 0..1024 {
+                let at = i * 1024 + k;
+                if at >= next {
+                    other = !other;
+                    changes += 1;
+                    next = at + 5 * 1024 + (rnd() * 120.0 * 1024.0) as usize;
+                }
+                if other {
+                    let x = ((at as f32 * 0.05).sin() * 3000.0) as i16;
+                    (m[k * 2], m[k * 2 + 1]) = (m[k * 2].saturating_add(x), m[k * 2 + 1].saturating_add(x));
+                }
+            }
+            let sound = |b: &[i16]| b.iter().any(|x| x.unsigned_abs() > 2);
+            let (on, loud) = (sound(&g), sound(&m));
+            let mut made = None;
+            mix.frame(&mut m, loud, &mut |f| made = Some(f)).unwrap();
+            own.frame(&mut g.clone(), on, &mut |f| owns.push(f)).unwrap();
+            part.part(&mut g, on, &m, made.as_ref(), &mut |f| {
+                shared += made.as_ref().is_some_and(|m| std::sync::Arc::ptr_eq(m, &f)) as usize;
+                parts.push(f);
+            })
+            .unwrap();
+            assert_eq!(parts.len(), owns.len(), "one frame for each block");
+        }
+        let decode = |v: &[std::sync::Arc<[u8]>]| unsafe {
+            let mut d = Step::decoder().unwrap();
+            let mut out: Vec<f32> = vec![];
+            v.iter().for_each(|f| d.give(f, &mut |b| out.extend(b.chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]]) * 32768.0))).unwrap());
+            out
+        };
+        let (a, b) = (decode(&parts), decode(&owns));
+        // How many blocks late the decoded sound is.
+        let off = |v: &[f32], by: usize| (200_000..260_000).map(|k| (v[k + by * 2048] - game[k] as f32).powi(2)).sum::<f32>();
+        let by = (0..4).min_by(|x, y| off(&b, *x).total_cmp(&off(&b, *y))).unwrap();
+        // The energy of the error in every 128 samples.
+        let err = |v: &[f32]| v[by * 2048..].chunks_exact(256).zip(game.chunks_exact(256)).map(|(x, g)| x.iter().zip(g).map(|(x, g)| (x - *g as f32).powi(2)).sum::<f32>() / 256.0).collect::<Vec<_>>();
+        let (ea, eb) = (err(&a), err(&b));
+        // Compared with the largest error nearby, because two encoders do not put their noise in the same place.
+        let worst = (0..ea.len()).map(|i| (ea[i] / (eb[i.saturating_sub(24)..(i + 24).min(eb.len())].iter().fold(0f32, |m, x| m.max(*x)) + 4.0), i)).max_by(|x, y| x.0.total_cmp(&y.0)).unwrap();
+        let mean = |e: &[f32]| e.iter().sum::<f32>() / e.len() as f32;
+        println!("SHARE {changes} changes, {shared} of {N} frames from the mix, place {by}, mean error {} and {}, worst {worst:?}", mean(&ea), mean(&eb));
+        let starts = |f: &[u8]| (matches!(f[1] >> 5 & 3, 2 | 3), f[1] >> 4 & 1);
+        let wrong = parts.windows(2).filter(|w| ends(&w[0]) != starts(&w[1])).count();
+        assert_eq!(wrong, 0, "windows that do not fit");
+        assert!(shared > N / 5, "only {shared} frames from the mix");
+        assert!(mean(&ea) < mean(&eb) * 1.1 && worst.0 < 4.0, "worst {worst:?}");
     }
 
     /// Tones that start and stop at all places of a frame. Without the check, about 1 of 20 plays much too loud.
