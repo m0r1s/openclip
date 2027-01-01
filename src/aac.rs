@@ -275,9 +275,9 @@ mod tests {
                 }
                 a.encode(&b, &mut |f| top = top.max(ear.peak(f).unwrap())).unwrap();
             }
+            // Some versions of Windows have the fault less often, or not at all. So the number is not checked.
             println!("{} frames encoded again, loudest {top}", a.fixed.len());
-            assert!(a.fixed.len() > 3, "the encoder has no fault any more?");
-            assert!(top < 0.03);
+            assert!(top < 0.03, "loudest {top}, {} frames encoded again", a.fixed.len());
         }
     }
 }
