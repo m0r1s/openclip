@@ -104,7 +104,7 @@ If your clips fill the disk, set a "Storage limit". After each new clip, the old
 | Program | 1.1 MB |
 | RAM on a still screen, with an almost empty buffer | 5 MB |
 | Replay in memory (30 seconds, 1080p60, default bitrate) | about 46 MB |
-| CPU while a game runs, 1080p60 with sound | about 7 % of one core, up to 9 % during a long recording |
+| CPU while a game runs, 1080p60 with sound | about 7 % of one core, with peaks around 9 % during a long recording |
 
 I measured this on Windows 10 with an RTX 4060 Ti and a 1920 x 1080 screen. Longer clips and a higher bitrate need more memory. If that is too much, put the replay on the disk in the settings: then about 6 MB of those 46 stay in memory.
 
