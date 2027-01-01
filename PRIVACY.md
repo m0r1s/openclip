@@ -6,7 +6,7 @@ OpenClip has no account, no ads, no analytics and no server of its own. I don't 
 
 ## What OpenClip records
 
-- **Your screen and the sound of your PC.** Unless you pause it, OpenClip keeps the last few seconds so you can save them as a clip. With "Only while a game runs" in the settings, it only starts when a game comes to the front. It goes on while you look at another window, and stops a little after you close the game, once the length of your longest clip has passed. A longer recording only starts when you press its key.
+- **Your screen and the sound of your PC.** Unless you pause it, OpenClip keeps the last few seconds so you can save them as a clip. With "Only while a game runs" in the settings, it waits until a game comes to the front. It goes on while you look at another window, and stops a little after you close the game, once the length of your longest clip has passed. A recording you start yourself also turns it on, even without a game, unless "Only the game" is on. Longer recordings only start when you start them, with the key, the "Record" button or the menu of the tray icon.
 - **Voice chat.** The people you talk to, for example in Discord, are part of the sound of your PC. Let them know that you record.
 - **Your microphone.** This is off until you turn it on.
 
@@ -26,9 +26,9 @@ To find your game, OpenClip looks at the programs that are running and the games
 
 OpenClip never uploads clips, recordings or sound. It only goes online for these three things:
 
-- **Updates, from GitHub.** OpenClip asks GitHub for the newest version when you open the window and once per day. It only downloads that version if you click "Update". Both checks are on by default, and "Look for updates" in the settings turns them off. You can still check by hand there.
-- **The list of games, from Discord.** About once per week, OpenClip loads a public list of games. Your games are not sent. "Look for updates" turns this off too, but the Discord status loads the same list if you turn it on.
-- **The Discord status.** This is off until you turn it on. Then OpenClip tells the Discord program on your PC which game you play, when it started and where its picture is, and Discord shows that on your profile. The picture comes from the same public list. If your game has no picture there, OpenClip asks Discord for the page of that game, so Discord can see which game it is.
+- **Updates, from GitHub.** OpenClip asks GitHub for the newest version a minute after it starts, once per day after that, and when you open the window. It only downloads that version if you click "Update". These checks are on by default, and "Look for updates" in the settings turns them off. You can still check by hand there.
+- **The list of games, from Discord.** About once per week, OpenClip loads a public list of games. Your games are not sent. "Look for updates" turns this off too, but if you turn on the Discord status, it loads the same list when it needs the picture of a game.
+- **The Discord status.** This is off until you turn it on. Then OpenClip tells the Discord program on your PC which game you play, when it started and where its picture is, and Discord shows that on your profile. The picture comes from the same public list. If your game is in the list without a picture, OpenClip asks Discord for the page of that game, so Discord can see which game it is.
 
 Like any website you visit, GitHub and Discord see your IP address when OpenClip connects to them. What they do with it is in their own policies: [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) and [Discord](https://discord.com/privacy).
 

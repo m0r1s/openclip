@@ -49,7 +49,7 @@ All your clips on one page, with search, favorites, sorting and a filter per gam
 
 ### Editor
 
-Drag the two ends to the part you want and save it as a new clip, or overwrite the old one. Almost all of the video is copied, not re-encoded, so a cut looks like the original. In H.264 clips, the first moment is encoded again, so nothing from before the start stays in the file. That doesn't work with AV1, HEVC and a few unusual H.264 clips, where hidden frames can stay behind. The window tells you when that happens.
+Drag the two ends to the part you want and save it as a new clip, or overwrite the old one. Almost all of the video is copied, not re-encoded, so a cut looks like the original. In H.264 clips, the first moment is encoded again, so nothing from before the start stays in the file. That doesn't work with AV1, HEVC and a few unusual H.264 clips. Hidden frames from before the start can stay in those, and the window tells you when that happens. Up to three frames from after the end can also stay in the file, and there is no message for those.
 
 To cut something out of the middle, split the clip with <kbd>S</kbd> and remove the part with <kbd>Del</kbd>. You can drag the ends of each part that's left.
 
@@ -63,7 +63,7 @@ If your friend was too loud, turn them down afterwards. OpenClip records the gam
 
 ### Recording
 
-For more than a clip, press <kbd>Ctrl</kbd> + <kbd>F8</kbd> or click "Record", and do the same to stop. The replay goes on, so you can still save clips in the middle. The recording goes straight to the disk. If the PC crashes or loses power, OpenClip saves the recording at the next start. Only the last seconds can be missing.
+For more than a clip, press <kbd>Ctrl</kbd> + <kbd>F8</kbd> or click "Record", and do the same to stop. The replay goes on, so you can still save clips in the middle. The recording goes straight to the disk. If the PC crashes or loses power, OpenClip tries to save the recording at the next start. The last seconds can be missing.
 
 Clips are AV1 if your PC can record and play it. Otherwise, and on AMD cards, they're H.264. You can switch between H.264, HEVC and AV1 in the settings. H.264 plays almost everywhere. AV1 and HEVC look better at the same bitrate, but Windows needs an extension from the Microsoft Store to play them, and the settings tell you if it's missing.
 
@@ -104,7 +104,7 @@ If your clips fill the disk, set a "Storage limit". After each new clip, the old
 | Program | 1.1 MB |
 | RAM on a still screen, with an almost empty buffer | 5 MB |
 | Replay in memory (30 seconds, 1080p60, default bitrate) | about 46 MB |
-| CPU while a game runs, 1080p60 with sound | about 4 to 5 % of one core, up to 7 % during a long recording |
+| CPU while a game runs, 1080p60 with sound | about 7 % of one core, up to 9 % during a long recording |
 
 I measured this on Windows 10 with an RTX 4060 Ti and a 1920 x 1080 screen. Longer clips and a higher bitrate need more memory. If that is too much, put the replay on the disk in the settings: then about 6 MB of those 46 stay in memory.
 
@@ -130,7 +130,7 @@ It gets there by leaving the picture on the graphics card until it is encoded, a
 | Mouse wheel on the timeline | Zoom in and out (with <kbd>Shift</kbd>: move along the clip) |
 | <kbd>Ctrl</kbd> + <kbd>S</kbd> | Open the save menu in the editor: as a new clip, or over the old one |
 | <kbd>Ctrl</kbd> + click | Select clips |
-| <kbd>Ctrl</kbd> + <kbd>A</kbd> | Select all clips in the library |
+| <kbd>Ctrl</kbd> + <kbd>A</kbd> | Select all clips that match your search and filters |
 | <kbd>Del</kbd> | Delete (it asks first) |
 | <kbd>Ctrl</kbd> + <kbd>Z</kbd> | Undo the last change in the editor, or the delete |
 
@@ -169,7 +169,7 @@ The names of your games and sound devices are in it. With "Only the game" on, it
 <details>
 <summary>What does the Discord status show?</summary><br>
 
-It is off until you turn it on in the settings. Then your Discord profile shows the game that you play, with "Clipping with OpenClip" below it. To find the picture of a game, OpenClip loads the public list of games from Discord, once for each new game. If that list has no picture, it asks Discord for the page of that one game, so Discord can see which game it is.
+It is off until you turn it on in the settings. Then your Discord profile shows the game that you play, with "Clipping with OpenClip" below it. To find the picture of a game, OpenClip loads the public list of games from Discord, unless it already has the picture. If your game is in the list without a picture, it asks Discord for the page of that one game, so Discord can see which game it is.
 </details>
 
 <details>
@@ -177,7 +177,7 @@ It is off until you turn it on in the settings. Then your Discord profile shows 
 
 Start the game, open the settings and click "Add a missing game" in the box "Games". Choose the game there, or choose its file. You can change the name too. New clips then get this name.
 
-OpenClip knows the games of Steam, Epic and other stores, and a list of about 9000 game programs. The list comes from Discord, once per week together with the question for a new version. Your games are not sent. If you turn off "Look for updates", that stops. The Discord status still loads the list if you turn it on, because it needs the picture of your game.
+OpenClip knows the games of Steam, Epic and other stores, and a list of about 9000 game programs. The list comes from Discord, once per week together with the question for a new version. Your games are not sent. If you turn off "Look for updates", that stops. If you turn on the Discord status, it still loads the list when it needs the picture of a game.
 </details>
 
 <details>
@@ -185,7 +185,7 @@ OpenClip knows the games of Steam, Epic and other stores, and a list of about 90
 
 When there is one, OpenClip shows an "Update" button next to "Save clip". One click downloads it from this repository, replaces the program and starts it again. Your settings and clips stay, but the replay in memory starts from zero.
 
-To find out, it asks GitHub for the newest version when you open the window and once per day. It sends nothing about you or your PC. You can turn this off in the settings with "Look for updates".
+To find out, it asks GitHub for the newest version a minute after it starts, once per day after that, and when you open the window. It sends nothing about you or your PC. You can turn this off in the settings with "Look for updates".
 </details>
 
 <details>
