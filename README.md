@@ -37,7 +37,7 @@ The whole program is one file of 1.1 MB. There is no installer and no account, a
 2. Start it. If Windows warns you, [this is why](#questions). An icon shows up next to the clock.
 3. Press <kbd>F8</kbd>. The clip lands in `OpenClip` in your Videos folder.
 
-You need 64-bit Windows 10 or 11 and a graphics card that can encode H.264. Without one, you can choose the processor as the encoder in the settings, but that takes more CPU.
+You need 64-bit Windows 10 or 11. Your graphics card should be able to encode H.264. If it can't, you can choose the processor as the encoder in the settings, but that takes more CPU.
 
 ## What it does
 
@@ -91,7 +91,7 @@ With more than one screen, click the one you want to record, or leave it on "Aut
 
 Turn on "Only the game" to keep the desktop and other windows out of your clips. If you switch to another window, the clip still shows the game, or its last picture. Messages and windows that pop up over the game don't show up either. Overlays that draw into the game itself, like some FPS counters, do. You can only save a clip if there's some of the game in it, so a moment after you close the game still works. This only changes the picture: with desktop sound on, you still hear all programs.
 
-Turn on "Only while a game runs" if you don't want OpenClip to record on the desktop. It starts when a game comes to the front and keeps going while you look at another window. After you close the game, it stays on for the length of your longest clip, so you can still save the last seconds. A recording you start yourself works without a game too, unless "Only the game" is on.
+Turn on "Only while a game runs" if OpenClip shouldn't record all the time. It starts when a game comes to the front and keeps going while you look at another window. After you close the game, it stays on for the length of your longest clip, so you can still save the last seconds. A recording you start yourself works without a game too, unless "Only the game" is on.
 
 If your clips fill the disk, set a "Storage limit". After each new clip, the oldest ones go to the recycle bin until the rest fits. Favorites and everything from the last 24 hours always stay. Files in the recycle bin still need space until you empty it.
 
@@ -103,8 +103,8 @@ If your clips fill the disk, set a "Storage limit". After each new clip, the old
 |---|---|
 | Program | 1.1 MB |
 | RAM on a still screen, with an almost empty buffer | 5 MB |
-| Replay in memory (30 seconds, 1080p60, default bitrate) | 46 MB at most |
-| CPU while a game runs, 1080p60 with sound | 4 to 7 % of one core |
+| Replay in memory (30 seconds, 1080p60, default bitrate) | about 46 MB |
+| CPU while a game runs, 1080p60 with sound | about 4 to 5 % of one core, up to 7 % during a long recording |
 
 I measured this on Windows 10 with an RTX 4060 Ti and a 1920 x 1080 screen. Longer clips and a higher bitrate need more memory. If that is too much, put the replay on the disk in the settings: then about 6 MB of those 46 stay in memory.
 
@@ -123,11 +123,14 @@ It gets there by leaving the picture on the graphics card until it is encoded, a
 | <kbd>↑</kbd> <kbd>↓</kbd> | Next or previous clip in the player, loudness in the editor |
 | <kbd>E</kbd> | Open the clip in the editor |
 | <kbd>F</kbd> | Full screen |
+| <kbd>M</kbd> | Sound of the player on and off |
+| <kbd>B</kbd> | Show and hide the clips next to the editor |
 | <kbd>S</kbd> | Split the clip at the playhead in the editor |
 | <kbd>Del</kbd> after a split | Remove the part at the playhead |
 | Mouse wheel on the timeline | Zoom in and out (with <kbd>Shift</kbd>: move along the clip) |
-| <kbd>Ctrl</kbd> + <kbd>S</kbd> | Save the cut |
+| <kbd>Ctrl</kbd> + <kbd>S</kbd> | Open the save menu in the editor: as a new clip, or over the old one |
 | <kbd>Ctrl</kbd> + click | Select clips |
+| <kbd>Ctrl</kbd> + <kbd>A</kbd> | Select all clips in the library |
 | <kbd>Del</kbd> | Delete (it asks first) |
 | <kbd>Ctrl</kbd> + <kbd>Z</kbd> | Undo the last change in the editor, or the delete |
 
@@ -174,7 +177,7 @@ It is off until you turn it on in the settings. Then your Discord profile shows 
 
 Start the game, open the settings and click "Add a missing game" in the box "Games". Choose the game there, or choose its file. You can change the name too. New clips then get this name.
 
-OpenClip knows the games of Steam, Epic and other stores, and a list of about 9000 game programs. The list comes from Discord, once per week together with the question for a new version. Your games are not sent. With "Look for updates" off, OpenClip does not load the list.
+OpenClip knows the games of Steam, Epic and other stores, and a list of about 9000 game programs. The list comes from Discord, once per week together with the question for a new version. Your games are not sent. If you turn off "Look for updates", that stops. The Discord status still loads the list if you turn it on, because it needs the picture of your game.
 </details>
 
 <details>
