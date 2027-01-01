@@ -151,6 +151,8 @@ OpenClip records the sound of your PC, and some antivirus programs report that a
 <summary>What does it keep, and where?</summary><br>
 
 The last seconds of the recorded screen and the desktop sound, in memory. They are gone when you pause or quit. If you choose "On the disk" for the replay, the video goes to a temporary file that Windows deletes when OpenClip ends. A saved clip shows everything that was on the screen, including private messages. With "Only the game" in the settings, it shows only the game.
+
+The [privacy policy](PRIVACY.md) has the full list, also of when OpenClip goes online.
 </details>
 
 <details>
@@ -164,7 +166,7 @@ The names of your games and sound devices are in it. With "Only the game" on, it
 <details>
 <summary>What does the Discord status show?</summary><br>
 
-It is off until you turn it on in the settings. Then your Discord profile shows the game that you play, with "Clipping with OpenClip" below it. To find the picture of a game, OpenClip loads the public list of games from Discord, once for each new game. The name of your game is not sent with that question.
+It is off until you turn it on in the settings. Then your Discord profile shows the game that you play, with "Clipping with OpenClip" below it. To find the picture of a game, OpenClip loads the public list of games from Discord, once for each new game. If that list has no picture, it asks Discord for the page of that one game, so Discord can see which game it is.
 </details>
 
 <details>
