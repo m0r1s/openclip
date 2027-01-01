@@ -26,18 +26,18 @@
   </picture>
 </p>
 
-The whole program is one file of 1.5 MB. There is no installer and no account, and no clip gets uploaded. The last few seconds of your screen sit in memory until you press the key, and none of it is written to the disk before that, unless you choose the disk in the settings.
+The whole program is one file of 1.1 MB. There is no installer and no account, and no clip gets uploaded. The last few seconds of your screen sit in memory until you press the key, and none of it is written to the disk before that, unless you choose the disk in the settings.
 
 ## Getting started
 
 > [!NOTE]
-> OpenClip is early. I have only tested it on one PC with an NVIDIA card. If you have AMD or Intel, I'd love to hear how it goes.
+> OpenClip is early. I can only test it on my own PC, which has an NVIDIA card. 0.4.0 should make games run smoother on AMD cards, but I don't have one to check. If you're on AMD or Intel, I'd love to hear how it goes.
 
 1. Download [openclip.exe](https://github.com/m0r1s/openclip/releases/latest/download/openclip.exe) and put it in a folder you can write to. It keeps its settings file next to itself.
 2. Start it. If Windows warns you, [this is why](#questions). An icon shows up next to the clock.
 3. Press <kbd>F8</kbd>. The clip lands in `OpenClip` in your Videos folder.
 
-You need 64-bit Windows 10 or 11 and a graphics card that can encode H.264.
+You need 64-bit Windows 10 or 11 and a graphics card that can encode H.264. Without one, you can choose the processor as the encoder in the settings, but that takes more CPU.
 
 ## What it does
 
@@ -49,11 +49,13 @@ All your clips on one page, with search, favorites, sorting and a filter per gam
 
 ### Editor
 
-Drag the two ends to the part you want and save it as a new clip, or overwrite the old one. The video is copied, not re-encoded, so a cut looks like the original. In H.264 clips, only the first moment is encoded again, so nothing from before the start stays in the file. With the other formats that is not possible, and the window tells you.
+Drag the two ends to the part you want and save it as a new clip, or overwrite the old one. Almost all of the video is copied, not re-encoded, so a cut looks like the original. In H.264 clips, the first moment is encoded again, so nothing from before the start stays in the file. That doesn't work with AV1, HEVC and a few unusual H.264 clips, where hidden frames can stay behind. The window tells you when that happens.
+
+To cut something out of the middle, split the clip with <kbd>S</kbd> and remove the part with <kbd>Del</kbd>. You can drag the ends of each part that's left.
 
 <img src="docs/readme/editor.webp" alt="The editor, with a PEAK clip cut to four seconds">
 
-If your friend was too loud, turn them down afterwards. OpenClip records the game, the voice chat, all other sounds and your microphone as separate tracks. Or choose up to four programs yourself: each gets its own track, and other programs are not in the clip. The automatic tracks work only while "Sound device" is "Same as Windows".
+If your friend was too loud, turn them down afterwards. OpenClip records the game, voice chat programs like Discord and all other sounds as separate tracks, and your microphone too if you turn it on. You can also pick up to four programs yourself. Each one gets its own track, and you won't hear any other program in the clip. The automatic tracks only work while the sound "Device" is set to "Same as Windows".
 
 <p align="center"><img src="docs/readme/sounds.webp" width="404" alt="Sliders for game, voice chat, other sounds and microphone"></p>
 
@@ -63,9 +65,9 @@ If your friend was too loud, turn them down afterwards. OpenClip records the gam
 
 For more than a clip, press <kbd>Ctrl</kbd> + <kbd>F8</kbd> or click "Record", and do the same to stop. The replay goes on, so you can still save clips in the middle. The recording goes straight to the disk. If the PC crashes or loses power, OpenClip saves the recording at the next start. Only the last seconds can be missing.
 
-Clips are AV1 if your PC can record and play it, and H.264 if not. With an AMD card they are H.264. You can choose H.264, HEVC or AV1 in the settings. H.264 plays everywhere. AV1 and HEVC give a better picture with the same bitrate, but Windows needs an extension from the Microsoft Store to play them. The settings tell you if it is missing.
+Clips are AV1 if your PC can record and play it. Otherwise, and on AMD cards, they're H.264. You can switch between H.264, HEVC and AV1 in the settings. H.264 plays almost everywhere. AV1 and HEVC look better at the same bitrate, but Windows needs an extension from the Microsoft Store to play them, and the settings tell you if it's missing.
 
-If you play in 4:3 and your screen stretches the game, choose "Stretch to fill" in the settings. Then the clip looks the same, without black bars at the sides.
+If you play stretched 4:3, choose "Stretch to fill" in the settings. Your clips then look like the game did on your screen, without black bars at the sides.
 
 ### Player
 
@@ -77,7 +79,7 @@ You get a short sound and this popup when a clip is saved. You can turn both off
 
 <p align="center"><img src="docs/readme/popup.webp" width="312" alt="Popup: Clip saved"></p>
 
-While you play, OpenClip is only an icon in the tray. If the recording ever stops, it starts again by itself and tells you.
+While you play, OpenClip is only an icon in the tray. If the replay ever stops working, OpenClip tries to start it again and tells you when it's back.
 
 <p align="center"><img src="docs/readme/tray.webp" width="304" alt="The tray menu"></p>
 
@@ -85,11 +87,11 @@ While you play, OpenClip is only an icon in the tray. If the recording ever stop
 
 You can set up to four keys, each with its own clip length. "Custom" takes any length from 5 seconds to 10 minutes: move the slider or type it, for example `45` or `1:30`. The middle button and the side buttons of a mouse work too.
 
-With more than one screen, click the one you want to record, or leave it on "Automatic". Then OpenClip records the screen with your game, also while you look at a chat on another one for a short time. Without a game it follows the window you work in.
+With more than one screen, click the one you want to record, or leave it on "Automatic". Then OpenClip records the screen with your game, even if you look at a chat on another one for a moment. When no game is running, it follows the window you're using.
 
-Turn on "Only the game" to keep the desktop and other windows out of your clips. If you go to another window, the picture stands still until you are back in the game. Messages and other windows over the game are not in the clip. An overlay that draws inside the picture of the game stays visible, such as some frame counters. Without a game there is no clip. The sound does not change: with desktop sound on, you still hear all programs.
+Turn on "Only the game" to keep the desktop and other windows out of your clips. If you switch to another window, the clip still shows the game, or its last picture. Messages and windows that pop up over the game don't show up either. Overlays that draw into the game itself, like some FPS counters, do. You can only save a clip if there's some of the game in it, so a moment after you close the game still works. This only changes the picture: with desktop sound on, you still hear all programs.
 
-Turn on "Only while a game runs" if OpenClip must not work on the desktop. It starts when a game is in front, and goes on while you look at another window. After the game ends, it stays on for the length of your longest clip, so you can still save the last seconds. A recording that you start yourself works without a game too.
+Turn on "Only while a game runs" if you don't want OpenClip to record on the desktop. It starts when a game comes to the front and keeps going while you look at another window. After you close the game, it stays on for the length of your longest clip, so you can still save the last seconds. A recording you start yourself works without a game too, unless "Only the game" is on.
 
 If your clips fill the disk, set a "Storage limit". After each new clip, the oldest ones go to the recycle bin until the rest fits. Favorites and everything from the last 24 hours always stay. Files in the recycle bin still need space until you empty it.
 
@@ -99,14 +101,14 @@ If your clips fill the disk, set a "Storage limit". After each new clip, the old
 
 | | |
 |---|---|
-| Program | 1.5 MB |
-| RAM on a still screen, with an almost empty buffer | 3 MB |
+| Program | 1.1 MB |
+| RAM on a still screen, with an almost empty buffer | 5 MB |
 | Replay in memory (30 seconds, 1080p60, default bitrate) | 46 MB at most |
-| CPU with full-screen motion and sound at 1080p60 | 2.3 % of one core |
+| CPU while a game runs, 1080p60 with sound | 4 to 7 % of one core |
 
 I measured this on Windows 10 with an RTX 4060 Ti and a 1920 x 1080 screen. Longer clips and a higher bitrate need more memory. If that is too much, put the replay on the disk in the settings: then about 6 MB of those 46 stay in memory.
 
-It gets there by leaving the picture on the graphics card until it is encoded, and by encoding nothing while the screen doesn't change. The window is a separate process, so closing it frees its memory.
+It gets there by leaving the picture on the graphics card until it is encoded, and by not grabbing a new one while the screen doesn't change. The window is a separate process, so closing it frees its memory.
 
 ## Keys
 
@@ -117,7 +119,7 @@ It gets there by leaving the picture on the graphics card until it is encoded, a
 | <kbd>Ctrl</kbd> + <kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> | Library, editor, settings |
 | <kbd>Ctrl</kbd> + <kbd>F</kbd> | Search |
 | <kbd>Space</kbd> | Play and pause |
-| <kbd>←</kbd> <kbd>→</kbd> | Jump 5 seconds in the player, 1 second in the editor (with <kbd>Shift</kbd>: one picture) |
+| <kbd>←</kbd> <kbd>→</kbd> | Jump 5 seconds in the player, 1 second in the editor (there with <kbd>Shift</kbd>: one picture) |
 | <kbd>↑</kbd> <kbd>↓</kbd> | Next or previous clip in the player, loudness in the editor |
 | <kbd>E</kbd> | Open the clip in the editor |
 | <kbd>F</kbd> | Full screen |
@@ -156,7 +158,7 @@ The last seconds of the recorded screen and the desktop sound, in memory. They a
 
 OpenClip writes what it does and what goes wrong to `openclip-log.txt`, next to the program. For example: a clip was saved, a sound device went away, the recorder stopped and why. At the top are the things that explain a fault: Windows version, processor, RAM, graphics card and driver, screens and settings.
 
-The names of your games and sound devices are in it. With "Only the game", also the type of a window that hides the game for more than 5 seconds. The names of your clips, your folders and your Windows user name are not. The file stays on your PC and never gets larger than about 1 MB. You can turn it off in the settings with "Log", and "Open folder" next to it shows the file.
+The names of your games and sound devices are in it. With "Only the game" on, it also notes what type of window hid the game, if that lasted more than 5 seconds. The names of your clips, your folders and your Windows user name are not. The file stays on your PC and never gets larger than about 1 MB. You can turn it off in the settings with "Log", and "Open folder" next to it shows the file.
 </details>
 
 <details>

@@ -7276,8 +7276,10 @@ mod tests {
             };
 
             let big = 1.5;
+            // The first time asks for the pictures of the clips. Three lines of clips need less than the whole window.
             snap(&mut ui, "library.png", WIN, big);
-            snap(&mut ui, "library.png", WIN, big);
+            wait(&mut ui, 5000);
+            snap(&mut ui, "library.png", (WIN.0, 690.0), big);
             // The newest clip is the one of the film. The second one is for the player.
             let (first, second) = (ui.clips[0].path.clone(), ui.clips[1].path.clone());
             ui.go(View { page: Page::Viewer, clip: Some(second) });
@@ -7297,7 +7299,7 @@ mod tests {
             let folder = std::mem::replace(&mut ui.s.folder, "C:\\Users\\You\\Videos\\OpenClip".into());
             super::samples(&mut ui);
             // High enough for the whole page.
-            snap(&mut ui, "settings.png", (WIN.0, 1092.0), big);
+            snap(&mut ui, "settings.png", (WIN.0, 1470.0), big);
             ui.s.folder = folder;
 
             // The tray menu, the sound menu and two popups, on nothing.
