@@ -703,9 +703,42 @@ fn lag(sound: &[i16], late: &[i16]) -> Option<i64> {
     best_lag(sound, late).filter(|l| l.1 > 0.9).map(|l| l.0)
 }
 
+/// `lag` searches so many samples in both directions: 50 ms.
+const MOST: usize = 2400;
+/// The exact search at the end goes a little farther.
+const FAR: usize = MOST + 12;
+
+fn mono(v: &[i16]) -> Vec<f32> {
+    v.chunks_exact(2).map(|s| s[0] as f32 + s[1] as f32).collect()
+}
+
+/// How equal are they, when `b` moves by `lag`? `most` samples at both ends of `a` are left out.
+fn equal(a: &[f32], b: &[f32], most: usize, lag: i64) -> f32 {
+    let x = &a[most..a.len() - most];
+    let y = &b[(most as i64 + lag) as usize..][..x.len()];
+    // Eight samples in one step. The release build is made for a small size, so the compiler does not do this itself.
+    use std::arch::x86_64::*;
+    let mut sums = [[0f32; 4]; 3];
+    unsafe {
+        let mut s = [_mm_setzero_ps(); 6];
+        for (x, y) in x.chunks_exact(8).zip(y.chunks_exact(8)) {
+            for half in 0..2 {
+                let (x, y) = (_mm_loadu_ps(x.as_ptr().add(half * 4)), _mm_loadu_ps(y.as_ptr().add(half * 4)));
+                s[half] = _mm_add_ps(s[half], _mm_mul_ps(x, y));
+                s[half + 2] = _mm_add_ps(s[half + 2], _mm_mul_ps(x, x));
+                s[half + 4] = _mm_add_ps(s[half + 4], _mm_mul_ps(y, y));
+            }
+        }
+        for (i, sum) in sums.iter_mut().enumerate() {
+            _mm_storeu_ps(sum.as_mut_ptr(), _mm_add_ps(s[i * 2], s[i * 2 + 1]));
+        }
+    }
+    let [xy, xx, yy] = sums.map(|s| s.iter().sum::<f32>());
+    if xx.min(yy) / (x.len() as f32) < 4.0 { 0.0 } else { xy / (xx * yy).sqrt() }
+}
+
 /// The best place, and how equal the two are there (1 = the same sound).
 fn best_lag(sound: &[i16], late: &[i16]) -> Option<(i64, f32)> {
-    const MOST: usize = 2400;
     const STEP: usize = 8;
     let n = sound.len().min(late.len()) / 2;
     if n < MOST * 4 {
@@ -715,31 +748,19 @@ fn best_lag(sound: &[i16], late: &[i16]) -> Option<(i64, f32)> {
     // The limit is the one of `equal` below: with less energy in all samples, no part can have more.
     let quiet = |v: &[i16]| {
         let e: i64 = v[..n * 2].chunks_exact(2).map(|s| (s[0] as i64 + s[1] as i64).pow(2)).sum();
-        e < 4 * (n - 2 * (MOST + 12)) as i64
+        e < 4 * (n - 2 * FAR) as i64
     };
     if quiet(sound) || quiet(late) {
         return None;
     }
-    let mono = |v: &[i16]| v.chunks_exact(2).map(|s| s[0] as f32 + s[1] as f32).collect::<Vec<f32>>();
     let (a, b) = (mono(sound), mono(late));
-    // How equal are they, when `late` moves by `lag`?
-    let equal = |a: &[f32], b: &[f32], most: usize, lag: i64| {
-        let from = most as i64;
-        let x = &a[most..a.len() - most];
-        let y = &b[(from + lag) as usize..][..x.len()];
-        let (mut xy, mut xx, mut yy) = (0f32, 0f32, 0f32);
-        for (x, y) in x.iter().zip(y) {
-            (xy, xx, yy) = (xy + x * y, xx + x * x, yy + y * y);
-        }
-        if xx.min(yy) / (x.len() as f32) < 4.0 { 0.0 } else { xy / (xx * yy).sqrt() }
-    };
     let best = |v: &mut dyn Iterator<Item = (i64, f32)>| v.max_by(|x, y| x.1.total_cmp(&y.1));
     // First with 1/8 of the samples, then exactly.
     let few = |v: &[f32]| v[..n].chunks_exact(STEP).map(|c| c.iter().sum::<f32>() / STEP as f32).collect::<Vec<_>>();
     let (fa, fb) = (few(&a), few(&b));
     let most = (MOST / STEP) as i64;
     let near = best(&mut (-most..=most).map(|l| (l, equal(&fa, &fb, most as usize, l))))?.0 * STEP as i64;
-    best(&mut (near - 12..=near + 12).map(|l| (l, equal(&a[..n], &b[..n], MOST + 12, l))))
+    best(&mut (near - 12..=near + 12).map(|l| (l, equal(&a[..n], &b[..n], FAR, l))))
 }
 
 /// Takes the sound of single programs. Windows keeps only 30 ms of this sound (measured, no setting changes it).
@@ -1194,6 +1215,8 @@ struct Probe {
     new: Vec<i16>,
     /// The streams before the subtraction.
     raw: [Vec<i16>; PARTS],
+    /// The same after it.
+    parts: [Vec<i16>; PARTS],
     tries: u32,
     /// Not before this place: a stream moved.
     wait: i64,
@@ -1207,20 +1230,20 @@ impl Probe {
     const TRIES: u32 = 8;
 
     fn new(pump: Holder) -> Self {
-        Probe { pump, desk: None, now: vec![], new: vec![], raw: Default::default(), tries: 0, wait: 0 }
+        Probe { pump, desk: None, now: vec![], new: vec![], raw: Default::default(), parts: Default::default(), tries: 0, wait: 0 }
     }
 
-    /// The next frame: the sound that is recorded now, the sound of the pump, and its streams.
-    fn add(&mut self, now: &Option<Pcm>, new: &Option<Pcm>, raw: &([Pcm; PARTS], [bool; PARTS])) {
+    /// The next frame: the sound that is recorded now, the sound of the pump, its streams, and its tracks.
+    fn add(&mut self, now: &Option<Pcm>, new: &Option<Pcm>, raw: &[Pcm; PARTS], parts: &[Pcm; PARTS]) {
         self.now.extend(now.unwrap_or([0; FRAME as usize * 2]));
         self.new.extend(new.unwrap_or([0; FRAME as usize * 2]));
-        self.raw.iter_mut().zip(&raw.0).for_each(|(v, pcm)| v.extend(pcm));
+        self.raw.iter_mut().zip(raw).chain(self.parts.iter_mut().zip(parts)).for_each(|(v, pcm)| v.extend(pcm));
     }
 
     fn clear(&mut self) {
         self.now.clear();
         self.new.clear();
-        self.raw.iter_mut().for_each(|v| v.clear());
+        self.raw.iter_mut().chain(&mut self.parts).for_each(|v| v.clear());
     }
 
     /// Some = this pump can take over, with this lateness.
@@ -1228,13 +1251,52 @@ impl Probe {
         if self.now.len() < Self::SAMPLES {
             return None;
         }
-        let l = lag(&self.now, &self.new);
+        let mut l = lag(&self.now, &self.new);
+        // First the streams move to their right places. That is mostly enough.
+        if l.is_none() && self.tries > 0 {
+            l = self.each_alone();
+        }
         if l.is_none() {
             self.tries += (self.new.iter().filter(|x| x.unsigned_abs() > 8).count() > Self::SAMPLES / 20) as u32;
             self.align();
         }
         self.clear();
         l.or((self.tries >= Self::TRIES).then_some(Pump::LATE))
+    }
+
+    /// Windows can give the sound of all programs with one of them a packet or two away from where the speakers have it. No
+    /// move of a whole stream repairs that, but each track alone still has a clear place. When the tracks, each at its own
+    /// place, are together the sound of the speakers, the first one counts: the game must fit to the picture, and the
+    /// others are then 10 or 20 ms off.
+    fn each_alone(&self) -> Option<i64> {
+        let found: Vec<_> = self.parts.iter().map(|v| best_lag(&self.now, v).filter(|l| l.1 > 0.3)).collect();
+        // The game has sound, be it only one shot, but no clear place: another program must not set the time for it.
+        if found[GAME].is_none() && self.parts[GAME].iter().any(|x| x.unsigned_abs() > 8) {
+            return None;
+        }
+        let found: Vec<_> = self.parts.iter().zip(found).filter_map(|(v, l)| l.map(|l| (v, l.0, l.1))).collect();
+        let first = found.first()?.1;
+        let mut sum = vec![0i32; self.now.len()];
+        for (v, at, _) in &found {
+            let by = at - first;
+            let packets = (by as f64 / Grid::PACKET).round() as i64;
+            if packets.abs() > 2 || (by - packets * PACKET).abs() > 3 {
+                return None;
+            }
+            let from = (by * 2).clamp(0, v.len() as i64) as usize;
+            let to = (-by * 2).clamp(0, v.len() as i64) as usize;
+            sum[to..].iter_mut().zip(&v[from..]).for_each(|(s, x)| *s += *x as i32);
+        }
+        let sum: Vec<i16> = sum.iter().map(|x| (*x).clamp(-32768, 32767) as i16).collect();
+        let all = lag(&self.now, &sum).filter(|l| (l - first).abs() < 4)?;
+        // A sound that repeats fits at other places too, and then nobody knows which one is right. This search looks at all
+        // places and needs 30 to 50 ms for each track, so it comes last.
+        let (now, far) = (mono(&self.now), FAR as i64);
+        let clear = |(v, at, like): &(&Vec<i16>, i64, f32)| {
+            let alone = mono(v);
+            (-far..=far).filter(|l| (l - at).abs() > PACKET / 2).all(|l| equal(&now, &alone, FAR, l) < like - 0.1)
+        };
+        found.iter().all(clear).then_some(all)
     }
 
     /// The time stamps can put a stream one or two packets away from the others. Then the sum is not the sound of the
@@ -1586,7 +1648,7 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, wish: &Wish) -> Result<()> {
                         // A stream moves to its right place. Only then the compare is right.
                         n.clear();
                     } else {
-                        n.add(&desk.mix, &d.mix, &d.raw);
+                        n.add(&desk.mix, &d.mix, &d.raw.0, &other_pcm);
                     }
                     n.desk = Some(d);
                 }
@@ -1958,7 +2020,10 @@ pub mod tests {
         println!("after the end of the game: {after:.2}");
         // From second 5 to 7 all is separated, from 12 to 14 only the other program plays.
         let all = |i: usize, n: usize, from: usize, want: f32| got[i][n][from * 2..from * 2 + 4].iter().all(|x| (x - want).abs() < 0.1);
-        assert!(all(0, 0, 5, 1.0) && all(2, 1, 5, 1.0) && after > 0.9);
+        // Windows can give the other program a packet earlier or later than the speakers have it. The game never moves.
+        let is = |seed: u32, n: usize, k: i64, want: f32| power(&heard[2], seed, at[n] + k * 480)[10..14].iter().all(|x| (x - want).abs() < 0.1);
+        assert!(all(0, 0, 5, 1.0) && (-1..=1).any(|k| is(12, 1, k, 1.0)) && after > 0.9);
+        assert!((-9..=9).all(|k| is(11, 0, k, 0.0)), "the game is still in the other sounds");
         assert!(all(0, 1, 5, 0.0) && all(2, 0, 5, 0.0) && all(0, 1, 12, 0.0));
     }
 
@@ -2216,12 +2281,68 @@ pub mod tests {
                 let mut raw = [[0; FRAME as usize * 2]; PARTS];
                 (raw[0], raw[2]) = (part(&sound[0], k, 700), part(&sound[1], k, 700 + off));
                 sum_of(&raw, &[true; PARTS], &mut new);
-                p.add(&Some(now), &Some(new), &(raw, [true, false, true, false, false]));
+                p.add(&Some(now), &Some(new), &raw, &raw);
             }
             assert_eq!(p.answer(), want);
             let moves = std::mem::take(&mut *p.pump.moves.lock().unwrap());
             assert_eq!(moves, if off > 0 { vec![(2, -480)] } else { vec![] });
         }
+    }
+
+    /// In the stream with all sound, the second program is some packets away from where the speakers have it.
+    #[test]
+    fn each_track_has_its_place() {
+        let noises: Vec<Vec<i16>> = [1, 2, 3].map(|s| noise(s).take(60_000).flat_map(|x| [x * 40, x * 40]).collect()).to_vec();
+        // The same sound again after `n` samples.
+        let tone = |i: usize, n: usize| noises[i][..n * 2].iter().copied().cycle().take(120_000).collect::<Vec<i16>>();
+        let soft: Vec<i16> = noises[0].iter().map(|x| x / 2).collect();
+        let part = |v: &[i16], k: usize, late: usize| Pcm::try_from(&v[(3000 + k * FRAME as usize - late) * 2..][..FRAME as usize * 2]).unwrap();
+        // The answer to the second try. `speakers` = sounds without delay, `tracks` = sounds with one.
+        let ask = |speakers: &[&[i16]], tracks: &[(&[i16], usize)]| {
+            let mut p = Probe::new(Holder(Default::default()));
+            let mut last = None;
+            for try_ in 0..2 {
+                for k in try_ * 26..(try_ + 1) * 26 {
+                    let (mut now, mut all) = ([0; FRAME as usize * 2], [0; FRAME as usize * 2]);
+                    sum_of(&speakers.iter().map(|v| part(v, k, 0)).collect::<Vec<_>>(), &vec![true; speakers.len()], &mut now);
+                    let mut parts = [[0; FRAME as usize * 2]; PARTS];
+                    parts.iter_mut().zip(tracks).for_each(|(p, t)| *p = part(t.0, k, t.1));
+                    sum_of(&parts, &[true; PARTS], &mut all);
+                    let mut raw = parts;
+                    raw[OTHER] = all;
+                    p.add(&Some(now), &Some(all), &raw, &parts);
+                }
+                assert!(last.is_none(), "the first try moves the streams");
+                last = p.answer();
+            }
+            last
+        };
+        let [a, b, c] = [0, 1, 2].map(|i| &noises[i][..]);
+        for late in [1180, 220, 1660] {
+            assert_eq!(ask(&[a, b], &[(a, 700), (b, late)]), Some(700), "{late}");
+            assert_eq!(ask(&[&soft, b], &[(&soft, 700), (b, late)]), Some(700), "soft game, {late}");
+        }
+        assert_eq!(ask(&[a, b], &[(a, 700), (b, 700 + 3 * 480)]), None, "too far");
+        assert_eq!(ask(&[a, b], &[(a, 700), (b, 940)]), None, "not whole packets");
+        assert_eq!(ask(&[a, b, c], &[(a, 700), (b, 1180)]), None, "a sound that is in no track");
+        assert_eq!(ask(&[a, b], &[(a, 700), (a, 1180)]), None, "two times the same sound, and one is not there");
+        assert_eq!(ask(&[a, b], &[(a, 700), (a, 700)]), None, "the same at the same place");
+        // All can also be wrong by the same distance: 1004 fits at 700 and 1704.
+        for n in [960, 1440, 957, 959, 961, 963, 1003, 1004, 700, 250] {
+            let (t, u) = (tone(0, n), tone(1, n));
+            for at in [477, 479, 480, 481, 483, 700] {
+                let right = |l: Option<i64>| l.is_none_or(|l| l == at as i64);
+                assert!(right(ask(&[&t, b], &[(&t, at), (b, 960)])), "a tone fits at more than one place: {n}, {at}");
+                assert!(right(ask(&[&t, &u], &[(&t, at), (&u, at + 480)])), "two tones fit at more than one place: {n}, {at}");
+            }
+        }
+        let quiet: Vec<i16> = a.iter().map(|x| x / 5).collect();
+        assert_eq!(ask(&[&quiet, b, c], &[(&quiet, 700), (b, 1180), (c, 1660)]), None, "the chat must not set the time for a quiet game");
+        // 20 ms of sound in the second try.
+        let shot: Vec<i16> = a.iter().enumerate().map(|(i, x)| if (88_000..89_920).contains(&i) { *x } else { 0 }).collect();
+        assert_eq!(ask(&[&shot, b, c], &[(&shot, 700), (b, 1180), (c, 1660)]), None, "nor for a single shot");
+        let silent = vec![0; quiet.len()];
+        assert_eq!(ask(&[b, c], &[(&silent, 0), (b, 1180), (c, 1660)]), Some(1180), "a silent game does not stop the others");
     }
 
     /// The desktop sound opens, and the microphone after it. Opens the devices of this PC.
